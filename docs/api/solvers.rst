@@ -1,0 +1,56 @@
+Solvers
+=======
+
+.. automodule:: pytenscalc.solvers
+   :no-members:
+
+Optimization
+------------
+
+.. automodule:: pytenscalc.solvers.optimize
+
+Nash equilibria
+---------------
+
+.. automodule:: pytenscalc.solvers.equilibrium
+
+Min-max problems
+----------------
+
+.. automodule:: pytenscalc.solvers.minmax
+
+Options
+-------
+
+.. automodule:: pytenscalc.solvers.options
+
+Constraints and packing of variables
+------------------------------------
+
+.. automodule:: pytenscalc.solvers.problem
+
+Interior-point method: symbolic part
+------------------------------------
+
+.. automodule:: pytenscalc.solvers.ipm_build
+
+.. automodule:: pytenscalc.solvers.equilibrium_build
+
+.. automodule:: pytenscalc.solvers.minmax_build
+
+Interior-point method: the loop
+-------------------------------
+
+.. automodule:: pytenscalc.solvers.ipm_solver
+
+.. automodule:: pytenscalc.solvers.ipm_solver_c
+
+Cache of generated solvers
+--------------------------
+
+.. automodule:: pytenscalc.solvers.cache
+
+Second-order conditions
+-----------------------
+
+.. automodule:: pytenscalc.debugging.second_order

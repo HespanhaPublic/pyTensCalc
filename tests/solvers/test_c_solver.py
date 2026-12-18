@@ -1,0 +1,225 @@
+"""Standalone C solver: the C loop (``<classname>_solve``) against the Python loop on the same
+generated C computation, and the generated ``.c`` and ``.h`` files compiled alone with a ``main``.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+
+import numpy as np
+import pytest
+
+import pytenscalc as tc
+from pytenscalc.solvers.ipm_solver import ADD_EYE_DEFAULT
+
+pytestmark = pytest.mark.skipif(shutil.which("cc") is None, reason="needs a C compiler")
+
+RNG = np.random.default_rng(0)
+N, n = 30, 6
+A0 = RNG.random((N, n))
+b0 = RNG.random(N)
+C0 = RNG.random((2, n))
+A = tc.variable("A", N, n)
+b = tc.variable("b", N)
+C = tc.variable("C", 2, n)
+x = tc.variable("x", n)
+z = tc.variable("z", 2)
+J = tc.norm2(A @ x - b) / N
+ROSENBROCK = (1 - z[0]) ** 2 + 100 * (z[1] - z[0] ** 2) ** 2
+
+
+def _compare(
+    solver_class: type,
+    data: dict,
+    mu0: float = 1.0,
+    max_iter: int = 50,
+    add_eye: float | tuple[float, ...] = ADD_EYE_DEFAULT,
+) -> None:
+    """Run the Python loop and the C loop on two instances; same status, steps and outputs."""
+    python_solver = solver_class()
+    c_solver = solver_class()
+    python_solver.set(**data)
+    c_solver.set(**data)
+    python_result = python_solver.solve(mu0, max_iter, add_eye, loop="python")
+    c_result = c_solver.solve(mu0, max_iter, add_eye)
+    assert c_result.status == python_result.status
+    assert c_result.iterations == python_result.iterations
+    python_outputs = python_solver.get_outputs()
+    c_outputs = c_solver.get_outputs()
+    for name, value in python_outputs.items():
+        np.testing.assert_array_equal(c_outputs[name], value, err_msg=name)
+
+
+OPTIMIZE_CASES = {
+    "box": {"constraints": [x >= 0, x <= 0.05]},
+    "box_uncoupled": {
+        "constraints": [x >= 0, x <= 0.05],
+        "options": tc.OptimizeOptions(verbose_level=0, coupled_alphas=False),
+    },
+    "box_scaled_cost": {
+        "constraints": [x >= 0, x <= 0.05],
+        "options": tc.OptimizeOptions(verbose_level=0, scale_cost=10),
+    },
+    "equalities": {"constraints": [C @ x == 1]},
+    "equalities_and_box": {"constraints": [C @ x == 0.05, x >= 0]},
+    "no_add_eye": {
+        "constraints": [x >= 0],
+        "options": tc.OptimizeOptions(verbose_level=0, add_eye_to_hessian=False),
+    },
+}
+
+
+@pytest.mark.parametrize("case", list(OPTIMIZE_CASES))
+def test_optimize_loops_agree(case, tmp_path):
+    kwargs = dict(OPTIMIZE_CASES[case])
+    kwargs.setdefault("options", tc.OptimizeOptions(verbose_level=0))
+    solver_class = tc.optimize(
+        J, [x], parameters=[A, b, C], outputs={"J": J, "x": x},
+        backend="c", classname=f"loop_{case}", folder=tmp_path, **kwargs,
+    )  # fmt: skip
+    data = {"A": A0, "b": b0, "C": C0, "x": np.full(n, 0.02)}
+    _compare(solver_class, data)
+    # stopped by the maximum number of iterations: same flags
+    _compare(solver_class, data, max_iter=3)
+
+
+@pytest.mark.parametrize("use_inertia", [False, True])
+def test_optimize_nonconvex_loops_agree(use_inertia, tmp_path):
+    solver_class = tc.optimize(
+        ROSENBROCK, [z], outputs={"z": z},
+        options=tc.OptimizeOptions(verbose_level=0, use_inertia=use_inertia),
+        backend="c", classname="loop_rosenbrock", folder=tmp_path,
+    )  # fmt: skip
+    _compare(solver_class, {"z": [-1.2, 1.0]}, max_iter=200)
+    _compare(solver_class, {"z": [-1.2, 1.0]}, max_iter=200, add_eye=(1e-3, 1e-6))
+
+
+@pytest.mark.parametrize("adjust", [False, True])
+def test_equilibrium_loops_agree(adjust, tmp_path):
+    rows, columns = 8, 5
+    M0 = RNG.random((rows, columns))
+    M = tc.variable("M", rows, columns)
+    u = tc.variable("u", rows)
+    d = tc.variable("d", columns)
+    cost = u @ M @ d
+    options = tc.EquilibriumOptions(
+        verbose_level=0, add_eye_to_hessian=adjust, adjust_add_eye_to_hessian=adjust
+    )
+    solver_class = tc.equilibrium(
+        objective1=cost, objective2=-cost, variables1=[u], variables2=[d],
+        constraints1=[tc.sum(u) == 1, u >= 0], constraints2=[tc.sum(d) == 1, d >= 0],
+        parameters=[M], outputs={"u": u, "d": d, "J": cost}, options=options,
+        backend="c", classname="loop_game", folder=tmp_path,
+    )  # fmt: skip
+    data = {"M": M0, "u": np.full(rows, 1 / rows), "d": np.full(columns, 1 / columns)}
+    _compare(solver_class, data)
+    _compare(solver_class, data, max_iter=4)
+
+
+def test_minmax_loops_agree(tmp_path):
+    u = tc.variable("u")
+    d = tc.variable("d")
+    w = tc.variable("w")
+    objective = w**2 - 2 * (d + 2) ** 2
+    solver_class = tc.minmax(
+        objective, [u], [d, w], [u > -2, u < 2], [d > -1, d < 1, w == u + d],
+        outputs={"u": u, "d": d, "J": objective},
+        options=tc.MinmaxOptions(
+            verbose_level=0, adjust_add_eye_to_hessian=True, scale_inequalities=False
+        ),
+        backend="c", classname="loop_minmax", folder=tmp_path,
+    )  # fmt: skip
+    data = {"u": 0.1, "d": 0.1, "w": 0.1}
+    _compare(solver_class, data)
+    _compare(solver_class, data, max_iter=2)
+
+
+MAIN = """\
+#include <stdio.h>
+#include "standalone.h"
+
+static standalone_state state; /* static: no heap, no stack */
+
+int main(void)
+{
+  double A[%(N)d*%(n)d] = {%(A)s};
+  double b[%(N)d] = {%(b)s};
+  double x0[%(n)d] = {%(x0)s};
+  double J, x[%(n)d];
+  int iterations, status, i;
+  standalone_state *heap = standalone_create();
+  standalone_init(&state);
+  standalone_set_A(&state, A);
+  standalone_set_b(&state, b);
+  standalone_set_x(&state, x0);
+  status = standalone_solve(&state, 1.0, 50, 1e-9, 1e-9, &iterations);
+  standalone__get_outputs(&state, &J, x);
+  printf("RESULT %%d %%d %%.17g", status, iterations, J);
+  for (i = 0; i < %(n)d; i++) printf(" %%.17g", x[i]);
+  printf("\\n");
+  /* a second instance, on the heap, gives the same result */
+  standalone_set_A(heap, A);
+  standalone_set_b(heap, b);
+  standalone_set_x(heap, x0);
+  if (standalone_solve(heap, 1.0, 50, 1e-9, 1e-9, &i) != status || i != iterations) return 1;
+  standalone_free(heap);
+  return 0;
+}
+"""
+
+
+@pytest.mark.parametrize("verbose", [0, 3])
+def test_standalone_c_files(verbose, tmp_path):
+    """The ``.c`` and ``.h`` files compile alone, warning-free, with a ``main``, and the program
+    gets the Python interface's result."""
+    solver_class = tc.optimize(
+        J, [x], [x >= 0, x <= 0.05], parameters=[A, b], outputs={"J": J, "x": x},
+        options=tc.OptimizeOptions(verbose_level=0), backend="c", classname="standalone",
+        folder=tmp_path,
+    )  # fmt: skip
+    x0 = np.full(n, 0.02)
+
+    def numbers(values: np.ndarray) -> str:
+        return ", ".join(repr(float(v)) for v in np.ravel(values))
+
+    (tmp_path / "main.c").write_text(
+        MAIN % {"N": N, "n": n, "A": numbers(A0), "b": numbers(b0), "x0": numbers(x0)}
+    )
+    program = tmp_path / "standalone"
+    command = [
+        "cc", "-std=c99", "-Wall", "-Werror", "-O1", f"-DSTANDALONE_VERBOSE={verbose}",
+        "-o", str(program), str(tmp_path / "main.c"), str(tmp_path / "standalone.c"), "-lm",
+    ]  # fmt: skip
+    completed = subprocess.run(command, check=False, capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+    completed = subprocess.run([str(program)], check=False, capture_output=True, text=True)
+    assert completed.returncode == 0
+    lines = completed.stdout.splitlines()
+    last_line = next(line for line in lines if line.startswith("RESULT")).split()[1:]
+    if verbose:
+        assert "clean exit" in completed.stdout
+    solver = solver_class()
+    solver.set(A=A0, b=b0, x=x0)
+    result = solver.solve(mu0=1.0, max_iter=50)
+    outputs = solver.get_outputs()
+    assert int(last_line[0]) == result.status == 0
+    assert int(last_line[1]) == result.iterations
+    assert float(last_line[2]) == outputs["J"]
+    np.testing.assert_array_equal([float(v) for v in last_line[3:]], outputs["x"])
+
+
+def test_loop_argument(tmp_path):
+    solver_class = tc.optimize(
+        ROSENBROCK, [z], outputs={"z": z}, options=tc.OptimizeOptions(verbose_level=0),
+        backend="c", classname="loop_argument", folder=tmp_path,
+    )  # fmt: skip
+    solver = solver_class()
+    solver.set_z([-1.2, 1.0])
+    with pytest.raises(ValueError, match="loop must be"):
+        solver.solve(loop="fortran")
+    python_solver = tc.optimize(
+        ROSENBROCK, [z], outputs={"z": z}, options=tc.OptimizeOptions(verbose_level=0)
+    )()
+    with pytest.raises(ValueError, match="needs the C backend"):
+        python_solver.solve(loop="c")

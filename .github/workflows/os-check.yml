@@ -1,0 +1,36 @@
+# Builds and runs a small computation and a small solver with the C backend on Linux, macOS and
+# Windows, with several compilers (.github/os_check.py). Started by hand: gh workflow run os-check.yml
+name: os-check
+
+on:
+  workflow_dispatch:
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, compiler: gcc }
+          - { os: ubuntu-latest, compiler: clang }
+          - { os: macos-latest, compiler: cc }
+          - { os: windows-latest, compiler: cl }
+          - { os: windows-latest, compiler: gcc }
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.os }} / ${{ matrix.compiler }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+      - name: Set up MSVC
+        if: matrix.compiler == 'cl'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Compiler version
+        continue-on-error: true
+        shell: bash
+        run: |
+          which ${{ matrix.compiler }}
+          if [ "${{ matrix.compiler }}" = cl ]; then cl 2>&1 | head -1; else ${{ matrix.compiler }} --version; fi
+      - name: Install
+        run: uv sync --locked
+      - name: Check the C backend
+        run: uv run python .github/os_check.py ${{ matrix.compiler }}

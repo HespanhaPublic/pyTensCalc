@@ -1,0 +1,75 @@
+[project]
+name = "pytenscalc"
+version = "0.0.1"
+description = "Python port of TensCalc: symbolic tensor expressions, derivatives and code generation for optimization"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+    "numpy>=2.5.5",
+    "pedigrees",
+    "qdldl>=0.1.9.post1",
+    "scipy>=1.18.1",
+]
+
+[project.optional-dependencies]
+jax = [
+    "jax>=0.4.38 ; platform_machine != 'x86_64' or sys_platform != 'darwin'",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pytenscalc"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "packages/pedigrees/tests"]
+
+[tool.uv.workspace]
+members = ["packages/pedigrees"]
+
+[tool.uv.sources]
+pedigrees = { workspace = true }
+
+[dependency-groups]
+bench = [
+    "casadi>=3.8.2",
+    "clarabel>=0.11.1",
+    "cvxpy>=1.9.4",
+    "cvxpygen>=1.0.2",
+    "unopy>=0.4.17",
+]
+# IPOPT for bench_dnlp.py; cyipopt compiles against an installed IPOPT (INSTALLATION.md)
+ipopt = [
+    "cyipopt>=1.8.0",
+]
+dev = [
+    "jax>=0.4.38 ; platform_machine != 'x86_64' or sys_platform != 'darwin'",
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+docs = [
+    "furo>=2025.12.19",
+    "sphinx>=9.1.1",
+]
+examples = [
+    "matplotlib>=3.11.2",
+]
+
+[tool.ruff.lint.flake8-bugbear]
+# frozen dataclasses: safe as default values of arguments
+extend-immutable-calls = [
+    "pytenscalc.solvers.options.OptimizeOptions",
+    "pytenscalc.solvers.options.EquilibriumOptions",
+    "pytenscalc.solvers.options.MinmaxOptions",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# the package's public names, collected in __all__ dynamically
+"src/pytenscalc/__init__.py" = ["F401"]

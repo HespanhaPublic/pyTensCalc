@@ -1,0 +1,629 @@
+Operations on symbolic expressions
+==================================
+
+This chapter lists the operations that build new expressions from old ones: arithmetic, tensor
+products, entry-by-entry functions, linear algebra, derivatives and substitution. Most are Python
+operators on :class:`~pytenscalc.symbolic.node.Expression` objects, the others are functions of the
+package (``import pytenscalc as tc``).
+
+The examples check their results against numpy with :func:`tc.evaluate
+<pytenscalc.symbolic.evaluate.evaluate>`, which computes the value of an expression for given values
+of its variables. They share the variables below.
+
+.. code-block:: python
+
+   import numpy as np
+   import pytenscalc as tc
+
+   rng = np.random.default_rng(0)
+   A = tc.variable("A", 3, 2)
+   x = tc.variable("x", 2)
+   y = tc.variable("y", 3)
+   A0 = rng.standard_normal((3, 2))
+   x0 = rng.standard_normal(2)
+   y0 = rng.standard_normal(3)
+   values = {"A": A0, "x": x0, "y": y0}
+
+Arithmetic operations
+---------------------
+
+The arithmetic operators of Python build expressions. Numbers and numpy arrays may appear on either
+side of an operator; they become constants.
+
+.. code-block:: python
+
+   z = 2 * A @ x - y / 4 + 1
+   np.testing.assert_allclose(tc.evaluate(z, values), 2 * A0 @ x0 - y0 / 4 + 1)
+
+.. list-table:: Arithmetic operations
+   :header-rows: 1
+   :widths: 3 7
+
+   * - Usage
+     - Description
+   * - ``X + Y``, ``X - Y``, ``-X``
+     - Entry-by-entry sum and difference (:func:`tc.plus <pytenscalc.symbolic.arithmetic.plus>`,
+       :func:`tc.minus <pytenscalc.symbolic.arithmetic.minus>`).
+   * - ``X * Y``
+     - Entry-by-entry product (:func:`tc.times <pytenscalc.symbolic.arithmetic.times>`, MATLAB's
+       ``.*``), not the matrix product.
+   * - ``X / Y``
+     - Entry-by-entry division (:func:`tc.rdivide <pytenscalc.symbolic.arithmetic.rdivide>`,
+       MATLAB's ``./``). MATLAB's left division ``X .\ Y`` is ``Y / X``.
+   * - ``X @ Y``
+     - Matrix product (:func:`tc.mtimes <pytenscalc.symbolic.arithmetic.mtimes>`, MATLAB's ``*``),
+       which adapts to the shapes of the operands as described below.
+   * - ``X ** p``
+     - Entry-by-entry power (:func:`tc.power <pytenscalc.symbolic.arithmetic.power>`, MATLAB's
+       ``.^``). The exponent ``p`` must be a number, not an array or an expression.
+   * - ``tc.matrix_power(X, p)``
+     - Matrix power (MATLAB's ``X^p``), only for ``p`` equal to 1, 2 or 3.
+   * - ``tc.sum(X, axis)``
+     - Sum of the entries along the dimension ``axis``, or the dimensions in the sequence ``axis``,
+       which disappear from the result; ``axis=None`` (the default) sums all the entries. The
+       method ``X.sum(axis)`` does the same.
+   * - ``tc.max(X, axis)``, ``tc.min(X, axis)``
+     - Largest and smallest entries along some dimensions, with the same ``axis`` argument as
+       ``tc.sum``. Unlike MATLAB's ``max(X)``, which reduces the first dimension, the default
+       reduces all of them. There is no second output with the indices.
+   * - ``tc.maximum(X, Y)``, ``tc.minimum(X, Y)``
+     - Entry-by-entry largest and smallest of two tensors (MATLAB's ``max(X,Y)`` and
+       ``min(X,Y)``).
+   * - ``tc.full(X)``
+     - The same values as ``X``, stored as a full array: computations that use the result do not
+       take advantage of the entries of ``X`` known to be zero.
+   * - ``tc.tprod(...)``, ``tc.einsum(...)``
+     - Tensor product (see :ref:`operations-tprod`).
+
+The functions ``tc.sum``, ``tc.max`` and ``tc.min`` are also available as ``tc.tensor_sum``,
+``tc.tensor_max`` and ``tc.tensor_min``, names that do not hide Python's built-in functions after a
+``from pytenscalc import *``. The functions ``tc.max``, ``tc.min``, ``tc.maximum`` and
+``tc.minimum`` have no derivative: an expression that uses them can be evaluated and turned into
+code, but not differentiated.
+
+.. code-block:: python
+
+   np.testing.assert_allclose(tc.evaluate(tc.sum(A, 0), values), A0.sum(axis=0))
+   np.testing.assert_allclose(tc.evaluate(A.sum(), values), A0.sum())
+   np.testing.assert_allclose(tc.evaluate(tc.max(A, 1), values), A0.max(axis=1))
+   np.testing.assert_allclose(tc.evaluate(tc.maximum(x, 0), values), np.maximum(x0, 0))
+   np.testing.assert_allclose(tc.evaluate(x**3, values), x0**3)
+
+No broadcasting
+~~~~~~~~~~~~~~~
+
+As in TensCalc, and unlike numpy and MATLAB, the entry-by-entry operations (``+``, ``-``, ``*``,
+``/``, ``tc.maximum``, ``tc.minimum``) need operands of the same shape, with one exception: a scalar
+(an expression of shape ``()`` or a number) combines with a tensor of any shape, entry by entry.
+Dimensions of length 1 are not expanded, so a tensor of shape ``(3, 1)`` cannot be added to one of
+shape ``(3, 2)``:
+
+.. code-block:: python
+
+   try:
+       A + x
+   except ValueError as error:
+       print(error)  # operands of different shapes: (3, 2) and (2,)
+
+To combine tensors of different shapes, repeat the smaller one explicitly with :func:`tc.repmat
+<pytenscalc.symbolic.shaping.repmat>`, or write the product with :ref:`tc.tprod <operations-tprod>`.
+
+The matrix product
+~~~~~~~~~~~~~~~~~~
+
+The operator ``@`` follows TensCalc's ``mtimes``, which depends on the number of dimensions of the
+operands:
+
+- matrix ``@`` matrix: the matrix product, ``X.shape[1] == Y.shape[0]``;
+- matrix ``@`` vector: the product of a matrix and a column vector, ``X.shape[1] == Y.shape[0]``;
+- vector ``@`` matrix: the product of a row vector and a matrix, ``X'Y``, with
+  ``X.shape[0] == Y.shape[0]``; when instead ``Y`` has a single row (shape ``(1, m)``), ``X`` is
+  taken as a column (shape ``(n, 1)``) and the result is the ``n``-by-``m`` matrix ``X Y``;
+- vector ``@`` vector: the inner product, a scalar;
+- scalar ``@`` tensor or tensor ``@`` scalar: the product of every entry by the scalar.
+
+Other combinations, such as a tensor with 3 dimensions, raise a ``ValueError``; use
+:ref:`tc.tprod <operations-tprod>` for them.
+
+.. code-block:: python
+
+   np.testing.assert_allclose(tc.evaluate(y @ A, values), y0 @ A0)
+   np.testing.assert_allclose(tc.evaluate(x @ x, values), x0 @ x0)
+   np.testing.assert_allclose(tc.evaluate(A.T @ A, values), A0.T @ A0)
+
+.. _operations-tprod:
+
+Tensor product
+--------------
+
+The function :func:`tc.tprod <pytenscalc.symbolic.tprod.tprod>` is a general product of tensors,
+which includes as special cases the matrix product ``@``, the sums ``tc.sum``, the transpose, the
+trace and the main diagonal of a matrix, the squared Euclidean norm of a vector, and their
+generalizations to tensors with any number of dimensions. It is called with operands, each followed
+by its labels:
+
+.. code-block:: python
+   :class: no-test
+
+   tc.tprod(X1, labels1, X2, labels2, ...)
+
+The labels of an operand are a tuple of integers with one entry per dimension (a single integer for
+a vector). They define the result :math:`Y` as a sum of products:
+
+.. math::
+
+   Y[y_1, y_2, \dots] = \sum_{s_1} \sum_{s_2} \cdots
+   X_1[\dots] \, X_2[\dots] \cdots
+
+where the subscripts of the operands are matched to :math:`y_1, y_2, \dots` and
+:math:`s_1, s_2, \dots` by the labels:
+
+- a positive label ``k`` makes that dimension the ``k``-th dimension of the result, subscript
+  :math:`y_k` (labels count from 1, as in TensCalc, not from 0);
+- a negative label ``-k`` makes that dimension's subscript :math:`s_k`, summed over;
+- dimensions with the same label, in one operand or in several, have the same subscript, so they
+  must have the same length; a label repeated within an operand takes its diagonal.
+
+The positive labels used must be ``1, 2, ..., n`` with none missing, and the result has ``n``
+dimensions (a scalar when there is no positive label); the negative labels used must likewise be
+``-1, -2, ..., -m``. The examples below compare products with their numpy forms:
+
+.. code-block:: python
+
+   B = tc.variable("B", 2, 4)
+   C = tc.variable("C", 2, 2)
+   B0 = rng.standard_normal((2, 4))
+   C0 = rng.standard_normal((2, 2))
+   values.update(B=B0, C=C0)
+
+   checks = [
+       (tc.tprod(A, (1, -1), x, -1), A0 @ x0),  # A @ x
+       (tc.tprod(A, (1, -1), B, (-1, 2)), A0 @ B0),  # A @ B
+       (tc.tprod(A, (2, 1)), A0.T),  # transpose
+       (tc.tprod(A, (1, -1)), A0.sum(axis=1)),  # sum of each row
+       (tc.tprod(x, -1, x, -1), x0 @ x0),  # squared Euclidean norm
+       (tc.tprod(A, (-1, -2), A, (-1, -2)), np.sum(A0**2)),  # squared Frobenius norm
+       (tc.tprod(C, (1, 1)), np.diag(C0)),  # main diagonal
+       (tc.tprod(C, (-1, -1)), np.trace(C0)),  # trace
+       (tc.tprod(A, (1, 2), x, 3), np.einsum("ij,k->ijk", A0, x0)),  # outer product
+   ]
+   for product, expected in checks:
+       np.testing.assert_allclose(tc.evaluate(product, values), expected)
+
+The function :func:`tc.einsum <pytenscalc.symbolic.tprod.einsum>` writes the same products in
+numpy's notation, which it translates into a ``tprod``. The output subscripts must be given
+explicitly, after ``->``; indices missing from the output are summed.
+
+.. code-block:: python
+
+   product = tc.einsum("ij,jk->ik", A, B)
+   np.testing.assert_allclose(tc.evaluate(product, values), A0 @ B0)
+
+Products are simplified when they are built: a product whose operand is itself a product is merged
+into a single ``tprod``, and products with identity matrices, tensors of ones or zeros are
+simplified, so the form displayed for an expression may differ from the one written.
+
+Logical-valued operations
+-------------------------
+
+In TensCalc the comparison operators are used mostly to write the constraints of optimizations, and
+in pytenscalc that is all they do: ``X == Y``, ``X >= Y`` and ``X <= Y`` build constraints, which
+are passed to the solvers (see :doc:`optimization`). They are not logical-valued expressions.
+
+.. list-table:: Constraints
+   :header-rows: 1
+   :widths: 3 7
+
+   * - Usage
+     - Description
+   * - ``X == Y``
+     - Every entry of ``X - Y`` is zero.
+   * - ``X >= Y``, ``X > Y``
+     - Every entry of ``X - Y`` is nonnegative. For a numerical solver, with its finite precision,
+       ``>`` and ``>=`` are the same constraint.
+   * - ``X <= Y``, ``X < Y``
+     - Every entry of ``Y - X`` is nonnegative.
+   * - ``tc.matrix_ge(X, Y)``, ``tc.matrix_le(X, Y)``
+     - The symmetric matrix ``X - Y`` (``Y - X`` for ``matrix_le``) is positive definite
+       (TensCalc's ``mge`` and ``mle``).
+
+The operands follow the rules of the entry-by-entry operations: the same shape, or a scalar with a
+tensor. The operator ``!=`` raises a ``TypeError``, and so does the truth value of an expression,
+so ``if x >= 0:`` cannot test the value of ``x``. Evaluated with ``tc.evaluate``, a constraint gives
+the difference of its two sides.
+
+The functions :func:`tc.all <pytenscalc.symbolic.arithmetic.tensor_all>` and :func:`tc.any
+<pytenscalc.symbolic.arithmetic.tensor_any>` (also ``tc.tensor_all`` and ``tc.tensor_any``) reduce
+a tensor along some dimensions, with the ``axis`` argument of ``tc.sum``: their entries are 1 when
+all (or some) of the reduced entries are nonzero, and 0 otherwise. Since a constraint evaluates to a
+difference, ``tc.all(x >= 0)`` tests whether no entry of ``x`` is zero, not whether all are
+nonnegative.
+
+.. code-block:: python
+
+   np.testing.assert_allclose(tc.evaluate(tc.all(A, 0), values), np.all(A0 != 0, axis=0))
+   np.testing.assert_allclose(tc.evaluate(y >= A @ x, values), y0 - A0 @ x0)
+
+Entry-wise functions
+--------------------
+
+The functions below apply to each entry of a tensor and return a tensor of the same shape.
+
+.. list-table:: Entry-wise functions
+   :header-rows: 1
+   :widths: 3 7
+
+   * - Usage
+     - Description
+   * - ``tc.exp(X)``, ``tc.log(X)``
+     - Exponential and natural logarithm.
+   * - ``tc.sin(X)``, ``tc.cos(X)``, ``tc.tan(X)``
+     - Sine, cosine and tangent, in radians.
+   * - ``tc.atan(X)``
+     - Inverse tangent, in radians.
+   * - ``tc.sqr(X)``, ``tc.cube(X)``, ``tc.sqrt(X)``
+     - Square, cube and square root. The powers ``X**2``, ``X**3`` and ``X**0.5`` give these
+       functions.
+   * - ``X ** p``
+     - Power, with a number ``p``.
+   * - ``tc.round(X)``, ``tc.ceil(X)``, ``tc.floor(X)``
+     - Rounding to the nearest integer, toward :math:`+\infty` and toward :math:`-\infty`; their
+       derivative is zero. There is no argument for a number of digits. The generated C code rounds
+       halves away from zero, numpy rounds them to even.
+   * - ``tc.abs(X)``, ``tc.sign(X)``
+     - Absolute value; sign (1, 0 or -1 for a positive, zero or negative entry).
+   * - ``tc.heaviside(X)``
+     - Step function: 1, 0.5 or 0 for a positive, zero or negative entry.
+   * - ``tc.relu(X)``
+     - Rectified linear unit, ``max(X, 0)``.
+   * - ``tc.srelu(X)``
+     - Smooth rectified linear unit, :math:`\log(1 + e^x)`.
+   * - ``tc.sheaviside(X)``
+     - Smooth step function, :math:`1 / (1 + e^{-x})`, the derivative of ``srelu``.
+   * - ``tc.normpdf(X)``
+     - Probability density of the standard normal distribution, :math:`e^{-x^2/2} / \sqrt{2\pi}`;
+       there are no arguments for another mean or standard deviation.
+   * - ``tc.lngamma(X)``
+     - Natural logarithm of the gamma function; it has no derivative.
+
+Each of these functions is a shorthand for :func:`tc.componentwise
+<pytenscalc.symbolic.componentwise.componentwise>` with the function's name, so ``tc.exp(X)`` is
+``tc.componentwise(X, "exp")``.
+
+.. code-block:: python
+
+   np.testing.assert_allclose(tc.evaluate(tc.exp(A) * tc.sin(A), values), np.exp(A0) * np.sin(A0))
+   np.testing.assert_allclose(tc.evaluate(tc.srelu(x), values), np.log(1 + np.exp(x0)))
+
+New entry-wise functions
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+TensCalc stores a MATLAB function handle in the expression. In pytenscalc an entry-wise function is
+registered once under a name, with :func:`tc.register <pytenscalc.symbolic.componentwise.register>`,
+and expressions refer to it by that name. The registration gives:
+
+- the name;
+- a numpy function, which computes the values of the entries of an array;
+- the C expression of one entry, used by the C backend: a string where ``{x}`` stands for the
+  argument (pytenscalc puts it in parentheses, so a template such as ``{x}*{x}`` is safe);
+- optionally, the derivative: a function that takes the argument, an Expression, and returns the
+  Expression of the derivative at each entry. Without it, the new function cannot be
+  differentiated.
+
+For example, the function :math:`x / (1 + |x|)`, whose derivative is :math:`1 / (1 + |x|)^2`:
+
+.. code-block:: python
+
+   tc.register(
+       "softsign",
+       lambda v: v / (1 + np.abs(v)),
+       "{x}/(1+fabs({x}))",
+       lambda v: 1 / tc.sqr(1 + tc.abs(v)),
+   )
+
+   s = tc.componentwise(x, "softsign")
+   np.testing.assert_allclose(tc.evaluate(s, values), x0 / (1 + np.abs(x0)))
+   ds = tc.gradient(s, x)  # shape (2, 2), diagonal
+   np.testing.assert_allclose(tc.evaluate(ds, values), np.diag(1 / (1 + np.abs(x0)) ** 2))
+
+The registration holds for the rest of the Python session; another program must register the
+function again before it builds expressions that use it.
+
+Linear algebra
+--------------
+
+The operations that need a factorization of a matrix (solving a linear system, the inverse, the
+determinant) do not choose one: as in TensCalc, the user factors the matrix with :func:`tc.ldl
+<pytenscalc.symbolic.linalg.ldl>` or :func:`tc.lu <pytenscalc.symbolic.linalg.lu>` and passes the
+factorization to the function:
+
+.. code-block:: text
+
+   tc.det(tc.lu(S))         tc.det(tc.ldl(S))
+   tc.logdet(tc.lu(S))      tc.logdet(tc.ldl(S))
+   tc.inv(tc.lu(S))         tc.inv(tc.ldl(S))
+   tc.traceinv(tc.lu(S))    tc.traceinv(tc.ldl(S))
+   tc.mldivide(tc.lu(S), b) tc.mldivide(tc.ldl(S), b)
+
+The functions ``tc.ldl`` and ``tc.lu`` return the whole factorization as a single expression, which
+only the functions that take a factorization accept; passing a plain matrix to ``tc.det``,
+``tc.logdet``, ``tc.inv`` or ``tc.traceinv`` raises a ``TypeError``. MATLAB's ``A \ b`` is
+``tc.mldivide``, since Python has no ``\`` operator.
+
+Writing the factorization twice does not factor the matrix twice: the two expressions
+``tc.ldl(S)`` are structurally identical, so the generated code computes them once. The two forms
+below give the same computation:
+
+.. code-block:: python
+
+   S = tc.variable("S", 4, 4)
+   b = tc.variable("b", 4)
+   M0 = rng.standard_normal((4, 4))
+   S0 = M0 @ M0.T + 4 * np.eye(4)  # symmetric positive definite
+   b0 = rng.standard_normal(4)
+   values.update(S=S0, b=b0)
+
+   F = tc.ldl(S)
+   determinant, solution = tc.det(F), tc.mldivide(F, b)
+   determinant, solution = tc.det(tc.ldl(S)), tc.mldivide(tc.ldl(S), b)
+   assert tc.ldl(S).same_as(F)
+
+   np.testing.assert_allclose(tc.evaluate(determinant, values), np.linalg.det(S0))
+   np.testing.assert_allclose(tc.evaluate(solution, values), np.linalg.solve(S0, b0))
+
+.. list-table:: Linear algebra
+   :header-rows: 1
+   :widths: 3 7
+
+   * - Usage
+     - Description
+   * - ``X.T``, ``tc.transpose(X)``
+     - Transpose of a matrix (scalars and vectors are unchanged). With a second argument ``axes``,
+       ``tc.transpose`` permutes the dimensions of a tensor as numpy's ``transpose``.
+   * - ``tc.diag(v, k)``, ``tc.diag(X)``
+     - For a vector ``v`` of length ``n``, the square matrix of size ``n + abs(k)`` with ``v`` on
+       its ``k``-th diagonal (0 the main diagonal, the default; ``k > 0`` above it, ``k < 0``
+       below). For a square matrix ``X``, the vector of its main diagonal; other diagonals of a
+       matrix cannot be extracted.
+   * - ``tc.trace(X)``
+     - Trace of a square matrix. For a tensor with more dimensions, the sum over the diagonal of
+       the first two.
+   * - ``tc.ldl(S)``
+     - LDL factorization of a symmetric matrix; only the lower triangle of ``S`` is read, without
+       checking that ``S`` is symmetric.
+   * - ``tc.lu(S)``
+     - LU factorization of a square matrix.
+   * - ``tc.lu_sym(S)``
+     - LU factorization of a symmetric matrix, built from its lower triangle as ``tc.ldl``.
+   * - ``tc.mldivide(F, B)``
+     - Solution ``Z`` of ``S @ Z = B`` (MATLAB's ``S \ B``), for a factorization ``F`` of the square
+       nonsingular matrix ``S`` and a tensor ``B`` with ``B.shape[0] == S.shape[0]`` (more
+       dimensions are solved column by column). There is no least-squares solution for a
+       non-square ``S``. Unlike TensCalc, ``F`` may also be the matrix ``S`` itself; the generated
+       code then factors it with LU.
+   * - ``tc.mrdivide(X, Y)``
+     - MATLAB's ``X / Y``; only the division by a scalar has a derivative.
+   * - ``tc.inv(F)``
+     - Inverse of the factorized matrix.
+   * - ``tc.det(F)``
+     - Determinant of the factorized matrix.
+   * - ``tc.logdet(F)``
+     - :math:`\log|\det S|`; its derivatives assume :math:`\det S > 0`. It has the value of
+       ``tc.log(tc.det(F))``, but simpler derivatives.
+   * - ``tc.traceinv(F)``
+     - Trace of the inverse of the factorized matrix. It has the value of
+       ``tc.trace(tc.inv(F))``, but simpler derivatives.
+   * - ``tc.ldl_l(F)``, ``tc.ldl_d(F)``
+     - For an LDL factorization ``F``, the unit lower-triangular factor (up to a permutation) and
+       the diagonal factor, as a vector.
+   * - ``tc.lu_l(F)``, ``tc.lu_u(F)``, ``tc.lu_d(F)``
+     - For an LU factorization ``F``, the unit lower-triangular factor with its rows permuted, the
+       upper-triangular factor (up to a permutation of its columns), with ``S = lu_l @ lu_u``, and
+       the diagonal of the upper-triangular factor, as a vector.
+   * - ``tc.norm(x, order)``
+     - Norm of a vector: ``order`` 2 (the default), 1, ``np.inf`` or another number ``p``; for a
+       matrix, ``order`` 1, ``np.inf`` or ``"fro"`` (Frobenius). The 1- and infinity norms of a
+       matrix and the infinity norm of a vector have no derivative. Norms are not smooth, which
+       is a problem in optimizations (see :ref:`operations-smoothness`).
+   * - ``tc.norm2(x)``, ``tc.norm2(x, W)``
+     - Sum of the squares of the entries of a tensor, the square of the Euclidean (or Frobenius)
+       norm; with a square matrix ``W`` and a vector ``x``, the quadratic form ``x @ W @ x``. It
+       has the value of ``tc.norm(x)**2`` but simpler derivatives, and no square root.
+       ``tc.sum_squares(x)``, CVXPY's name, is the same expression as ``tc.norm2(x)``.
+   * - ``tc.norm1(x)``
+     - Sum of the absolute values of the entries.
+   * - ``tc.norminf(x)``
+     - Largest absolute value of the entries; it has no derivative.
+
+The factors returned by ``tc.ldl_l``, ``tc.ldl_d``, ``tc.lu_l``, ``tc.lu_u`` and ``tc.lu_d`` depend
+on the permutations, which differ between ``tc.evaluate`` and the generated code (and TensCalc):
+their products give back the matrix, but their entries differ. The solutions, inverses and
+determinants are the same.
+
+.. code-block:: python
+
+   np.testing.assert_allclose(tc.evaluate(tc.logdet(F), values), np.log(np.linalg.det(S0)))
+   np.testing.assert_allclose(tc.evaluate(tc.inv(tc.lu(S)), values), np.linalg.inv(S0))
+   L, D = tc.evaluate([tc.ldl_l(F), tc.ldl_d(F)], values)
+   np.testing.assert_allclose(L @ np.diag(D) @ L.T, S0)
+   np.testing.assert_allclose(tc.evaluate(tc.norm2(b, S), values), b0 @ S0 @ b0)
+
+Which factorization to use
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- The LDL factorization is faster and needs less memory, but:
+
+  - it is only for symmetric matrices: the entries above the main diagonal are ignored;
+  - it does not pivot. A pivot that is structurally zero (known to be zero from the sparsity of
+    the matrix) makes code generation fail with an error that suggests ``tc.lu``; a pivot that
+    becomes zero only at run time gives a division by zero.
+
+- The LU factorization is a little slower and stores both factors, but it applies to nonsymmetric
+  matrices and to matrices with zeros on the main diagonal.
+
+Both factorizations use "psychologically triangular" factors: triangular up to a permutation. The
+permutations are chosen when the code is generated, from the sparsity pattern of the matrix, to
+reduce the fill-in of sparse factors and the computation time: a minimum degree ordering for LDL,
+and SuperLU's ordering with threshold pivoting for LU, on random typical values of the matrix. The
+generated code does not pivot at run time.
+
+The function :func:`tc.chol <pytenscalc.symbolic.linalg.chol>` builds a Cholesky factorization,
+but, as in TensCalc, no code can be generated for it; use ``tc.ldl`` instead.
+
+.. _operations-smoothness:
+
+Avoiding lack of smoothness
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Norms are not smooth:
+
+- the 2-norm is not differentiable at the origin, because of the square root;
+- the 1-norm is not differentiable where an entry is zero, because of the absolute value;
+- the infinity norm is not differentiable where two or more entries have the same largest absolute
+  value, because of the maximum.
+
+For an optimization, this is a problem when the optimum lies where the norm is not differentiable,
+which is almost always the case for the 1-norm and the infinity norm. Slack variables and
+constraints make the problem smooth, without losing convexity:
+
+- a minimization with a 2-norm,
+
+  .. math::
+
+     \min \bigl\{ \|x\|_2 + f(x) : x \in \mathbb{R}^n, F(x) \ge 0, G(x) = 0 \bigr\},
+
+  becomes
+
+  .. math::
+
+     \min \bigl\{ v + f(x) : v \in \mathbb{R}, x \in \mathbb{R}^n, v > 0, v^2 \ge \|x\|_2^2,
+     F(x) \ge 0, G(x) = 0 \bigr\};
+
+- a minimization with a 1-norm,
+
+  .. math::
+
+     \min \bigl\{ \|x\|_1 + f(x) : x \in \mathbb{R}^n, F(x) \ge 0, G(x) = 0 \bigr\},
+
+  becomes
+
+  .. math::
+
+     \min \Bigl\{ \sum_i v_i + f(x) : x, v \in \mathbb{R}^n, -v \le x \le v,
+     F(x) \ge 0, G(x) = 0 \Bigr\};
+
+- a minimization with an infinity norm,
+
+  .. math::
+
+     \min \bigl\{ \|x\|_\infty + f(x) : x \in \mathbb{R}^n, F(x) \ge 0, G(x) = 0 \bigr\},
+
+  becomes
+
+  .. math::
+
+     \min \bigl\{ v + f(x) : v \in \mathbb{R}, x \in \mathbb{R}^n, -v \le x \le v,
+     F(x) \ge 0, G(x) = 0 \bigr\}.
+
+In pytenscalc, the slack variables are ordinary variables and the constraints are written with the
+comparison operators; for the 1-norm and the infinity norm:
+
+.. code-block:: python
+
+   v = tc.variable("v", 2)  # slack variables of the 1-norm
+   cost1 = tc.sum(v)  # in place of tc.norm1(x)
+   constraints1 = [x <= v, -v <= x]
+
+   w = tc.variable("w")  # slack variable of the infinity norm, a scalar
+   cost_inf = w  # in place of tc.norminf(x)
+   constraints_inf = [x <= w, -w <= x]
+
+These costs and constraints are passed to a solver as described in :doc:`optimization`.
+
+Derivatives
+-----------
+
+The function :func:`tc.gradient <pytenscalc.symbolic.gradient.gradient>` computes the partial
+derivatives of an expression with respect to the entries of a variable. For an expression ``f`` of
+shape ``(n1, ..., nN)`` and a variable ``x`` of shape ``(m1, ..., mM)``, ``g = tc.gradient(f, x)``
+has shape ``(n1, ..., nN, m1, ..., mM)``, with entries
+
+.. math::
+
+   g[i_1, \dots, i_N, j_1, \dots, j_M]
+   = \frac{\partial f[i_1, \dots, i_N]}{\partial x[j_1, \dots, j_M]}.
+
+For a scalar ``f`` and a vector ``x`` of length ``n``, the gradient is the usual vector of length
+``n``; the gradient of that gradient is the ``n``-by-``n`` Hessian matrix:
+
+.. math::
+
+   h[i, j] = \frac{\partial g[i]}{\partial x[j]} = \frac{\partial^2 f}{\partial x[i]\,\partial x[j]}.
+
+The method ``f.gradient(x)`` does the same. The derivatives are symbolic expressions, which can be
+evaluated, differentiated again or turned into code like any other.
+
+.. code-block:: python
+
+   J = tc.norm2(A @ x - y)
+   g = tc.gradient(J, x)  # shape (2,)
+   np.testing.assert_allclose(tc.evaluate(g, values), 2 * A0.T @ (A0 @ x0 - y0))
+
+   jacobian = tc.gradient(A @ x, x)  # shape (3, 2)
+   np.testing.assert_allclose(tc.evaluate(jacobian, values), A0)
+
+The function :func:`tc.hessian <pytenscalc.symbolic.gradient.hessian>` takes two derivatives at
+once: ``tc.hessian(f, x, z)`` is ``tc.gradient(tc.gradient(f, x), z)``, of shape
+``f.shape + x.shape + z.shape``, with entries
+
+.. math::
+
+   h[i_1, \dots, i_N, j_1, \dots, j_M, k_1, \dots, k_L]
+   = \frac{\partial^2 f[i_1, \dots, i_N]}
+          {\partial x[j_1, \dots, j_M] \, \partial z[k_1, \dots, k_L]};
+
+``z`` defaults to ``x``. Unlike TensCalc's ``[h,g]=hessian(f,x,y)``, it returns only the second
+derivatives. When the gradient is also needed, computing it with ``tc.gradient`` costs nothing more:
+the derivatives are cached on each expression, and the generated code computes the common
+subexpressions once.
+
+.. code-block:: python
+
+   H = tc.hessian(J, x)  # shape (2, 2)
+   np.testing.assert_allclose(tc.evaluate(H, values), 2 * A0.T @ A0)
+
+   mixed = tc.hessian(J, x, y)  # shape (2, 3)
+   np.testing.assert_allclose(tc.evaluate(mixed, values), -2 * A0.T)
+
+Derivatives can only be taken with respect to variables. Some operations have no derivative, and
+``tc.gradient`` raises a ``NotImplementedError`` for an expression that uses them: ``tc.max``,
+``tc.min``, ``tc.maximum``, ``tc.minimum``, ``tc.all``, ``tc.any``, ``tc.norminf`` (and the
+infinity norm), ``tc.lngamma``, an entry-wise function registered without a derivative,
+``tc.mrdivide`` by a matrix, and the factors ``tc.ldl_l``, ``tc.ldl_d``, ``tc.lu_l``, ``tc.lu_u``
+and ``tc.lu_d``. The functions ``tc.round``, ``tc.ceil``, ``tc.floor``, ``tc.sign`` and
+``tc.heaviside`` have a zero derivative, and ``tc.abs`` and ``tc.relu`` the derivatives ``tc.sign``
+and ``tc.heaviside``, which ignore the point where they are not differentiable.
+
+Substitution
+------------
+
+The function :func:`tc.substitute <pytenscalc.symbolic.substitute.substitute>` replaces every
+occurrence of a variable in an expression by another expression of the same shape (also as the
+method ``f.substitute(x, value)``). The products and sums of the result are simplified again, so a
+variable replaced by zeros disappears. The expression may also be a list, tuple or dict of
+expressions, and the variable a list of variables; the value is then a vector, cut into pieces in
+the order of the variables, each piece reshaped to its variable's shape.
+
+.. code-block:: python
+
+   q = tc.variable("q", 2)
+   f = tc.norm2(x - q)
+   f_twice = tc.substitute(f, q, 2 * x)  # norm2(x - 2 x)
+   np.testing.assert_allclose(tc.evaluate(f_twice, values), np.sum(x0**2))
+
+   packed = tc.variable("packed", 4)
+   f_packed = tc.substitute(f, [x, q], packed)  # x = packed[:2], q = packed[2:]
+   p0 = rng.standard_normal(4)
+   np.testing.assert_allclose(
+       tc.evaluate(f_packed, {"packed": p0}), np.sum((p0[:2] - p0[2:]) ** 2)
+   )

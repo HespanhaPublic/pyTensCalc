@@ -1,0 +1,1711 @@
+"""C code from block instructions: the backend ``c-blocks`` (the
+patterned sparsification, described in the developer notes).
+
+:func:`generate_c_blocks` translates the :class:`~pytenscalc.codegen.core.block_instructions.
+BlockProgram` of a computation into C: each block instruction is one loop nest, so the code grows
+with the number of blocks, not with their sizes. The state, the exported functions and their
+signatures are those of the scalar backend ``c``
+(:func:`~pytenscalc.codegen.backends.c.c_backend.generate_c`), which stays the reference, so
+:func:`~pytenscalc.codegen.backends.c.c_backend.load_c` and the solver loop in C serve both.
+
+- **Memory.** Each storage of the program is one interval of ``m``, in the order of the storages
+  (no reuse); the factorizations' scalar instructions follow, one slot each, except those that
+  are an entry of their node's own storage, which are computed in place.
+- **Sets** write the variable's entries straight into the storages of its ``set`` instructions
+  (one ``memcpy`` or loop nest each); they are in no group, as in ``c``.
+- **Dependency groups** are formed on *units*: each loop nest, and each ``scalar`` node (a
+  factorization, or a node no block rule computes) with all of its instructions. Storages that
+  one ``scalar`` node writes are one class, so all the writers of a class are in one group, and
+  a group computes its units in program order. As in
+  :func:`~pytenscalc.codegen.core.scalar_groups.scalar_groups`, a group is the set of units with
+  the same variables they depend on and the same gets and copies that need them.
+- **Functions.** Each group is split into functions that read at most
+  ``max_operands_per_function`` operands; a loop nest counts its body's operands.
+- **The ``scalar`` nodes** are scalarized (:func:`~pytenscalc.codegen.core.scalarize.
+  _scalarize_node`) on their operands' entries, each read from its position in ``m``, and
+  written with the scalar backend's code (runs of instructions in loops, long reductions).
+  Their operand entries are ``set`` instructions of the table, one per position, so entries
+  stored once (de-duplicated or uniform blocks) are equal for the ordering's typical values.
+- **Gets** clear the output and write each block of the expression with a loop nest; **copies**
+  write each source, dense, into the buffer, then each destination's storages from it.
+
+Values match those of ``c`` to rounding: sums inside a block may be taken in another order.
+"""
+
+from __future__ import annotations
+
+import bisect
+import copy
+import heapq
+import math
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from ....symbolic.affine import AffineBlock
+from ....symbolic.componentwise import function
+from ....symbolic.linalg import lu_thresholds
+from ....symbolic.node import ExpressionKey
+from ...core.block_instructions import (
+    Access,
+    BlockInstruction,
+    BlockProgram,
+    _grid,
+    _positions,
+    _ravel_block,
+    block_instructions,
+    box_strides,
+    warn_scalar_nodes,
+)
+from ...core.blocks import block_sparsities
+from ...core.csparse import CSparse
+from ...core.equal_entries import EqualEntries
+from ...core.factorizations import FactorSparsity, factorize
+from ...core.scalarize import (
+    InstructionTable,
+    Sparsity,
+    _scalarize_node,
+    _sparsity,
+)
+from ...core.stage_ldl import (
+    SPECIFIED,
+    Fold,
+    Line,
+    Program,
+    Slots,
+    factor_pivots,
+    ldl_program,
+    pivot_items,
+    solve_program,
+)
+from ...core.stage_lu import (
+    MatchedRun,
+    entry_key,
+    lu_program,
+    lu_solve_program,
+    permuted_rows,
+)
+from .c_backend import (
+    _STATE_LOCALS,
+    MAX_OPERANDS_PER_FUNCTION,
+    MIN_INSTRUCTIONS_FOR_LOOP,
+    REDUCTION_ACCUMULATORS,
+    _assignments,
+    _loop,
+    _number,
+    _reduction,
+    _runs,
+    _statement,
+    _strided,
+    lifecycle_functions,
+    reduction_combine,
+    source_preamble,
+    split_reduction_loop,
+    state_header,
+)
+
+# the instruction kinds whose pattern may differ from the blocks of step 2 (the factor keeps the
+# pattern of the scalar factorization, read only by other scalar nodes)
+_FACTORS = ("ldl", "lu", "lu_sym")
+COPY_PERIODS = 4  # most interleaved lines a copy into the slots of a stage factor is split into
+# periodic runs of the scalar nodes (_periodic_runs): the longest period tried, the most candidate
+# periods tried from one instruction, and the fewest repetitions written as a loop
+MAX_PERIOD = 1024
+MAX_PERIOD_CANDIDATES = 16
+MIN_REPETITIONS = 3
+# the longest period tried for the copies of a scalar node (_periodic_assignments)
+MAX_COPY_PERIOD = 256
+
+
+@dataclass
+class _Periodic:
+    """A periodic run: ``count`` repetitions of a body of instructions, each instruction of the
+    body advancing its target and operand slots by constant steps from one repetition to the next.
+
+    Attributes:
+        body (list[int]): the instructions of the first repetition, in order.
+        count (int): the number of repetitions.
+        steps (list[list[int]]): for each instruction of the body, the step of its target slot and
+            of each operand slot.
+    """
+
+    body: list[int]
+    count: int
+    steps: list[list[int]]
+
+
+def _periodic_runs(
+    instructions: list[int], table: InstructionTable, slot: list[int], min_length: int
+) -> list[list[int] | _Periodic]:
+    """The instructions of a scalar node, cut into the runs of :func:`~pytenscalc.codegen.
+    backends.c.c_backend._runs` and into periodic runs (:class:`_Periodic`): a body of at least 2
+    instructions repeated at least :data:`MIN_REPETITIONS` times, its instructions similar (type,
+    parameters, number of operands) from one repetition to the next, and their slots advancing by
+    constant steps. A factorization in the grouped ordering repeats its elimination stage by stage,
+    so a stage becomes the body of a loop. A stretch that a plain run of at least ``min_length``
+    instructions covers is left to it; 0 writes no loops.
+
+    Args:
+        instructions (list[int]): the instructions, in order.
+        table (InstructionTable): the table.
+        slot (list[int]): the slot of each instruction.
+        min_length (int): see :func:`~pytenscalc.codegen.backends.c.c_backend._runs`.
+
+    Returns:
+        list[list[int] | _Periodic]: the plain runs (single instructions included) and the
+        periodic runs, in order.
+    """
+    if min_length <= 0:
+        return [[k] for k in instructions]
+    types = table.types
+    operands = table.operands
+    parameters = table.parameters
+    texts: dict[int, str] = {}
+    signature_ids: dict[tuple, int] = {}
+    signatures = []  # one id per position: equal ids for similar instructions
+    for k in instructions:
+        key = id(parameters[k])
+        if key not in texts:
+            texts[key] = repr(parameters[k])
+        signature = (types[k], texts[key], len(operands[k]))
+        signatures.append(signature_ids.setdefault(signature, len(signature_ids)))
+    count = len(instructions)
+    following = [count] * count  # next position with the same signature
+    last: dict[int, int] = {}
+    for position in reversed(range(count)):
+        following[position] = last.get(signatures[position], count)
+        last[signatures[position]] = position
+
+    def slots(position: int) -> list[int]:
+        k = instructions[position]
+        return [slot[k], *[slot[i] for i in operands[k]]]
+
+    def steps_between(a: int, b: int) -> list[int]:
+        return [y - x for x, y in zip(slots(a), slots(b))]
+
+    def plain_length(start: int) -> int:
+        end = start + 1
+        if end < count and signatures[end] == signatures[start]:
+            step = steps_between(start, end)
+            end += 1
+            while end < count and signatures[end] == signatures[start]:
+                if steps_between(end - 1, end) != step:
+                    break
+                end += 1
+        return end - start
+
+    def repetitions(start: int, period: int) -> tuple[int, list[list[int]]]:
+        if signatures[start : start + period] != signatures[start + period : start + 2 * period]:
+            return 1, []
+        steps = [steps_between(start + j, start + period + j) for j in range(period)]
+        repeated = 2
+        while start + (repeated + 1) * period <= count:
+            begin = start + repeated * period
+            if signatures[begin : begin + period] != signatures[start : start + period]:
+                break
+            if any(steps_between(begin - period + j, begin + j) != steps[j] for j in range(period)):
+                break
+            repeated += 1
+        return repeated, steps
+
+    pieces: list[list[int] | _Periodic] = []
+    plain: list[int] = []  # positions left to the plain runs
+    start = 0
+    while start < count:
+        length = plain_length(start)
+        if length >= min_length:
+            plain.extend(range(start, start + length))
+            start += length
+            continue
+        best: tuple[int, int, list[list[int]]] = (0, 0, [])  # covered, period, steps
+        candidate = following[start]
+        for _ in range(MAX_PERIOD_CANDIDATES):
+            period = candidate - start
+            if candidate >= count or period > MAX_PERIOD or start + 2 * period > count:
+                break
+            if period >= 2:
+                repeated, steps = repetitions(start, period)
+                if repeated >= MIN_REPETITIONS and repeated * period > best[0]:
+                    best = (repeated * period, period, steps)
+            candidate = following[candidate]
+        if best[0] == 0:
+            plain.append(start)
+            start += 1
+            continue
+        if plain:
+            pieces += _runs([instructions[p] for p in plain], table, slot, min_length)
+            plain = []
+        covered, period, steps = best
+        body = instructions[start : start + period]
+        pieces.append(_Periodic(body, covered // period, steps))
+        start += covered
+    if plain:
+        pieces += _runs([instructions[p] for p in plain], table, slot, min_length)
+    return pieces
+
+
+def _periodic_assignments(pairs: list[tuple[int, int]], min_length: int) -> list[str]:
+    """C statements ``m[d]=m[s];`` for the pairs ``(d, s)`` in order, as
+    :func:`~pytenscalc.codegen.backends.c.c_backend._assignments` (``memcpy`` or a loop for each
+    segment at constant steps), and a loop over the repetitions of a body of at least 2 pairs that
+    repeats at least :data:`MIN_REPETITIONS` times, each pair of the body advancing both slots by
+    constant steps (the pivots of a factorization in the grouped ordering, copied stage by stage).
+    Periods up to :data:`MAX_COPY_PERIOD` are tried.
+
+    Args:
+        pairs (list[tuple[int, int]]): the destination and source slots.
+        min_length (int): see :func:`~pytenscalc.codegen.backends.c.c_backend._assignments`.
+
+    Returns:
+        list[str]: the statements.
+    """
+    count = len(pairs)
+    if min_length <= 0 or count < 2 * MIN_REPETITIONS:
+        return _assignments("m", "m", pairs, min_length)
+    destinations = [d for d, _ in pairs]
+    sources = [s for _, s in pairs]
+
+    def delta(a: int, b: int) -> tuple[int, int]:
+        return destinations[b] - destinations[a], sources[b] - sources[a]
+
+    def repetitions(start: int, period: int) -> int:
+        steps = [delta(start + j, start + period + j) for j in range(period)]
+        repeated = 2
+        while start + (repeated + 1) * period <= count:
+            begin = start + repeated * period
+            if any(delta(begin - period + j, begin + j) != steps[j] for j in range(period)):
+                break
+            repeated += 1
+        return repeated
+
+    lines: list[str] = []
+    plain: list[tuple[int, int]] = []
+    start = 0
+    while start < count:
+        end = start + 1  # a plain run: constant steps
+        if end < count:
+            step = delta(start, end)
+            while end + 1 < count and delta(end, end + 1) == step:
+                end += 1
+            end += 1
+        if end - start >= min_length:
+            plain.extend(pairs[start:end])
+            start = end
+            continue
+        best = (0, 0)  # covered pairs, period
+        largest = min(MAX_COPY_PERIOD, (count - start) // MIN_REPETITIONS)
+        for period in range(2, largest + 1):
+            # quick test on the first pair of the body
+            first = delta(start, start + period)
+            if delta(start + period, start + 2 * period) != first:
+                continue
+            if (
+                start + 3 * period < count
+                and delta(start + 2 * period, start + 3 * period) != first
+            ):
+                continue
+            repeated = repetitions(start, period)
+            if repeated >= MIN_REPETITIONS and repeated * period > best[0]:
+                best = (repeated * period, period)
+        if best[0] == 0:
+            plain.append(pairs[start])
+            start += 1
+            continue
+        if plain:
+            lines += _assignments("m", "m", plain, min_length)
+            plain = []
+        covered, period = best
+        body = []
+        for j in range(period):
+            d_step, s_step = delta(start + j, start + period + j)
+            body.append(
+                f"{_strided(destinations[start + j], d_step)}={_strided(sources[start + j], s_step)};"
+            )
+        lines.append(
+            f"  for (i=0; i<{covered // period}; i++) {{\n    " + "\n    ".join(body) + "\n  }"
+        )
+        start += covered
+    if plain:
+        lines += _assignments("m", "m", plain, min_length)
+    return lines
+
+
+def _periodic_loop(run: _Periodic, table: InstructionTable, slot: list[int]) -> str:
+    """C loop computing a periodic run (:func:`_periodic_runs`), in the same order."""
+    lines = []
+    for k, steps in zip(run.body, run.steps):
+        slots = [slot[k], *[slot[i] for i in table.operands[k]]]
+        places = [_strided(first, step) for first, step in zip(slots, steps)]
+        text = _statement(places[0], table.types[k], table.parameters[k], places[1:])
+        lines.append(text.replace("\n  ", "\n    "))
+    body = "\n    ".join(lines)
+    return f"for (i=0; i<{run.count}; i++) {{\n    {body}\n  }}"
+
+
+@dataclass
+class _Unit:
+    """A loop nest, or a ``scalar`` node with all of its instructions.
+
+    Attributes:
+        instruction (int): the block instruction (index in the program).
+        target (int): the class it writes (see :func:`generate_c_blocks`).
+        reads (set[int]): the classes it reads.
+        items (list[tuple[str, int]]): its C code, in pieces with the number of operands each
+            (for the split into functions).
+        loops (bool): whether a piece uses the loop index ``i`` of the scalar runs.
+    """
+
+    instruction: int
+    target: int
+    reads: set[int] = field(default_factory=set)
+    items: list[tuple[str, int]] = field(default_factory=list)
+    loops: bool = False
+
+
+@dataclass
+class BlockCCode:
+    """Generated C code of a computation, from its block instructions.
+
+    Attributes:
+        source (str): the ``.c`` file.
+        header (str): the ``.h`` file (the state struct and the prototypes).
+        program (BlockProgram): the block instructions.
+        base (list[int]): position in ``m`` of each storage.
+        groups (list[list[int]]): the block instructions of each group, in order.
+        slot_count (int): number of doubles of ``m``.
+        instruction_count (int): number of loop nests and scalar instructions computed.
+        operand_count (int): number of operands they read (a loop nest counts its body's).
+        loop_nests (int): number of loop nests written (one per block instruction of a group,
+            and per block of the sets, gets and copies).
+        scalar_instructions (int): number of scalar instructions (of the ``scalar`` nodes).
+        nest_texts (list[str]): the C text of each loop nest of the groups (outside the
+            ``scalar`` nodes), in order, for the scaling tests.
+    """
+
+    source: str
+    header: str
+    program: BlockProgram
+    base: list[int]
+    groups: list[list[int]]
+    slot_count: int
+    instruction_count: int
+    operand_count: int
+    loop_nests: int
+    scalar_instructions: int
+    nest_texts: list[str]
+
+    @property
+    def group_count(self) -> int:
+        """int: number of dependency groups."""
+        return len(self.groups)
+
+
+def _address(array: str, constant: int, strides: list[tuple[str, int]]) -> str:
+    """``array[constant+k0*s0+...]`` (terms of stride 0 left out)."""
+    text = str(constant)
+    for name, stride in strides:
+        if stride == 0:
+            continue
+        sign = "+" if stride > 0 else "-"
+        magnitude = abs(stride)
+        text += f"{sign}{name}" if magnitude == 1 else f"{sign}{name}*{magnitude}"
+    if text.startswith("0+"):
+        text = text[2:]
+    elif text.startswith("0-"):
+        text = text[1:]
+    return f"{array}[{text}]"
+
+
+class _Nest:
+    """The loops over a box, with an optional triangle ``k_j <= k_i + d``.
+
+    Attributes:
+        counts (tuple[int, ...]): the box, innermost coordinate first.
+        triangle (tuple[int, int, int] | None): the triangle, or None for the whole box.
+        live (list[int]): the coordinates looped over (those of one value are left out, at 0,
+            unless the triangle reads them).
+        order (list[int]): the live coordinates, outermost first.
+    """
+
+    counts: tuple[int, ...]
+    triangle: tuple[int, int, int] | None
+    live: list[int]
+    order: list[int]
+
+    def __init__(
+        self,
+        counts: tuple[int, ...],
+        triangle: tuple[int, int, int] | None,
+        inner: frozenset[int] = frozenset(),
+    ) -> None:
+        """The loops over a box; the coordinates of ``inner`` go innermost (in the box's order
+        otherwise), except with a triangle, whose loops keep the box's order."""
+        self.counts = counts
+        self.triangle = triangle
+        keep = set(triangle[:2]) if triangle is not None else set()
+        self.live = [c for c, n in enumerate(counts) if n != 1 or c in keep]
+        order = list(reversed(self.live))
+        if triangle is None:
+            order = [c for c in order if c not in inner] + [c for c in order if c in inner]
+        self.order = order
+
+    @property
+    def empty(self) -> bool:
+        """bool: whether the box has no point."""
+        return any(n == 0 for n in self.counts)
+
+    def address(self, array: str, constant: int, strides: tuple[int, ...]) -> str:
+        """The entry of ``array`` at position ``constant + strides . k``."""
+        return _address(array, constant, [(f"k{c}", strides[c]) for c in self.live])
+
+    def wrap(self, body: str, hoist: tuple[int, str, str] | None = None) -> list[str]:
+        """The loop nest around ``body`` (C statements separated by newlines), as lines
+        indented by two spaces; ``hoist`` ``(depth, before, after)`` puts the statements
+        ``before`` and ``after`` around the loops from ``depth`` on (0 the outermost)."""
+        lines = []
+        indent = "  "
+        closing: list[str] = []
+        position = {c: n for n, c in enumerate(self.order)}
+        for depth, c in enumerate(self.order):
+            if hoist is not None and depth == hoist[0]:
+                lines.append(f"{indent}{{ {hoist[1]}")
+                closing.append(f"{indent}  {hoist[2]} }}")
+                indent += "  "
+            low = "0"
+            condition = f"k{c}<{self.counts[c]}"
+            if self.triangle is not None:
+                i, j, d = self.triangle
+                if c == j and position[i] < position[j]:
+                    condition += f" && k{c}<=k{i}+({d})"
+                elif c == i and position[j] < position[i]:
+                    low = f"(k{j}-({d})>0?k{j}-({d}):0)"
+            lines.append(f"{indent}for (ptrdiff_t k{c}={low}; {condition}; k{c}++) {{")
+            closing.append(f"{indent}}}")
+            indent += "  "
+        lines += [indent + line for line in body.split("\n")]
+        lines += reversed(closing)
+        return lines
+
+
+def _nest_statement(
+    instruction: BlockInstruction, target: str, x: list[str], index: str, constant: str
+) -> str:
+    """C statement(s) of one point of a loop nest (see the table of
+    :mod:`~pytenscalc.codegen.core.block_instructions`): ``target`` is the target's entry,
+    ``x`` the operands', ``index`` the point's index in box order (for ``load_array``) and
+    ``constant`` the name of its array."""
+    type_ = instruction.type
+    parameters = instruction.parameters
+    if type_ == "load":
+        return f"{target}={_number(parameters)};"
+    if type_ == "load_array":
+        return f"{target}={constant}[{index}];"
+    if type_ == "product":
+        if parameters not in (1, -1):
+            raise NotImplementedError(f"product with the factor {parameters}")
+        product = "*".join(x)
+        if instruction.accumulate:
+            return f"{target}{'+' if parameters == 1 else '-'}={product};"
+        return f"{target}={product};" if parameters == 1 else f"{target}=-({product});"
+    if type_ == "sum":
+        terms = []
+        start = 0
+        for sign, factors in parameters:
+            if sign not in (1, -1):
+                raise NotImplementedError(f"sum with the factor {sign}")
+            product = "*".join(x[start : start + factors])
+            start += factors
+            terms.append(("+" if sign == 1 else "-") + product)
+        total = "".join(terms)
+        if instruction.accumulate:
+            return f"{target}+={total};" if total[0] == "+" else f"{target}+=({total});"
+        return f"{target}={total[1:] if total[0] == '+' else total};"
+    if not instruction.accumulate:
+        if type_ == "div":
+            return f"{target}={x[0]}/{x[1]};"
+        if type_ == "componentwise":
+            name, function_parameters = parameters
+            return f"{target}=({function(name).c_template(x[0], *function_parameters)});"
+        if type_ in ("min", "max"):
+            return _statement(target, type_, None, x).replace("\n  ", "\n")
+        raise NotImplementedError(f"loop nest of {type_}")
+    if type_ in ("min", "max"):
+        c_function = "fmin" if type_ == "min" else "fmax"
+        return "\n".join(f"{target}={c_function}({target},{a});" for a in x)
+    if type_ == "sqr":
+        return f"{target}+={x[0]}*{x[0]};"
+    if type_ == "max_abs":
+        return f"{target}=fmax({target},fabs({x[0]}));"
+    if type_ in ("any", "all"):
+        operator = "||" if type_ == "any" else "&&"
+        return f"{target}=({target}!=0 {operator} {x[0]}!=0)?1.0:0.0;"
+    if type_ == "clp":
+        return f"if ({x[1]}<0 && -{x[0]}/{x[1]}<{target}) {target}=-{x[0]}/{x[1]};"
+    raise NotImplementedError(f"accumulation of {type_}")
+
+
+# ----------------------------------------------------------------------------------------------
+# the stage path: LDL, LU and solves on stages (ldl_ordering="stages", core/stage_ldl.py and
+# core/stage_lu.py)
+# ----------------------------------------------------------------------------------------------
+
+
+@dataclass
+class _StageIsland:
+    """An ``ldl`` or ``lu`` node factored on stages, with its consumers' programs.
+
+    Attributes:
+        slots (Slots): the slots of the factor and of the consumers' vectors (placed).
+        region (int): position in ``m`` of slot 0.
+        ldl (Program): the numeric LDL or LU.
+        solves (dict[int, tuple[str, Program]]): for each ``mldivide`` consumer, the namespace of
+            its vector and its program.
+        unit_class (int): the class of the factorization node's unit.
+        runs (list[MatchedRun] | None): for an ``lu``, the row permutation ``P`` of its matrix
+            (the factor is that of ``P W``, so a solve permutes the rows of its vector).
+    """
+
+    slots: Slots
+    region: int
+    ldl: Program
+    solves: dict[int, tuple[str, Program]]
+    unit_class: int = -1
+    runs: list[MatchedRun] | None = None
+
+
+def _stage_place(island: _StageIsland, key: tuple, shift: int = 0) -> int:
+    return island.region + island.slots.slot(key) + island.slots.step(key, shift)
+
+
+def _balanced_sum(terms: list[str]) -> str:
+    """The sum of ``terms`` as a balanced tree of additions, so that its chain of dependent
+    operations is about log2 of their number long (a plain ``a - x - y - ...`` is evaluated left
+    to right, one dependent operation per term)."""
+    while len(terms) > 1:
+        pairs = [f"{a} + {b}" for a, b in zip(terms[::2], terms[1::2])]
+        terms = [f"({pair})" for pair in pairs] + terms[2 * len(pairs) :]
+    return terms[0]
+
+
+def _minus_sum(first: str | None, terms: list[str]) -> str:
+    """``first - (sum of terms)``, the sum balanced (``first`` None for zero)."""
+    if not terms:
+        return first if first is not None else "0"
+    total = _balanced_sum(terms)
+    if len(terms) > 1:
+        total = f"({total})"
+    return f"{first} - {total}" if first is not None else f"-{total}"
+
+
+def _fmax_tree(terms: list[str]) -> str:
+    """The largest of the C expressions ``terms``, as a balanced tree of ``fmax``."""
+    while len(terms) > 1:
+        pairs = [f"fmax({a},{b})" for a, b in zip(terms[::2], terms[1::2])]
+        terms = pairs + terms[2 * len(pairs) :]
+    return terms[0]
+
+
+def _stage_program_items(island: _StageIsland, program: Program) -> list[tuple[str, int]]:
+    """C code of a stage program, as unit items (text, operands)."""
+    formats = {
+        "recip": "{0} = 1.0/{1};",
+        "mul": "{0} = {1}*{2};",
+        "submul": "{0} -= {1}*{2};",
+        "copy": "{0} = {1};",
+    }
+
+    def column(steps: tuple, places: list[str]) -> str:
+        parts = []
+        for step in steps:
+            if step[0] == "w":
+                parts.append(f"double w{step[1]} = {places[step[2]]}*{places[step[3]]};")
+            elif step[0] in ("diagonal", "entry"):
+                value = _minus_sum(
+                    places[step[1]] if step[2] else None,
+                    [f"{places[x]}*w{m}" for x, m in step[3]],
+                )
+                if step[0] == "diagonal":
+                    parts.append(f"double v = {value}; {places[step[1]]} = v; double r = 1.0/v;")
+                elif step[4] is not None:
+                    parts.append(f"double u{step[4]} = {value}; {places[step[1]]} = u{step[4]}*r;")
+                else:
+                    parts.append(f"{places[step[1]]} = ({value})*r;")
+            elif step[0] == "inverse":
+                parts.append(f"{places[step[1]]} = r;")
+            else:
+                parts.append(f"{places[step[1]]} -= {places[step[2]]}*u{step[3]};")
+        return "{ " + " ".join(parts) + " }"
+
+    def lu_column(steps: tuple, places: list[str]) -> str:
+        parts = []
+        for step in steps:
+            if step[0] == "diagonal":
+                _, destination, given, terms, scale, threshold, absolutes = step
+                value = _minus_sum(
+                    places[destination] if given else None,
+                    [f"{places[x]}*{places[y]}" for x, y in terms],
+                )
+                parts.append(f"double v = {value};")
+                if scale is not None:  # as the scalar LU's guard_pivot (a NaN stays NaN)
+                    largest = _fmax_tree(
+                        [places[scale]] + [f"fabs({places[a]})" for a in absolutes]
+                    )
+                    parts.append(
+                        f"double g = {_number(threshold)}*{largest};"
+                        " if (fabs(v)<g) v = copysign(g,v);"
+                    )
+                parts.append(f"{places[destination]} = v; double r = 1.0/v;")
+            elif step[0] == "inverse":
+                parts.append(f"{places[step[1]]} = r;")
+            elif step[0] == "entry":
+                _, lower, upper, given, lower_terms, upper_terms, column_scale = step
+                lower_value = _minus_sum(
+                    places[lower] if given else None,
+                    [f"{places[x]}*{places[y]}" for x, y in lower_terms],
+                )
+                upper_value = _minus_sum(
+                    places[upper] if given else None,
+                    [f"{places[x]}*{places[y]}" for x, y in upper_terms],
+                )
+                raise_scale = ""
+                if column_scale is not None:  # before A[j, i] is overwritten
+                    target = places[column_scale]
+                    raise_scale = f" {target} = fmax({target},fabs({places[upper]}));"
+                parts.append(
+                    f"{{ double l = {lower_value}; double u = {upper_value};{raise_scale}"
+                    f" {places[lower]} = l*r; {places[upper]} = u; }}"
+                )
+            else:  # border
+                parts.append(f"{places[step[1]]} -= {places[step[2]]}*{places[step[3]]};")
+        return "{ " + " ".join(parts) + " }"
+
+    def statement(kind: str, places: list[str], steps: tuple = ()) -> str:
+        if kind == "column":
+            return column(steps, places)
+        if kind == "lu_column":
+            return lu_column(steps, places)
+        if kind == "scale":
+            return f"{places[0]} = {_fmax_tree([f'fabs({place})' for place in places[1:]])};"
+        if kind == "lu_backward":
+            value = _minus_sum(
+                places[0], [f"{places[2 + 2 * x]}*{places[3 + 2 * x]}" for x in range(steps)]
+            )
+            if steps:
+                value = f"({value})"
+            return f"{places[0]} = {value}*{places[1]};"
+        if kind == "forward":
+            terms, border_count = steps
+            value = _minus_sum(
+                places[0], [f"{places[1 + 2 * x]}*{places[2 + 2 * x]}" for x in range(terms)]
+            )
+            if not border_count:
+                return f"{places[0]} = {value};" if terms else ";"
+            updates = "".join(
+                f" {places[1 + 2 * terms + 2 * x]} -= {places[2 + 2 * terms + 2 * x]}*z;"
+                for x in range(border_count)
+            )
+            return f"{{ double z = {value}; {places[0]} = z;{updates} }}"
+        if kind == "backward":
+            value = _minus_sum(
+                f"{places[0]}*{places[1]}",
+                [f"{places[2 + 2 * x]}*{places[3 + 2 * x]}" for x in range(steps)],
+            )
+            return f"{places[0]} = {value};"
+        if kind == "zero":
+            return f"{places[0]} = 0;"
+        if kind != "update":
+            return formats[kind].format(*places)
+        updates = "".join(
+            f" {target} -= {source}*t;" for target, source in zip(places[2::2], places[3::2])
+        )
+        return f"{{ double t = {places[0]}*{places[1]};{updates} {places[0]} = t; }}"
+
+    items: list[tuple[str, int]] = []
+    for item in program.items:
+        if item[0] == "ops":
+            for kind, *keys in item[1]:
+                steps = keys.pop(0) if kind in SPECIFIED else ()
+                places = [f"m[{_stage_place(island, key)}]" for key in keys]
+                items.append(("  " + statement(kind, places, steps), len(keys)))
+            continue
+        _, count, body, shift, reverse = item
+        lines = []
+        for kind, *keys in body:
+            steps = keys.pop(0) if kind in SPECIFIED else ()
+            places = []
+            for key in keys:
+                step = island.slots.step(key, shift)
+                if reverse:
+                    places.append(_strided(_stage_place(island, key, count * shift), -step))
+                else:
+                    places.append(_strided(_stage_place(island, key, shift), step))
+            lines.append(statement(kind, places, steps))
+        text = "for (i=0; i<{}; i++) {{\n    {}\n  }}".format(count, "\n    ".join(lines))
+        items.append(("  " + text, sum(len(op) - 1 for op in body)))
+    return items
+
+
+def _block_lines(block: AffineBlock, access: Access, base: int) -> list[tuple]:
+    """A block's entries as lines along its longest coordinate: ``(start, step, count,
+    position, position_step)``, the subscripts ``start + k step`` stored at ``position + k
+    position_step``."""
+    counts = list(block.counts)
+    if not counts:
+        return [(block.start, tuple(0 for _ in block.start), 1, base + access.offset, 0)]
+    longest = int(np.argmax(counts))
+    others = [i for i in range(len(counts)) if i != longest]
+    lines = []
+    for combination in np.ndindex(*[counts[i] for i in others]):
+        start = list(block.start)
+        position = base + access.offset
+        for i, k in zip(others, combination):
+            start = [s + k * d for s, d in zip(start, block.steps[i])]
+            position += k * access.strides[i]
+        lines.append(
+            (tuple(start), block.steps[longest], counts[longest], position, access.strides[longest])
+        )
+    return lines
+
+
+def _folded_lines(fold: Fold | None, lines: list[tuple]) -> list[tuple]:
+    """Storage lines (:func:`_block_lines`) with their subscripts in the folded matrix's rows
+    (:class:`~pytenscalc.codegen.core.stage_ldl.Fold`), cut where the fold reverses them."""
+    if fold is None:
+        return lines
+    result = []
+    for start, step, count, position, position_step in lines:
+        two = len(start) > 1
+        r0, c0 = (start[0], start[-1]) if two else (start[0], start[0])
+        dr, dc = (step[0], step[-1]) if two else (step[0], step[0])
+        if count == 1:
+            dr = dc = 0
+        for k, line in fold.lines(Line(r0, c0, dr, dc, count)):
+            result.append(
+                (
+                    (line.r0, line.c0) if two else (line.r0,),
+                    (line.dr, line.dc) if two else (line.dr,),
+                    line.count,
+                    position + k * position_step,
+                    position_step,
+                )
+            )
+    return result
+
+
+def _permuted_lines(runs: list[MatchedRun] | None, lines: list[tuple]) -> list[tuple]:
+    """Storage lines (:func:`_block_lines`) with their first subscript (the row) in the rows of
+    ``P W`` (:func:`~pytenscalc.codegen.core.stage_lu.permuted_rows`), cut where the rows leave a
+    run of the matching; unchanged without runs."""
+    if runs is None:
+        return lines
+    result = []
+    for start, step, count, position, position_step in lines:
+        row_step = step[0] if count > 1 else 0
+        for k, row, moved, stay in permuted_rows(runs, start[0], row_step, count):
+            rest = tuple(s + k * d for s, d in zip(start[1:], step[1:]))
+            result.append(
+                (
+                    (row, *rest),
+                    (moved, *step[1:]),
+                    stay,
+                    position + k * position_step,
+                    position_step,
+                )
+            )
+    return result
+
+
+def _slot_statements(places: list[int], storage: list[int] | None, into_slots: bool) -> list[str]:
+    """Statements copying entries between the slots ``places`` and the storage ``storage`` (into
+    the slots if ``into_slots``, else out of them), or zeroing the slots when ``storage`` is None:
+    one loop per run of entries whose places move by constant steps, else one statement per entry.
+
+    The runs are found on the places, as a run of slots can end anywhere: the LU's keys
+    (:func:`~pytenscalc.codegen.core.stage_lu.entry_key`) along a line can change between ``L``
+    and ``U`` and back, often every other entry (the pivots of a chain alternate between its
+    rows), so the entries are also tried as up to ``COPY_PERIODS`` interleaved lines, and the
+    split with the fewest statements kept."""
+
+    def statement(slot_place: str, storage_place: str | None) -> str:
+        if storage_place is None:
+            return f"{slot_place} = 0;"
+        return (
+            f"{slot_place} = {storage_place};" if into_slots else f"{storage_place} = {slot_place};"
+        )
+
+    def run_end(places: list[int], storage: list[int] | None, k: int) -> int:
+        """The end of the longest run from entry k."""
+        count = len(places)
+        end = k + 1
+        if end < count:
+            slot_step = places[end] - places[k]
+            storage_step = storage[end] - storage[k] if storage is not None else 0
+            while (
+                end < count
+                and places[end] - places[end - 1] == slot_step
+                and (storage is None or storage[end] - storage[end - 1] == storage_step)
+            ):
+                end += 1
+        return end
+
+    def runs(places: list[int], storage: list[int] | None) -> list[str]:
+        result = []
+        count = len(places)
+        k = 0
+        while k < count:
+            end = run_end(places, storage, k)  # the run is k .. end - 1
+            if end - k < 3:
+                end = k + 1  # a loop of two is longer than two statements
+            if end - k > 1:
+                slot_step = places[k + 1] - places[k]
+                storage_step = storage[k + 1] - storage[k] if storage is not None else 0
+            if end - k == 1:
+                result.append(
+                    "  "
+                    + statement(f"m[{places[k]}]", None if storage is None else f"m[{storage[k]}]")
+                )
+            else:
+                text = statement(
+                    _strided(places[k], slot_step),
+                    None if storage is None else _strided(storage[k], storage_step),
+                )
+                result.append(f"  for (i=0; i<{end - k}; i++) {text}")
+            k = end
+        return result
+
+    best = runs(places, storage)
+    for period in range(2, min(COPY_PERIODS, len(places)) + 1):
+        if len(best) <= period:
+            break
+        split = [
+            text
+            for r in range(period)
+            for text in runs(places[r::period], None if storage is None else storage[r::period])
+        ]
+        if len(split) < len(best):
+            best = split
+    return best
+
+
+def _stage_copies(
+    island: _StageIsland,
+    lines: list[tuple],
+    key_of: Callable[[tuple[int, ...]], tuple],
+    into_slots: bool,
+) -> list[tuple[str, int]]:
+    """Copies between storage lines and slots (``key_of`` gives the slot's key of a subscript),
+    into the slots if ``into_slots``, else out of them (:func:`_slot_statements`)."""
+    items: list[tuple[str, int]] = []
+    for start, step, count, position, position_step in lines:
+        places = [
+            _stage_place(island, key_of(tuple(s + j * d for s, d in zip(start, step))))
+            for j in range(count)
+        ]
+        storage = [position + j * position_step for j in range(count)]
+        items += [(text, 2) for text in _slot_statements(places, storage, into_slots)]
+    return items
+
+
+def _stage_transposed_zeros(
+    island: _StageIsland, lines: list[tuple], key_of: Callable[[tuple[int, ...]], tuple]
+) -> list[tuple[str, int]]:
+    """Zeros in the slots of the transposed entries that the matrix of the storage lines
+    ``lines`` (two subscripts) lacks: the LU program reads both orientations of each pair of
+    rows coupled in its pattern."""
+    entries = {
+        (start[0] + j * step[0], start[1] + j * step[1])
+        for start, step, count, _, _ in lines
+        for j in range(count)
+    }
+    items: list[tuple[str, int]] = []
+    for start, step, count, _, _ in lines:
+        places = []
+        for j in range(count):
+            r, c = start[0] + j * step[0], start[1] + j * step[1]
+            if (c, r) not in entries:
+                places.append(_stage_place(island, key_of((c, r))))
+        items += [(text, 1) for text in _slot_statements(places, None, True)]
+    return items
+
+
+def _stage_unit(
+    index: int,
+    k: int,
+    unit_class: int,
+    program: BlockProgram,
+    base: list[int],
+    islands: dict[int, _StageIsland],
+    total: int,
+    consumers: dict[int, list[int]],
+) -> tuple[_Unit, int] | None:
+    """The unit of a node of the stage path (an ``ldl`` or ``lu`` factored on stages, or its
+    ``ldl_d`` or ``mldivide``), with the new end of ``m``; None for any other node."""
+    graph = program.graph
+    node = graph.nodes[k]
+    factors = program.blocks.stage_factors
+    if node.kind == "lu" and k in factors:
+        return _stage_lu_unit(index, k, unit_class, program, base, islands, total, consumers)
+    if node.kind == "ldl" and k in factors:
+        factor = factors[k]
+        ldl = ldl_program(factor)
+        solves = {}
+        for c in consumers.get(k, []):
+            if graph.nodes[c].kind == "mldivide":
+                solves[c] = (f"y{c}", solve_program(factor, ldl.slots, f"y{c}"))
+        ldl.slots.place()
+        island = _StageIsland(ldl.slots, total, ldl, solves, unit_class)
+        islands[k] = island
+        unit = _Unit(index, unit_class)
+        unit.loops = True
+        matrix = graph.operands[k][0]
+        lines = _folded_lines(
+            factor.fold,
+            [
+                line
+                for block, view in zip(
+                    program.blocks.sparsities[matrix].blocks, program.views[matrix]
+                )
+                for line in _block_lines(block, view, base[view.storage])
+            ],
+        )
+        # the lower triangle only: both triangles fill the same slots
+        lines = [
+            line
+            for line in lines
+            if max(
+                line[0][0] - line[0][-1],
+                line[0][0] - line[0][-1] + (line[2] - 1) * (line[1][0] - line[1][-1]),
+            )
+            >= 0
+        ]
+        unit.items += _stage_copies(island, lines, lambda sub: ldl.slots.key("F", *sub), True)
+        unit.items += _stage_program_items(island, ldl)
+        unit.reads |= {view.storage for view in program.views[matrix]}
+        return unit, total + ldl.slots.size
+    if node.kind not in ("ldl_d", "mldivide") or graph.operands[k][0] not in islands:
+        return None
+    island = islands[graph.operands[k][0]]
+    slots = island.slots
+    unit = _Unit(index, unit_class, {island.unit_class})
+    unit.loops = True
+    outputs = [
+        line
+        for block, view in zip(program.blocks.sparsities[k].blocks, program.views[k])
+        for line in _block_lines(block, view, base[view.storage])
+    ]
+    fold = program.blocks.stage_factors[graph.operands[k][0]].fold
+    if node.kind == "mldivide":
+        namespace, solve = island.solves[k]
+        b = graph.operands[k][1]
+        covered = sum(block.size for block in program.blocks.sparsities[b].blocks)
+        partial = covered < node.shape[0]
+        if partial and namespace in slots.base:
+            # rows without an entry of b start at zero
+            size = slots.widths[namespace] * slots.stages.count
+            first = island.region + slots.base[namespace]
+            unit.items.append((f"  memset(m+{first},0,{size}*sizeof(double));", 1))
+        for key in slots.layout if partial else ():
+            if key[0] == "fixed" and key[1] == namespace:
+                unit.items.append((f"  m[{island.region + slots.layout[key]}] = 0;", 1))
+        inputs = [
+            line
+            for block, view in zip(program.blocks.sparsities[b].blocks, program.views[b])
+            for line in _block_lines(block, view, base[view.storage])
+        ]
+        # P b for an LU: (P b)[column + k] = b[row + k row_step]
+        unit.items += _stage_copies(
+            island,
+            _folded_lines(fold, _permuted_lines(island.runs, inputs)),
+            lambda sub: slots.key(namespace, sub[0]),
+            True,
+        )
+        unit.reads |= {view.storage for view in program.views[b]}
+        unit.items += _stage_program_items(island, solve)
+        unit.items += _stage_copies(
+            island, _folded_lines(fold, outputs), lambda sub: slots.key(namespace, sub[0]), False
+        )
+        return unit, total
+    # ldl_d: D in pivot order
+    factor = program.blocks.stage_factors[graph.operands[k][0]]
+
+    def position(q: int) -> int:
+        for start, step, count, first, position_step in outputs:
+            offset = q - start[0]
+            if step[0] == 0:
+                if offset == 0:
+                    return first
+                continue
+            j, remainder = divmod(offset, step[0])
+            if remainder == 0 and 0 <= j < count:
+                return first + j * position_step
+        raise RuntimeError(f"internal error: entry {q} of ldl_d not stored")
+
+    q = 0
+    for item in pivot_items(factor):
+        if item[0] == "pivots":
+            for p, _ in item[1]:
+                place = _stage_place(island, slots.key("F", p, p))
+                unit.items.append((f"  m[{position(q)}] = m[{place}];", 2))
+                q += 1
+            continue
+        _, count, template, shift = item
+        size = len(template)
+        for j, (p, _) in enumerate(template):
+            key = slots.key("F", p, p)
+            first = position(q + j)
+            step = position(q + j + size) - first if count > 1 else 0
+            text = (
+                f"{_strided(first, step)} = "
+                f"{_strided(_stage_place(island, key, shift), slots.step(key, shift))};"
+            )
+            unit.items.append((f"  for (i=0; i<{count}; i++) {text}", 2))
+        q += count * size
+    return unit, total
+
+
+def _stage_lu_unit(
+    index: int,
+    k: int,
+    unit_class: int,
+    program: BlockProgram,
+    base: list[int],
+    islands: dict[int, _StageIsland],
+    total: int,
+    consumers: dict[int, list[int]],
+) -> tuple[_Unit, int]:
+    """The unit of an ``lu`` factored on stages (:mod:`~pytenscalc.codegen.core.stage_lu`):
+    the entries of ``P W`` copied into its slots (:func:`stage_lu.entry_key`), zeros in the slots
+    of their transposed entries that ``P W`` lacks, then the LU program; with the new end of
+    ``m``."""
+    graph = program.graph
+    factor = program.blocks.stage_factors[k]
+    runs = program.blocks.row_matchings[k]
+    threshold = lu_thresholds(graph.nodes[k])[1]
+    lu = lu_program(factor, threshold)
+    solves = {}
+    for c in consumers.get(k, []):
+        solves[c] = (f"y{c}", lu_solve_program(factor, lu.slots, f"y{c}"))
+    fold = factor.fold
+    folded = fold.row if fold is not None else (lambda row: row)
+    position = {folded(p): q for q, (p, _) in enumerate(factor_pivots(factor))}
+    lu.slots.place()
+    island = _StageIsland(lu.slots, total, lu, solves, unit_class, runs)
+    islands[k] = island
+    unit = _Unit(index, unit_class)
+    unit.loops = True
+    matrix = graph.operands[k][0]
+    lines = [
+        line
+        for block, view in zip(program.blocks.sparsities[matrix].blocks, program.views[matrix])
+        for line in _block_lines(block, view, base[view.storage])
+    ]
+    lines = _folded_lines(fold, _permuted_lines(runs, lines))
+
+    def key_of(sub: tuple[int, ...]) -> tuple:
+        return entry_key(lu.slots, position, *sub)
+
+    # the program reads both orientations of each pair coupled in the factor's pattern
+    unit.items += _stage_transposed_zeros(island, lines, key_of)
+    unit.items += _stage_copies(island, lines, key_of, True)
+    unit.items += _stage_program_items(island, lu)
+    unit.reads |= {view.storage for view in program.views[matrix]}
+    return unit, total + lu.slots.size
+
+
+def _nest_code(instruction: BlockInstruction, base: list[int], constant: str) -> list[str]:
+    """The C lines of a loop nest of a group (none for an empty box)."""
+    target = instruction.target
+    assert target is not None
+    # the coordinates that do not move the target (sums, reductions) go innermost, and are
+    # accumulated in a local variable, which the compiler keeps in a register (the target, an
+    # entry of m, could be any operand for it)
+    reduced = frozenset(c for c, stride in enumerate(target.strides) if stride == 0)
+    nest = _Nest(
+        instruction.counts, instruction.triangle, reduced if instruction.accumulate else frozenset()
+    )
+    if nest.empty:
+        return []
+    place = nest.address("m", base[target.storage] + target.offset, target.strides)
+    x = [nest.address("m", base[a.storage] + a.offset, a.strides) for a in instruction.operands]
+    box = box_strides(nest.counts)
+    index = _address("", 0, [(f"k{c}", box[c]) for c in nest.live])[1:-1]
+    hoist = None
+    if instruction.accumulate:
+        depth = len(nest.order)
+        while depth > 0 and target.strides[nest.order[depth - 1]] == 0:
+            depth -= 1
+        if depth < len(nest.order):
+            hoist = (depth, f"double a={place};", f"{place}=a;")
+            place = "a"
+    combine = reduction_combine(instruction.type) if instruction.accumulate else None
+    if hoist is None or combine is None or nest.triangle is not None:
+        return nest.wrap(_nest_statement(instruction, place, x, index, constant), hoist)
+    # a minimum, maximum or clp: the innermost loop, which the accumulator does not move, with
+    # independent accumulators over interleaved points (c_backend.split_reduction_loop)
+    inner = nest.order[-1]
+    if instruction.counts[inner] < 2 * REDUCTION_ACCUMULATORS:
+        return nest.wrap(_nest_statement(instruction, place, x, index, constant), hoist)
+
+    def statement(name: str, shift: int) -> str:
+        shifted = [
+            nest.address("m", base[a.storage] + a.offset + shift * a.strides[inner], a.strides)
+            for a in instruction.operands
+        ]
+        return _nest_statement(instruction, name, shifted, index, constant)
+
+    body = split_reduction_loop(instruction.counts[inner], statement, combine, f"k{inner}")
+    outer = copy.copy(nest)
+    outer.order = nest.order[:-1]
+    if hoist[0] == len(outer.order):
+        body = [f"{{ {hoist[1]}", *[f"  {line}" for line in body], f"  {hoist[2]} }}"]
+        hoist = None
+    return outer.wrap("\n".join(body), hoist)
+
+
+def _copy_code(
+    destination: str,
+    destination_access: tuple[int, tuple[int, ...]],
+    source: str,
+    source_access: tuple[int, tuple[int, ...]],
+    counts: tuple[int, ...],
+) -> list[str]:
+    """Lines that copy a box between two arrays at affine positions (``memcpy`` when both are
+    contiguous in box order)."""
+    nest = _Nest(counts, None)
+    if nest.empty:
+        return []
+    box = box_strides(counts)
+    size = math.prod(counts)
+    (d0, d_strides), (s0, s_strides) = destination_access, source_access
+    contiguous = all(
+        n == 1 or (a == b == c) for n, a, b, c in zip(counts, d_strides, s_strides, box)
+    )
+    if size > 1 and contiguous:
+        return [f"  memcpy({destination}+{d0},{source}+{s0},{size}*sizeof(double));"]
+    left = nest.address(destination, d0, d_strides)
+    right = nest.address(source, s0, s_strides)
+    return nest.wrap(f"{left}={right};")
+
+
+def _union_find(count: int) -> tuple[list[int], Callable[[int], int]]:
+    """Parents and the ``find`` of a union-find structure over ``count`` elements."""
+    parent = list(range(count))
+
+    def find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    return parent, find
+
+
+def generate_c_blocks(
+    code: CSparse,
+    prefix: str = "tc",
+    extra_source: str = "",
+    extra_header: str = "",
+    max_operands_per_function: int = MAX_OPERANDS_PER_FUNCTION,
+    min_instructions_for_loop: int = MIN_INSTRUCTIONS_FOR_LOOP,
+    ldl_ordering: str = "stages",
+) -> BlockCCode:
+    """C source and header of a computation, from its block instructions (the backend
+    ``c-blocks``; see the module's docstring).
+
+    Args:
+        code (CSparse): the declarations.
+        prefix (str): prefix of the names of the struct and of the functions (a C identifier).
+        extra_source (str): C code appended to the source (it may call the functions).
+        extra_header (str): declarations appended to the header.
+        max_operands_per_function (int): groups are split into C functions that read at most
+            this number of operands (a loop nest counts its body's operands).
+        min_instructions_for_loop (int): for the scalar instructions of the factorizations:
+            see :func:`~pytenscalc.codegen.backends.c.c_backend.generate_c`.
+        ldl_ordering (str): the ordering of the LDL factorizations: ``"stages"`` (the default)
+            writes an ``ldl`` whose consumers are only ``ldl_d`` and ``mldivide`` of one vector,
+            and an ``lu`` whose consumers are only ``mldivide`` of one vector, as the stage
+            programs (:mod:`~pytenscalc.codegen.core.stage_ldl`,
+            :mod:`~pytenscalc.codegen.core.stage_lu`), and the others with minimum degree; ``"minimum_degree"`` and ``"grouped"``: see
+            :func:`~pytenscalc.codegen.backends.c.c_backend.generate_c`.
+
+    Returns:
+        BlockCCode: the source, the header and the program.
+    """
+    if not prefix.isidentifier() or not prefix.isascii():
+        raise ValueError(f"the prefix must be a C identifier (not {prefix!r})")
+    graph = code.graph()
+    program = block_instructions(graph, block_sparsities(graph, ldl_ordering=ldl_ordering))
+    warn_scalar_nodes(program)
+    storages = program.storages
+    storage_count = len(storages)
+    # storages that loop nests read: a factor written into storages no loop nest reads (only the
+    # scalar nodes, which take its instructions) needs neither copies nor memory there
+    read_by_nests = {
+        access.storage
+        for instruction in program.instructions
+        if instruction.type != "scalar"
+        for access in instruction.operands
+    }
+    unread_factors = {
+        storage
+        for instruction in program.instructions
+        if instruction.type == "scalar"
+        and graph.nodes[instruction.parameters[0]].kind in _FACTORS
+        and not read_by_nests.intersection(instruction.parameters[1])
+        for storage in instruction.parameters[1]
+    }
+    base: list[int] = []
+    total = 0
+    for s, storage in enumerate(storages):
+        base.append(total)
+        if s not in unread_factors:
+            total += storage.size
+
+    # ------------------------------------------------------------------
+    # the scalar nodes: their instructions and the positions of their values
+    # ------------------------------------------------------------------
+    table = InstructionTable()
+    position: list[int] = []  # position in m of each instruction of the table
+    owner: list[int] = []  # the scalar unit that computes it (-1 for an operand entry)
+    entry_of: dict[tuple, int] = {}  # an operand entry's instruction, by class and node
+    found: dict[int, Sparsity] = {}  # the sparsity of each scalar node, in table ids
+    scalar_unit_of: dict[int, int] = {}  # node -> index of its scalar unit among the scalar units
+
+    equal = EqualEntries(program)
+    islands: dict[int, _StageIsland] = {}  # ldl nodes factored on stages
+    consumers: dict[int, list[int]] = {}
+    for c in range(len(graph.nodes)):
+        for i in graph.operands[c]:
+            consumers.setdefault(i, []).append(c)
+
+    def entry(p: int) -> int:
+        # one set per class of equal entries in each scalar node, read at the first position
+        # met (a class shared with an earlier node could add a read of another storage)
+        storage = storage_of(p)
+        key = (equal.key(storage, p - base[storage]), len(scalar_units))
+        if key not in entry_of:
+            entry_of[key] = table.add("set", ("m", p))
+            position.append(p)
+            owner.append(-1)
+        return entry_of[key]
+
+    def storage_of(p: int) -> int:
+        return bisect.bisect_right(base, p) - 1
+
+    units: list[_Unit] = []
+    scalar_units: list[int] = []  # unit index of each scalar node, in order
+    # classes: storages, then one per scalar unit
+    scalar_instructions = [i for i in program.instructions if i.type == "scalar"]
+    parent, find = _union_find(storage_count + len(scalar_instructions))
+    set_instructions: dict[str, list[BlockInstruction]] = {}
+    nest_count = 0
+    constants: list[str] = []
+    for index, instruction in enumerate(program.instructions):
+        if instruction.type == "set":
+            set_instructions.setdefault(instruction.parameters[0], []).append(instruction)
+            continue
+        if instruction.type != "scalar":
+            target = instruction.target
+            assert target is not None
+            name = f"tc_constant{len(constants)}"
+            if instruction.type == "load_array":
+                values = ",".join(_number(v) for v in instruction.parameters)
+                constants.append(f"static const double {name}[]={{{values}}};")
+            lines = _nest_code(instruction, base, name)
+            unit = _Unit(index, target.storage, {a.storage for a in instruction.operands})
+            if lines:
+                unit.items.append(("\n".join(lines), len(instruction.operands) + 1))
+                nest_count += 1
+            units.append(unit)
+            continue
+
+        # a scalar node
+        k, node_storages = instruction.parameters
+        node = graph.nodes[k]
+        unit_class = storage_count + len(scalar_units)
+        scalar_unit_of[k] = len(scalar_units)
+        scalar_units.append(len(units))
+        stage_unit = _stage_unit(index, k, unit_class, program, base, islands, total, consumers)
+        if stage_unit is not None:
+            unit, total = stage_unit
+            for s in node_storages:
+                parent[find(s)] = find(unit_class)
+            units.append(unit)
+            continue
+        args = []
+        for i in graph.operands[k]:
+            if i in found:
+                args.append(found[i])
+                continue
+            shape = graph.nodes[i].shape
+            indices = []
+            ids = []
+            for block, view in zip(program.blocks.sparsities[i].blocks, program.views[i]):
+                indices.append(_ravel_block(block, shape))
+                where = base[view.storage] + _positions(view, _grid(block.counts))
+                ids.append([entry(int(p)) for p in where])
+            empty = [np.zeros(0, dtype=np.int64)]
+            args.append(
+                _sparsity(
+                    shape,
+                    np.concatenate(indices + empty),
+                    np.concatenate([np.asarray(a, dtype=np.int64) for a in ids] + empty),
+                )
+            )
+        before = len(table)
+        if node.kind == "ldl" and k in program.blocks.orderings:
+            # in the order the blocks' fallback found, which depends only on the pattern (the
+            # ordering is most of the time); LU orders again, since its pivots come from random
+            # values that differ where equal entries share an instruction
+            result = factorize(
+                node.kind, args[0], table, node.parameters or 0.0, program.blocks.orderings[k]
+            )
+        else:
+            result = _scalarize_node(node, args, table)
+        found[k] = result
+        new = len(table) - before
+        position.extend([-1] * new)
+        owner.extend([len(scalar_units) - 1] * new)
+        copies: list[tuple[int, int]] = []  # (position, instruction) still to copy
+        shape = node.shape
+        blocks = program.blocks.sparsities[k].blocks
+        matches = not (
+            node.kind in _FACTORS
+            and len(blocks)
+            and not np.array_equal(
+                result.indices,
+                np.sort(np.concatenate([_ravel_block(block, shape) for block in blocks])),
+            )
+        )
+        if unread_factors.intersection(node_storages):
+            matches = False
+        if matches:
+            for block, storage in zip(blocks, node_storages):
+                linear = _ravel_block(block, shape)
+                where = np.searchsorted(result.indices, linear)
+                if not np.array_equal(result.indices[where], linear):
+                    raise RuntimeError("internal error: blocks of a scalar node do not match")
+                for offset, instruction_id in enumerate(result.instructions[where].tolist()):
+                    p = base[storage] + offset
+                    if instruction_id >= before and position[instruction_id] < 0:
+                        position[instruction_id] = p
+                    else:
+                        copies.append((p, instruction_id))
+        for instruction_id in range(before, len(table)):
+            if position[instruction_id] < 0:
+                position[instruction_id] = total
+                total += 1
+        unit = _Unit(index, unit_class)
+        for s in node_storages:
+            parent[find(s)] = find(unit_class)
+        computed = list(range(before, len(table)))
+        reads = set()
+        for instruction_id in computed:
+            for operand in table.operands[instruction_id]:
+                if operand < before:
+                    reads.add(operand)
+        reads.update(i for _, i in copies)
+        for operand in reads:
+            if owner[operand] < 0:
+                unit.reads.add(storage_of(position[operand]))
+            elif owner[operand] != len(scalar_units) - 1:
+                unit.reads.add(storage_count + owner[operand])
+        runs = _periodic_runs(computed, table, position, min_instructions_for_loop)
+        position_array = np.asarray(position, dtype=np.int64)  # shape: (instructions,)
+        for run in runs:
+            if isinstance(run, _Periodic):
+                operand_count = sum(len(table.operands[k]) + 1 for k in run.body)
+                unit.items.append(("  " + _periodic_loop(run, table, position), operand_count))
+                unit.loops = True
+                continue
+            first = run[0]
+            if len(run) > 1:
+                unit.items.append(
+                    ("  " + _loop(run, table, position_array), len(table.operands[first]) + 1)
+                )
+                unit.loops = True
+                continue
+            operand_slots = [position[i] for i in table.operands[first]]
+            block_text = _reduction(
+                position[first],
+                table.types[first],
+                table.parameters[first],
+                operand_slots,
+                min_instructions_for_loop,
+            )
+            if block_text is None:
+                block_text = _statement(
+                    f"m[{position[first]}]",
+                    table.types[first],
+                    table.parameters[first],
+                    [f"m[{i}]" for i in operand_slots],
+                )
+            unit.items.append(("  " + block_text, len(operand_slots) + 1))
+        pairs = [(p, position[i]) for p, i in copies]
+        for line in _periodic_assignments(pairs, min_instructions_for_loop):
+            if line.lstrip().startswith("for (i=0;"):
+                unit.loops = True
+            unit.items.append((line, 2 * max(1, line.count("="))))
+        units.append(unit)
+
+    # ------------------------------------------------------------------
+    # dependency groups over the units
+    # ------------------------------------------------------------------
+    class_count = storage_count + len(scalar_units)
+    variables = code.input_variables()
+    set_names = [v.name for v in variables]
+    set_bit = {name: 1 << b for b, name in enumerate(set_names)}
+    inputs = [0] * class_count
+    for name, instructions in set_instructions.items():
+        for instruction in instructions:
+            assert instruction.target is not None
+            inputs[find(instruction.target.storage)] |= set_bit.get(name, 0)
+    unit_class = [find(unit.target) for unit in units]
+    unit_reads = [{find(c) for c in unit.reads} for unit in units]
+    changed = True
+    while changed:
+        changed = False
+        for u in range(len(units)):
+            mask = inputs[unit_class[u]]
+            for c in unit_reads[u]:
+                mask |= inputs[c]
+            if mask != inputs[unit_class[u]]:
+                inputs[unit_class[u]] = mask
+                changed = True
+
+    def node_classes(expression) -> set[int]:
+        k = graph.index[ExpressionKey(expression)]
+        if k in scalar_unit_of:
+            return {find(storage_count + scalar_unit_of[k])}
+        return {find(view.storage) for view in program.views[k]}
+
+    outputs = [(d.name, d.expressions) for d in code.gets]
+    outputs += [(d.name, d.sources) for d in code.copies]
+    needed = [0] * class_count
+    for bit, (_, expressions) in enumerate(outputs):
+        for expression in expressions:
+            for c in node_classes(expression):
+                needed[c] |= 1 << bit
+    changed = True
+    while changed:
+        changed = False
+        for u in range(len(units) - 1, -1, -1):
+            mask = needed[unit_class[u]]
+            if not mask:
+                continue
+            for c in unit_reads[u]:
+                if needed[c] | mask != needed[c]:
+                    needed[c] |= mask
+                    changed = True
+
+    signature_group: dict[tuple[int, int], int] = {}
+    members: list[list[int]] = []
+    for u in range(len(units)):
+        c = unit_class[u]
+        if not needed[c]:
+            continue
+        group = signature_group.setdefault((inputs[c], needed[c]), len(members))
+        if group == len(members):
+            members.append([])
+        members[group].append(u)
+    group_of_unit = {u: g for g, us in enumerate(members) for u in us}
+    writers: dict[int, set[int]] = {}
+    for u, g in group_of_unit.items():
+        writers.setdefault(unit_class[u], set()).add(g)
+    uses: list[set[int]] = [set() for _ in members]
+    for u, g in group_of_unit.items():
+        for c in unit_reads[u] | {unit_class[u]}:
+            uses[g].update(writers.get(c, set()) - {g})
+    users: list[list[int]] = [[] for _ in members]
+    for g, used in enumerate(uses):
+        for other in used:
+            users[other].append(g)
+    waiting = [len(used) for used in uses]
+    ready = [(members[g][0], g) for g in range(len(members)) if waiting[g] == 0]
+    heapq.heapify(ready)
+    order: list[int] = []
+    while ready:
+        _, g = heapq.heappop(ready)
+        order.append(g)
+        for user in users[g]:
+            waiting[user] -= 1
+            if waiting[user] == 0:
+                heapq.heappush(ready, (members[user][0], user))
+    if len(order) != len(members):
+        raise RuntimeError("internal error: cycle between dependency groups")
+    groups = [members[g] for g in order]
+    signatures = {g: s for s, g in signature_group.items()}
+    group_inputs = [signatures[g][0] for g in order]
+    output_groups = {
+        name: [new for new, g in enumerate(order) if signatures[g][1] >> bit & 1]
+        for bit, (name, _) in enumerate(outputs)
+    }
+
+    # ------------------------------------------------------------------
+    # the C code
+    # ------------------------------------------------------------------
+    state = f"{prefix}_state"
+    group_count = len(groups)
+    functions: list[str] = []
+    operand_count = 0
+    for g, group in enumerate(groups):
+        parts: list[list[tuple[str, int]]] = [[]]
+        loops: list[bool] = [False]
+        count = 0
+        for u in group:
+            unit = units[u]
+            for text, size in unit.items:
+                operand_count += size - 1
+                if parts[-1] and count + size > max_operands_per_function:
+                    parts.append([])
+                    loops.append(False)
+                    count = 0
+                parts[-1].append((text, size))
+                loops[-1] = loops[-1] or (unit.loops and text.lstrip().startswith("for (i="))
+                count += size
+        for p, part in enumerate(parts):
+            lines = [f"TC_NOINLINE static void group{g}_{p}(double *m)", "{"]
+            if loops[p]:
+                lines.append("  ptrdiff_t i;")
+            lines += [text for text, _ in part]
+            lines.append("}")
+            functions.append("\n".join(lines))
+        calls = "".join(f"  group{g}_{p}(m);\n" for p in range(len(parts)))
+        functions.append(f"static void group{g}(double *m)\n{{\n{calls}}}")
+
+    def compute(name: str) -> list[str]:
+        return [f"  if (!valid[{g}]) {{ group{g}(m); valid[{g}]=1; }}" for g in output_groups[name]]
+
+    def invalidate(names: set[str]) -> list[str]:
+        bits = 0
+        for name in names:
+            bits |= set_bit.get(name, 0)
+        return [f"  valid[{g}]=0;" for g, mask in enumerate(group_inputs) if mask & bits]
+
+    def outputs_of(expression) -> list[tuple[AffineBlock, Access]]:
+        k = graph.index[ExpressionKey(expression)]
+        result = found.get(k)
+        if isinstance(result, FactorSparsity) or graph.nodes[k].kind in _FACTORS:
+            raise TypeError(f"the C backend cannot return a factorization ({expression.kind})")
+        return list(zip(program.blocks.sparsities[k].blocks, program.views[k]))
+
+    def linear(block, shape: tuple[int, ...]) -> tuple[int, tuple[int, ...]]:
+        """Row-major index of a block's entries: ``offset + steps . k``."""
+        row = [math.prod(shape[a + 1 :]) for a in range(len(shape))]
+        offset = sum(s * r for s, r in zip(block.start, row))
+        steps = tuple(sum(s * r for s, r in zip(step, row)) for step in block.steps)
+        return offset, steps
+
+    io_nests = 0
+    prototypes: list[str] = []
+    definitions: list[str] = []
+
+    def export(signature: str, body: list[str]) -> None:
+        prototypes.append(f"TC_EXPORT {signature};")
+        definitions.append(f"TC_EXPORT {signature}\n{{\n" + "\n".join(body) + "\n}")
+
+    for signature, body in lifecycle_functions(prefix, total, group_count):
+        export(signature, body)
+
+    for declaration in code.sets:
+        name = declaration.variable.name
+        body = [_STATE_LOCALS]
+        for instruction in set_instructions.get(name, []):
+            _, offset, steps = instruction.parameters
+            target = instruction.target
+            assert target is not None
+            body += _copy_code(
+                "m",
+                (base[target.storage] + target.offset, target.strides),
+                "value",
+                (offset, steps),
+                instruction.counts,
+            )
+            io_nests += 1
+        body.append("  (void)value;")
+        body += invalidate({name})
+        export(f"void {prefix}_{declaration.name}({state} *s, const double *value)", body)
+
+    for declaration in code.gets:
+        arguments = "".join(f", double *out{j}" for j in range(len(declaration.expressions)))
+        body = [_STATE_LOCALS] + compute(declaration.name)
+        for j, expression in enumerate(declaration.expressions):
+            size = math.prod(expression.shape)
+            body.append(f"  memset(out{j},0,{size}*sizeof(double));")
+            for block, view in outputs_of(expression):
+                body += _copy_code(
+                    f"out{j}",
+                    linear(block, expression.shape),
+                    "m",
+                    (base[view.storage] + view.offset, view.strides),
+                    block.counts,
+                )
+                io_nests += 1
+        export(f"void {prefix}_{declaration.name}({state} *s{arguments})", body)
+
+    buffer_size = 1
+    for declaration in code.copies:
+        body = [_STATE_LOCALS, "  double *t=s->copy;"] + compute(declaration.name)
+        starts = []
+        position_in_buffer = 0
+        for source in declaration.sources:
+            size = math.prod(source.shape)
+            starts.append(position_in_buffer)
+            body.append(f"  memset(t+{position_in_buffer},0,{size}*sizeof(double));")
+            for block, view in outputs_of(source):
+                offset, steps = linear(block, source.shape)
+                body += _copy_code(
+                    "t",
+                    (position_in_buffer + offset, steps),
+                    "m",
+                    (base[view.storage] + view.offset, view.strides),
+                    block.counts,
+                )
+                io_nests += 1
+            position_in_buffer += size
+        buffer_size = max(buffer_size, position_in_buffer)
+        for destination, start in zip(declaration.destinations, starts):
+            for instruction in set_instructions.get(destination.name, []):
+                _, offset, steps = instruction.parameters
+                target = instruction.target
+                assert target is not None
+                body += _copy_code(
+                    "m",
+                    (base[target.storage] + target.offset, target.strides),
+                    "t",
+                    (start + offset, steps),
+                    instruction.counts,
+                )
+                io_nests += 1
+        body += invalidate({d.name for d in declaration.destinations})
+        export(f"void {prefix}_{declaration.name}({state} *s)", body)
+
+    header = state_header(prefix, total, group_count, buffer_size, prototypes, extra_header)
+    lines = source_preamble(prefix)
+    if constants:
+        lines.append("\n".join(constants))
+    lines += functions
+    lines += definitions
+    if extra_source:
+        lines.append(extra_source.rstrip("\n"))
+    instruction_count = sum(len(units[u].items) for group in groups for u in group)
+    return BlockCCode(
+        "\n\n".join(lines) + "\n",
+        header,
+        program,
+        base,
+        [[units[u].instruction for u in group] for group in groups],
+        total,
+        instruction_count,
+        operand_count,
+        nest_count + io_nests,
+        len(table) - len(entry_of),
+        [
+            text
+            for group in groups
+            for u in group
+            if program.instructions[units[u].instruction].type != "scalar"
+            for text, _ in units[u].items
+        ],
+    )

@@ -1,0 +1,153 @@
+"""Constraints, dual variables and packing of variables (port of ``parseConstraints.m``,
+``packVariables.m`` and ``packExpressions``).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from ..symbolic.constructors import as_expression, variable, zeros
+from ..symbolic.node import Expression, ExpressionKey
+from ..symbolic.shaping import concatenate, reshape
+from ..symbolic.substitute import substitute
+
+
+@dataclass
+class ParsedConstraints:
+    """Constraints split by type, with their dual variables.
+
+    Attributes:
+        equalities (list[Expression]): expressions that must be zero (``Gcells``).
+        inequalities (list[Expression]): expressions that must be nonnegative (``Fcells``).
+        nu_placeholders (list[Expression]): variables ``nu1_``, ``nu2_``, ... that output
+            expressions may use for the duals of the equalities.
+        lambda_placeholders (list[Expression]): variables ``lambda1_``, ``lambda2_``, ... for the
+            duals of the inequalities.
+    """
+
+    equalities: list[Expression]
+    inequalities: list[Expression]
+    nu_placeholders: list[Expression]
+    lambda_placeholders: list[Expression]
+
+
+def parse_constraints(constraints: Sequence[Expression], prefix: str = "") -> ParsedConstraints:
+    """Split constraints into equalities and inequalities (``parseConstraints.m``).
+
+    ``x == y`` becomes the equality ``x - y = 0`` and ``x >= y`` (or ``y <= x``) the inequality
+    ``x - y >= 0``.
+
+    Args:
+        constraints (Sequence[Expression]): constraints built with ``==``, ``>=`` or ``<=``.
+        prefix (str): prefix of the names of the placeholders (``P1`` gives ``P1nu1_``).
+
+    Returns:
+        ParsedConstraints: the constraints and the placeholders of their duals.
+    """
+    parsed = ParsedConstraints([], [], [], [])
+    for k, constraint in enumerate(constraints):
+        if not isinstance(constraint, Expression):
+            raise TypeError(f"constraint {k} is not an expression: {constraint!r}")
+        if constraint.kind == "iszero":
+            expression = constraint.operands[0]
+            parsed.equalities.append(expression)
+            name = f"{prefix}nu{len(parsed.nu_placeholders) + 1}_"
+            parsed.nu_placeholders.append(variable(name, expression.shape))
+        elif constraint.kind == "ispositive":
+            expression = constraint.operands[0]
+            parsed.inequalities.append(expression)
+            name = f"{prefix}lambda{len(parsed.lambda_placeholders) + 1}_"
+            parsed.lambda_placeholders.append(variable(name, expression.shape))
+        else:
+            raise NotImplementedError(f"constraint of type {constraint.kind} is not implemented")
+    return parsed
+
+
+def pack_expressions(expressions: Sequence[Expression]) -> Expression:
+    """Stack expressions, each flattened in row-major order, into one vector (``packExpressions``).
+
+    Args:
+        expressions (Sequence[Expression]): the expressions.
+
+    Returns:
+        Expression: vector with the sum of their sizes (a vector of size 0 when there are none).
+    """
+    pieces = [reshape(as_expression(e), (as_expression(e).size,)) for e in expressions]
+    if not pieces:
+        return zeros(0)
+    if len(pieces) == 1:
+        return pieces[0]
+    return concatenate(pieces, axis=0)
+
+
+def unpack(vector: Expression, shapes: Sequence[Expression]) -> list[Expression]:
+    """Pieces of a packed vector, reshaped as the given expressions (inverse of
+    :func:`pack_expressions`).
+
+    Args:
+        vector (Expression): the packed vector.
+        shapes (Sequence[Expression]): expressions with the shapes of the pieces, in order.
+
+    Returns:
+        list[Expression]: one expression per piece.
+    """
+    pieces = []
+    start = 0
+    for expression in shapes:
+        piece = vector[start : start + expression.size]
+        pieces.append(reshape(piece, expression.shape))
+        start += expression.size
+    if start != vector.size:
+        raise ValueError(f"the pieces have {start} entries, the vector {vector.size}")
+    return pieces
+
+
+def pack_variables(variables: Sequence[Expression], name: str, expressions: list) -> Expression:
+    """Replace variables by pieces of a single vector variable (``packVariables.m``).
+
+    Args:
+        variables (Sequence[Expression]): the variables, stacked in this order.
+        name (str): name of the vector variable.
+        expressions (list): expressions (or lists or dicts of them) where the variables are
+            replaced, in place.
+
+    Returns:
+        Expression: the vector variable.
+    """
+    for k, var in enumerate(variables):
+        if var.kind != "variable":
+            raise TypeError(f"can only pack variables (not {var.kind})")
+        if any(var.name == other.name for other in variables[:k]):
+            raise ValueError(f"variable {var.name} appears twice")
+    size = sum(var.size for var in variables)
+    vector = variable(name, size)
+    pieces = unpack(vector, variables)
+    for k, expression in enumerate(expressions):
+        for var, piece in zip(variables, pieces):
+            expression = substitute(expression, var, piece)
+        expressions[k] = expression
+    return vector
+
+
+def variables_in(expressions: Sequence[Expression]) -> dict[str, Expression]:
+    """The variables that the expressions depend on.
+
+    Args:
+        expressions (Sequence[Expression]): the expressions.
+
+    Returns:
+        dict[str, Expression]: the variables, by name.
+    """
+    found: dict[str, Expression] = {}
+    seen: set[ExpressionKey] = set()
+    stack = list(expressions)
+    while stack:
+        node = stack.pop()
+        if node.key in seen:
+            continue
+        seen.add(node.key)
+        if node.kind == "variable":
+            found[node.name] = node
+        stack.extend(node.operands)
+    return found

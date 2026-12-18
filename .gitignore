@@ -1,0 +1,21 @@
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+docs/_build/
+
+# git worktrees of Claude Code subagents
+.claude/worktrees/
+
+# machine-specific notes
+*.local.md
+
+# copy installed by python -m pytenscalc.debugging install-skill (master in src/pytenscalc/debugging/)
+.claude/skills/pytenscalc-debug-solver/
+.agents/skills/pytenscalc-debug-solver/
+
+# figures saved by the examples with --plot (examples/plotting.py)
+plots/
+
+# solvers generated and cached by pytenscalc (src/pytenscalc/solvers/cache.py)
+.pytenscalc-cache/

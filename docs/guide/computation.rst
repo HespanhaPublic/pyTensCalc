@@ -1,0 +1,293 @@
+Code generation for computations
+================================
+
+A *computation* is a set of expressions that are evaluated many times, for different values of
+the variables they use. pytenscalc organizes it as a dependency graph: its roots are the input
+variables, whose values the user sets, and its leaves are the output expressions, whose values the
+user gets. From this graph, pytenscalc generates a class, in Python or in C, with one method per
+input and one per group of outputs. The class recomputes a value only when an input it depends on
+has changed.
+
+The interior-point solvers of the next chapter, :doc:`optimization`, are built on this machinery:
+each solver is a generated computation, with the solver's iteration added on top.
+
+Defining a computation
+----------------------
+
+The class :class:`pytenscalc.codegen.core.csparse.CSparse` (TensCalc's ``csparse``), imported
+from :mod:`pytenscalc.codegen`, collects three kinds of declarations:
+
+- a *set*, declared with :meth:`~pytenscalc.codegen.core.csparse.CSparse.declare_set`, names a
+  variable whose value the user gives;
+- a *get*, declared with :meth:`~pytenscalc.codegen.core.csparse.CSparse.declare_get`, names one
+  or more expressions whose values the user reads, all at once;
+- a *copy*, declared with :meth:`~pytenscalc.codegen.core.csparse.CSparse.declare_copy`, assigns
+  the values of expressions to variables, for example to take one step of an iteration.
+
+Each declaration becomes a method of the generated class, with the name given in the declaration.
+The following computation evaluates the cost :math:`J(x) = \|Ax - b\|^2` of a least-squares
+problem, its gradient :math:`g` and Hessian :math:`H` with respect to :math:`x`, and takes a
+Newton step :math:`x \leftarrow x - H^{-1} g`:
+
+.. code-block:: python
+
+   import numpy as np
+
+   import pytenscalc as tc
+   from pytenscalc.codegen import CSparse
+
+   A = tc.variable("A", 3, 2)
+   b = tc.variable("b", 3)
+   x = tc.variable("x", 2)
+   J = tc.norm2(A @ x - b)
+   g = tc.gradient(J, x)
+   H = tc.hessian(J, x)
+
+   code = CSparse()
+   code.declare_set(A)  # method set_A
+   code.declare_set(b, "set_b")
+   code.declare_set(x, "set_x")
+   code.declare_get(J, "get_J")  # returns one value
+   code.declare_get([g, H], "get_gH")  # returns a tuple (g, H)
+   code.declare_copy(x, x - tc.mldivide(tc.ldl(H), g), "newton_step")
+
+The name of a set's method is optional, and defaults to ``set_<variable name>``; the names of gets
+and copies are required. Names must be valid Python identifiers, and each can be declared only
+once. The method of a get with one expression returns its value; with a list of expressions, it
+returns a tuple of their values, in the same order.
+
+A copy takes a variable, or a list of variables, and as many expressions of the same shapes. All
+the expressions are evaluated before any variable changes, so a copy such as
+``code.declare_copy([x, y], [y, x], "swap")`` swaps two values. A variable a copy assigns need not
+be declared as a set: it can hold a state the user never sets, such as a sum updated by one copy and
+reset by another. Every variable the gets and copies use must be set or assigned by a copy;
+otherwise code generation raises a :class:`ValueError`.
+
+Dependency groups and lazy recomputation
+----------------------------------------
+
+Before generating code, pytenscalc builds the graph of the computation, with
+:meth:`~pytenscalc.codegen.core.csparse.CSparse.graph`: the table of the unique nodes the gets
+and copies need (a subexpression used twice is computed once), divided into *dependency groups*.
+Nodes that depend on the same inputs and are needed by the same gets and copies form a group, and
+the generated code computes a group as a whole, as TensCalc does.
+
+Each group has a flag that says whether its values are up to date:
+
+- a set stores the new value and marks as invalid the groups that depend on that variable;
+- a get computes the invalid groups it needs, in order, and returns the values;
+- a copy computes the groups its expressions need, assigns the values, then marks as invalid the
+  groups that depend on the variables it assigned.
+
+So a value is computed only when a get or a copy asks for it, and recomputed only after one of
+the inputs it depends on has changed. The groups that the get ``get_gH`` needs show this:
+
+.. code-block:: python
+
+   graph = code.graph()
+   for group in graph.output_groups["get_gH"]:
+       print(group, sorted(graph.group_inputs[group]))
+   # 0 ['A', 'x']
+   # 1 ['A', 'b', 'x']
+   # 3 []
+   # 4 ['A', 'b', 'x']
+   # 5 ['A']
+
+The Hessian :math:`H = 2A^\top A` is in group 5, which depends only on ``A``, and group 3 holds the
+constant 2, which depends on nothing. After a call to ``set_x`` or ``newton_step``, the next
+``get_gH`` recomputes the gradient but not the Hessian, and the next ``newton_step`` reuses the
+factorization of :math:`H`, which also depends only on ``A``.
+
+Generating Python code
+----------------------
+
+The function :func:`~pytenscalc.codegen.backends.python.python_backend.compile_python` (TensCalc's
+``class2compute``) generates the source of a Python class for a computation, runs it, and returns
+the class. Each instance holds its own values, so several instances of the class can be used side
+by side:
+
+.. code-block:: python
+
+   from pytenscalc.codegen import compile_python
+
+   LeastSquares = compile_python(code, "LeastSquares")
+   problem = LeastSquares()
+   problem.set_A([[1, 0], [0, 1], [1, 1]])
+   problem.set_b([1, 2, 4])
+   problem.set_x([0, 0])
+
+   print(problem.get_J())
+   # 21.0
+   gradient, hessian = problem.get_gH()
+   print(gradient)
+   # [-10. -12.]
+   print(hessian)
+   # [[4. 2.]
+   #  [2. 4.]]
+
+   problem.newton_step()  # x is now the least-squares solution
+   print(problem.get_J().round(6))
+   # 0.333333
+   gradient, hessian = problem.get_gH()
+   print(np.abs(gradient) < 1e-12)
+   # [ True  True]
+
+The methods behave as follows:
+
+- a set method takes anything :func:`numpy.asarray` turns into an array of the variable's shape
+  (a list, a numpy array; a scalar for a variable with no dimensions), and raises a
+  :class:`ValueError` for another shape; it stores a copy of the value;
+- a get method returns new numpy arrays (a scalar expression gives an array with no dimensions),
+  which the caller can modify without changing the state of the object;
+- a copy method takes no argument and returns nothing;
+- a variable that was never set or assigned by a copy has the value NaN, so a get that uses it
+  returns NaN.
+
+The class stores values as dense numpy arrays by default. The argument ``value_format`` chooses
+another format among the classes of :mod:`pytenscalc.codegen.backends.python.formats`, all listed
+by name in :data:`~pytenscalc.codegen.backends.python.formats.VALUE_FORMATS`: ``"python"`` (dense
+arrays, the default), ``"python-sparse"`` (the nonzeros of each value, in a sparsity pattern fixed
+at code generation) and ``"python-scipy"`` (SciPy sparse matrices). The methods are the same, and
+gets always return dense arrays:
+
+.. code-block:: python
+
+   from pytenscalc.codegen.backends.python import VALUE_FORMATS
+
+   SparseLeastSquares = compile_python(
+       code, "SparseLeastSquares", value_format=VALUE_FORMATS["python-sparse"]
+   )
+   sparse_problem = SparseLeastSquares()
+   sparse_problem.set_A([[1, 0], [0, 1], [1, 1]])
+   sparse_problem.set_b([1, 2, 4])
+   sparse_problem.set_x([0, 0])
+   print(sparse_problem.get_J())
+   # 21.0
+
+Where the code goes
+~~~~~~~~~~~~~~~~~~~
+
+With no ``path`` argument, the function
+:func:`~pytenscalc.codegen.backends.python.python_backend.compile_python` keeps the source in
+memory. With ``path``, it also saves the source to that file, which imports only
+numpy and the runtime module :mod:`pytenscalc.codegen.backends.python.runtime`. The sparse formats
+keep their index arrays out of the source, in a pickle file next to it, with the suffix ``.pkl``.
+Three other functions cover the other cases:
+
+- :func:`~pytenscalc.codegen.backends.python.python_backend.generate_python` returns the source as
+  a string, to read it;
+- :func:`~pytenscalc.codegen.backends.python.python_backend.write_python` saves the source without
+  loading it;
+- :func:`~pytenscalc.codegen.backends.python.python_backend.load_python` loads a saved class, with
+  no need to build the expressions again.
+
+.. code-block:: python
+
+   from pytenscalc.codegen.backends.python import load_python, write_python
+
+   write_python(code, "LeastSquares", "least_squares.py")
+   SavedLeastSquares = load_python("least_squares.py", "LeastSquares")
+
+The generated source is plain Python, one method per declaration and one method ``_group<g>`` per
+dependency group, which makes it a good place to see what a computation does. For example, the
+method of ``set_x`` marks as invalid the groups 0, 1, 2, 4 and 7, but not 5 and 6, which hold the
+Hessian and its factorization:
+
+.. code-block:: python
+
+   from pytenscalc.codegen import generate_python
+
+   source = generate_python(code, "LeastSquares")
+   method = source[source.index("def set_x") : source.index("def get_J")]
+   for line in method.splitlines():
+       if "_valid" in line:
+           print(line.strip())
+   # self._valid[0] = False
+   # self._valid[1] = False
+   # self._valid[2] = False
+   # self._valid[4] = False
+   # self._valid[7] = False
+
+Generating C code
+-----------------
+
+The function :func:`~pytenscalc.codegen.backends.c.c_backend.compile_c` (TensCalc's
+``cmex2compute``) generates C code for the same computation, compiles it into a shared library
+with the system's C compiler (``cc`` by default), and returns a Python class with the same
+methods as the Python backend's, which calls the library through :mod:`ctypes`. The C code
+computes one scalar instruction per structural nonzero, so it exploits sparsity, and it is usually
+the fastest backend once compiled. Compiling takes time, from about a second for a small computation
+to minutes for a large one.
+
+.. code-block:: python
+
+   from pytenscalc.codegen import compile_c
+
+   LeastSquaresC = compile_c(code, "LeastSquaresC", "generated")
+   problem_c = LeastSquaresC()
+   problem_c.set_A([[1, 0], [0, 1], [1, 1]])
+   problem_c.set_b([1, 2, 4])
+   problem_c.set_x([0, 0])
+   print(problem_c.get_J())
+   # 21.0
+   problem_c.newton_step()
+   print(problem_c.get_J().round(6))
+   # 0.333333
+
+The third argument is the folder of the files, created if needed; with none, they go to a new
+temporary folder. The class name is also the name of the files and the prefix of the C functions:
+
+.. code-block:: python
+
+   from pathlib import Path
+
+   print(sorted(f.name for f in Path("generated").iterdir() if f.suffix in (".c", ".h", ".json")))
+   # ['LeastSquaresC.c', 'LeastSquaresC.h', 'LeastSquaresC.json']
+
+The folder holds the C source and header, the library (``LeastSquaresC-<hash>.so``, or
+``.dylib`` on macOS, ``.dll`` on Windows, with a hash of its code, so that a different computation
+built into the same folder gets a library of its own) and a JSON file that names the library and
+describes its functions. The C code
+uses only C99 and ``libm``, with no MATLAB headers. It keeps no global state: every function takes
+a pointer to a struct that holds the values of one instance, so instances are independent, as in
+Python. The header describes the functions, for using the library from C directly.
+
+Other functions split this work:
+
+- :func:`~pytenscalc.codegen.backends.c.c_backend.generate_c` returns the source and header, in a
+  :class:`~pytenscalc.codegen.backends.c.c_backend.CCode` object, without writing them;
+- :func:`~pytenscalc.codegen.backends.c.c_backend.build_c` writes the files and compiles them,
+  without loading the library;
+- :func:`~pytenscalc.codegen.backends.c.c_backend.load_c` loads a library that
+  :func:`~pytenscalc.codegen.backends.c.c_backend.build_c` wrote, with no need to build the
+  expressions again.
+
+.. code-block:: python
+
+   from pytenscalc.codegen.backends.c import load_c
+
+   SavedLeastSquaresC = load_c("generated", "LeastSquaresC")
+   print(SavedLeastSquaresC.build["compiler"], SavedLeastSquaresC.build["flags"])
+   # cc ['-O1']
+
+The class attribute ``build`` records how the library was built: the compiler, its flags, and the
+size of the code. The arguments ``compiler``, ``flags`` and ``extra_flags`` of
+:func:`~pytenscalc.codegen.backends.c.c_backend.compile_c` change the first two; by default,
+computations with more than a million operands compile with ``-O0`` rather than ``-O1``, since
+``-O1`` is slow to compile them.
+
+A get of the C backend cannot return a factorization (such as ``tc.ldl(H)`` itself), only values
+computed from it, such as solutions of linear systems; the Python backend returns a
+:class:`~pytenscalc.symbolic.evaluate.Factorization` object.
+
+Differences from TensCalc
+-------------------------
+
+- TensCalc generates a MATLAB class, either in MATLAB code (``class2compute``) or calling a C
+  library through ``mex`` (``cmex2compute``), configured by parameter-value pairs. pytenscalc
+  generates a Python class, in numpy or calling a C library through :mod:`ctypes`, configured by
+  keyword arguments.
+- The C code of TensCalc keeps its state in global variables. In pytenscalc, each instance of the
+  class has its own state.
+- The C functions read and write values in row-major order (numpy's default), not in MATLAB's
+  column-major order.
