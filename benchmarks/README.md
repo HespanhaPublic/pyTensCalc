@@ -33,6 +33,9 @@ All come from TensCalc's examples:
 
 ## Main results
 
+A retiming also updates the table "How fast is it?" of the user guide (`docs/guide/intro.rst`) and
+the ratios in `docs/changes.rst`.
+
 pytenscalc on December 14, 2026 (commit 73003a0, AC power, load average 3.5 to 9.4), on the six
 backends, `jax` included; TensCalc on December 9, 2026, in another session, on the same machine
 (MacBook Pro, Intel Core i7-8850H), not rerun. Solve: median of repeated solves, in ms (3 solves for

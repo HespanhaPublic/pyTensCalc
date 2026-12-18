@@ -58,26 +58,108 @@ argument ``backend`` of the solver generators (such as
    the size of the problem. When the Newton matrix has stages, as in MPC and MHE problems, its LDL
    factorization (and the LU of the equilibrium solver) is ordered and computed stage by stage,
    with loops over the stages. The state, the exported functions and the solver loop in C are
-   those of ``"c"``. It suits large structured problems, whose scalar code on ``"c"`` takes long
-   to build.
+   those of ``"c"``. It is the most scalable backend: it suits large structured problems, whose
+   scalar code on ``"c"`` takes long to build.
 
 The generated classes look the same from Python whatever the backend: they differ in the speed of
-their build and of their solves. On the benchmarks of the repository (``benchmarks/README.md``),
-the ``"c"`` solvers solve 1.5 to 3.1 times faster than TensCalc's C solvers and build in 1.2 to 54
-seconds, 4.4 to 39 times faster than TensCalc's. The ``"c-blocks"`` solvers take 0.85 to 1.16 times
-the solve time of ``"c"``, and less on the largest MPC problem; their builds grow more slowly with
-the size of the problem (14 against 23 seconds on the largest least-squares problem). The sparse Python backends solve about as fast as
-TensCalc's MATLAB code on small problems, at most 2.9 times slower, and about twice as fast on the
-largest problem. The ``"c"`` solvers solve 33 to 70 times faster than the ``"python-sparse"``
-ones. The changes from TensCalc behind these numbers are in :doc:`../changes`.
+their build and of their solves, compared in the next section. The changes from TensCalc behind
+these speeds are in :doc:`../changes`.
+
+How fast is it?
+---------------
+
+The table gives the time of one solve, in milliseconds, on four problems from TensCalc's examples,
+each solved to the same optimum by every tool (to 6 digits or better):
+
+* ``sls_box_400_32``: least squares with box constraints, dense, 32 variables;
+* ``l1l2_1000``: smoothing of 1000 measurements with L1 penalties written as inequality
+  constraints, sparse, about 5000 variables and 4000 inequalities;
+* ``mpc_dcmotor_30``: model predictive control of a DC motor, linear-quadratic, horizon 30;
+* ``mpc_unicycle_200``: model predictive control of a unicycle, nonlinear, horizon 200, about 1200
+  variables and 1000 equalities.
+
+.. Sources (update after every retiming, with the ratios and build times in the text below):
+   pyTensCalc and TensCalc columns from the main tables of benchmarks/README.md
+   (results/timings_pytenscalc.json, results/timings_tenscalc.json); CasADi and CVXPY from their
+   interleaved runs (results/timings_casadi.json, results/timings_cvxpy.json), which also give the
+   ratios quoted below the table.
+
+.. list-table:: Solve time (ms)
+   :header-rows: 1
+   :stub-columns: 1
+
+   * - Problem
+     - pyTensCalc ``"c"``
+     - pyTensCalc ``"c-blocks"`` (scalable)
+     - pyTensCalc ``"python-sparse"``
+     - TensCalc C
+     - TensCalc MATLAB
+     - CasADi (IPOPT)
+     - CVXPY (Clarabel)
+   * - ``sls_box_400_32``
+     - 0.42
+     - 0.65
+     - 20.5
+     - 0.62
+     - 13.3
+     - 30.2
+     - 9.6
+   * - ``l1l2_1000``
+     - 7.1
+     - 10.2
+     - 237
+     - 16.2
+     - 421
+     - 205
+     - 32.5
+   * - ``mpc_dcmotor_30``
+     - 0.16
+     - 0.15
+     - 27.3
+     - —
+     - —
+     - 10.3
+     - 2.1
+   * - ``mpc_unicycle_200``
+     - 2.1
+     - 2.8
+     - 84
+     - —
+     - —
+     - 42.9
+     - —
+
+On a MacBook Pro (Intel Core i7-8850H, 2018), December 2026; medians of repeated solves, from the
+same starting point. TensCalc was timed on the first two problems only; CVXPY solves only convex
+problems. In runs that interleave pyTensCalc's ``"c"`` solvers with the other tools, CasADi is 21 to
+71 times slower than ``"c"`` on these problems and CVXPY 5 to 21 times. Most of CasADi's time is
+IPOPT's own work, not the evaluation of the functions, so compiling them does not help (the table
+gives CasADi's virtual machine).
+
+``"c"`` writes one instruction per structural nonzero, so its code, and its build time, grow with
+the size of the problem. ``"c-blocks"`` writes loops over blocks of entries and grows with the
+number of blocks, so it is the backend for large problems: on these small problems its solves take
+0.94 to 1.5 times as long as those of ``"c"``, and it builds the largest in 14 seconds against 23.
+On the largest MPC problem of the benchmarks (a quadcopter over 500 samples), each of its Newton
+steps takes 0.38 times as long as one of ``"c"``.
+
+The price of this speed is the build: the solvers above take 1.6 to 23 seconds to generate and
+compile, while CasADi and CVXPY build in a fraction of a second. A build is done once per problem
+structure and cached, so it is paid back after a few hundred solves, as in MPC and MHE, where the
+same problem is solved at every sampling time with new data. The full tables, with more problems,
+all the backends and CVXPYgen, are in the repository's
+`benchmarks/README.md <https://github.com/HespanhaPublic/pyTensCalc/blob/main/benchmarks/README.md>`_.
 
 Which optimizations is pyTensCalc best at?
 ------------------------------------------
 
-pyTensCalc is mostly aimed at optimizations with up to a few thousand variables and constraints,
-solved in a few milliseconds. The variables to optimize can be tensors of any number of dimensions,
-and the cost function and constraints are written as formulas with Python operators on symbolic
-tensors.
+pyTensCalc is aimed at optimizations that must be solved many times, fast. With ``"c"``, these are
+problems with up to a few thousand variables and constraints, solved in a few milliseconds. With
+``"c-blocks"``, whose code does not grow with the size of the problem, they can be larger when their
+structure repeats, as in MPC and MHE over long horizons; the largest timed so far have up to about
+5000 variables and 4000 constraints, solved in 10 to 60 milliseconds. The variables to optimize can
+be tensors of any number of dimensions, and the cost function and constraints are written as
+formulas with Python operators on symbolic tensors.
 
 The solvers use primal-dual interior-point methods, with the gradient and the Hessian of the
 Lagrangian computed symbolically, so no derivative has to be written by hand. Besides minimization

@@ -13,6 +13,10 @@ dependencies = [
     "scipy>=1.18.1",
 ]
 
+[project.urls]
+Documentation = "https://pytenscalc.readthedocs.io"
+Repository = "https://github.com/HespanhaPublic/pyTensCalc"
+
 [project.optional-dependencies]
 jax = [
     "jax>=0.4.38 ; platform_machine != 'x86_64' or sys_platform != 'darwin'",

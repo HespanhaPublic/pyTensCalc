@@ -3,6 +3,9 @@
 Fast solvers for nonlinear constrained optimization over tensors, generated from formulas written in
 Python.
 
+Documentation: [pytenscalc.readthedocs.io](https://pytenscalc.readthedocs.io) (user guide, API
+reference, guide for TensCalc users).
+
 ## What it does
 
 pyTensCalc turns an optimization problem written as formulas into a solver specialized to that
