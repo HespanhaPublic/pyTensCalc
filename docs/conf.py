@@ -1,11 +1,11 @@
-"""Sphinx configuration of pytenscalc's documentation.
+"""Sphinx configuration of pyTensCalc's documentation.
 
 Build from the repository root::
 
     uv run --group docs sphinx-build -W --keep-going docs docs/_build/html
 """
 
-project = "pytenscalc"
+project = "pyTensCalc"
 author = "João Hespanha"
 copyright = "2026, João Hespanha"
 
@@ -34,7 +34,7 @@ intersphinx_mapping = {
 
 exclude_patterns = ["_build"]
 html_theme = "furo"
-html_title = "pytenscalc"
+html_title = "pyTensCalc"
 
 
 def _builtin_type_references(app, doctree) -> None:

@@ -1,9 +1,9 @@
-pytenscalc
+pyTensCalc
 ==========
 
-pytenscalc is a Python port of `TensCalc <https://github.com/hespanha/tenscalc>`_, a toolbox for
+pyTensCalc is a Python port of `TensCalc <https://github.com/hespanha/tenscalc>`_, a toolbox for
 nonlinear constrained optimization over tensors. Expressions are built with Python operators on
-symbolic tensors; pytenscalc computes their derivatives symbolically and generates the code of a
+symbolic tensors; pyTensCalc computes their derivatives symbolically and generates the code of a
 primal-dual interior-point solver, in numpy (dense, sparse with a fixed pattern, or SciPy sparse)
 or in C.
 

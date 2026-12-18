@@ -2,9 +2,9 @@ Code generation for computations
 ================================
 
 A *computation* is a set of expressions that are evaluated many times, for different values of
-the variables they use. pytenscalc organizes it as a dependency graph: its roots are the input
+the variables they use. pyTensCalc organizes it as a dependency graph: its roots are the input
 variables, whose values the user sets, and its leaves are the output expressions, whose values the
-user gets. From this graph, pytenscalc generates a class, in Python or in C, with one method per
+user gets. From this graph, pyTensCalc generates a class, in Python or in C, with one method per
 input and one per group of outputs. The class recomputes a value only when an input it depends on
 has changed.
 
@@ -66,7 +66,7 @@ otherwise code generation raises a :class:`ValueError`.
 Dependency groups and lazy recomputation
 ----------------------------------------
 
-Before generating code, pytenscalc builds the graph of the computation, with
+Before generating code, pyTensCalc builds the graph of the computation, with
 :meth:`~pytenscalc.codegen.core.csparse.CSparse.graph`: the table of the unique nodes the gets
 and copies need (a subexpression used twice is computed once), divided into *dependency groups*.
 Nodes that depend on the same inputs and are needed by the same gets and copies form a group, and
@@ -284,10 +284,10 @@ Differences from TensCalc
 -------------------------
 
 - TensCalc generates a MATLAB class, either in MATLAB code (``class2compute``) or calling a C
-  library through ``mex`` (``cmex2compute``), configured by parameter-value pairs. pytenscalc
+  library through ``mex`` (``cmex2compute``), configured by parameter-value pairs. pyTensCalc
   generates a Python class, in numpy or calling a C library through :mod:`ctypes`, configured by
   keyword arguments.
-- The C code of TensCalc keeps its state in global variables. In pytenscalc, each instance of the
+- The C code of TensCalc keeps its state in global variables. In pyTensCalc, each instance of the
   class has its own state.
 - The C functions read and write values in row-major order (numpy's default), not in MATLAB's
   column-major order.

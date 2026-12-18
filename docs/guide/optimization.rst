@@ -1,7 +1,7 @@
 Constrained optimization
 ========================
 
-pytenscalc generates code to solve constrained optimizations, Nash equilibria and min-max
+pyTensCalc generates code to solve constrained optimizations, Nash equilibria and min-max
 problems. All three solvers use a primal-dual interior-point method and share most of their
 options and methods: a function builds a class from a symbolic description of the problem, and an
 instance of that class takes the values of the parameters, solves, and returns the values of
@@ -10,7 +10,7 @@ chosen expressions at the solution.
 Minimization
 ------------
 
-pytenscalc generates code to solve constrained optimizations of the form
+pyTensCalc generates code to solve constrained optimizations of the form
 
 .. math::
 
@@ -266,7 +266,7 @@ have TensCalc's defaults and names in snake case (``gradTolerance`` is ``grad_to
      - The solver only stops once the multiple added to the Hessian is below this value.
    * - ``verbose_level``
      - ``2``
-     - 0 and 1 silent (TensCalc's level 1 only adds the solve time, which pytenscalc always
+     - 0 and 1 silent (TensCalc's level 1 only adds the solve time, which pyTensCalc always
        reports), 2 a summary of each solve, 3 a line per iteration.
    * - ``c_max_operands_per_function``, ``c_max_operands_for_o1``, ``c_min_instructions_for_loop``
      - see the class
@@ -316,7 +316,7 @@ solver from several points, as that example does, is the usual remedy.
 Types of code
 -------------
 
-The argument ``backend`` selects the code that pytenscalc generates. The solver class has the same
+The argument ``backend`` selects the code that pyTensCalc generates. The solver class has the same
 methods on every backend, and gives the same results up to rounding; the backends differ in the
 time to build the class (generate and, for C, compile the code) and the time to solve.
 
@@ -624,22 +624,22 @@ Sensitivity variables
 ---------------------
 
 TensCalc can compute the sensitivity of the optimal cost with respect to some variables
-(``sensitivityVariables`` and ``Tvars2optimizeCS``). pytenscalc does not port this feature yet.
+(``sensitivityVariables`` and ``Tvars2optimizeCS``). pyTensCalc does not port this feature yet.
 
 The cache of generated solvers
 ------------------------------
 
 Generating the code of a solver, and compiling it on the C backend, takes from a fraction of a
-second to minutes. pytenscalc therefore keeps the generated code in a cache, in place of TensCalc's
+second to minutes. pyTensCalc therefore keeps the generated code in a cache, in place of TensCalc's
 pedigrees: a later call of :func:`~pytenscalc.solvers.optimize.optimize` with the same problem
 loads the class from the cache, without generating or compiling anything. The same holds for
 :func:`~pytenscalc.solvers.equilibrium.equilibrium` and :func:`~pytenscalc.solvers.minmax.minmax`.
 
 The key of an entry holds the problem (the structural hashes of its expressions, so two problems
 with the same shapes but different expressions differ), the options, the backend, the class name,
-the C compiler (also when it comes from ``CC``) and the versions of Python, pytenscalc, numpy,
+the C compiler (also when it comes from ``CC``) and the versions of Python, pyTensCalc, numpy,
 SciPy and JAX (when installed); anything else that changes makes a new entry. Unlike TensCalc's
-pedigrees, the cache is on by default. Since a change of pytenscalc's code changes the key, an entry
+pedigrees, the cache is on by default. Since a change of pyTensCalc's code changes the key, an entry
 is never reused by other code; to generate the code again anyway, pass ``cache=False`` or remove the
 entry.
 

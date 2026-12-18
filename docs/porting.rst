@@ -4,11 +4,11 @@ Guide for CasADi and CVXPY users
 This page is for readers who know `CasADi <https://web.casadi.org>`_ or `CVXPY
 <https://www.cvxpy.org>`_ and want to write the same optimization in pytenscalc. It explains the
 ideas that differ, then translates each tool's names, with a worked example per tool. The repository's
-``benchmarks/`` folder holds more pairs: the same problems in pytenscalc (``bench_pytenscalc.py``)
+``benchmarks/`` folder holds more pairs: the same problems in pyTensCalc (``bench_pytenscalc.py``)
 and in CVXPY (``bench_cvxpy.py``), written by hand, and in CasADi (``bench_casadi.py``), built from
-pytenscalc's expressions.
+pyTensCalc's expressions.
 
-The pytenscalc examples on this page use:
+The pyTensCalc examples on this page use:
 
 .. code-block:: python
 
@@ -19,11 +19,11 @@ The pytenscalc examples on this page use:
 What changes
 ------------
 
-**A solver per problem family.** pytenscalc generates the code of a solver for one problem, with
+**A solver per problem family.** pyTensCalc generates the code of a solver for one problem, with
 symbols for all the data, and returns it as a class: generating the code (and, with
 ``backend="c"``, compiling it) takes from a fraction of a second to minutes, once; each solve then
 only sets values and runs the generated code. CasADi's ``nlpsol`` with parameters ``p`` and CVXPY's
-parametrized problems (DPP) work the same way, but in pytenscalc everything that may change between
+parametrized problems (DPP) work the same way, but in pyTensCalc everything that may change between
 solves must be a parameter, since the problem's expressions are fixed when the code is generated.
 The generated solvers are cached (see :doc:`guide/optimization`, "The cache of generated
 solvers"), so building the same problem again in a later session loads it.
@@ -40,7 +40,7 @@ numpy (row-major order). ``*`` multiplies entry by entry, ``@`` is the matrix pr
 **Constraints are comparisons.** ``==``, ``>=`` and ``<=`` between expressions build the
 constraints, entry by entry; bounds on a variable are constraints too (``x >= 0``).
 
-**A primal-dual interior-point method, with exact derivatives.** pytenscalc computes the gradient
+**A primal-dual interior-point method, with exact derivatives.** pyTensCalc computes the gradient
 and the Hessian symbolically and solves with an interior-point method (described in
 :doc:`guide/optimization`), as IPOPT in CasADi or Clarabel in CVXPY. Two consequences:
 
@@ -50,7 +50,7 @@ and the Hessian symbolically and solves with an interior-point method (described
   infinity norms and maxima are written with slack variables and inequalities (see
   :ref:`operations-smoothness`).
 
-**No convexity check.** pytenscalc accepts nonconvex problems, as CasADi, but the solver finds a
+**No convexity check.** pyTensCalc accepts nonconvex problems, as CasADi, but the solver finds a
 point that satisfies the first-order conditions: a local minimum, or for a nonconvex problem
 possibly a saddle point or a maximum, which the solver then reports with the status
 ``WRONG_INERTIA`` (the option ``check_inertia``, on by default).
@@ -61,7 +61,7 @@ with the same kind of solver; neither CasADi's ``nlpsol`` nor CVXPY poses them.
 
 **Familiar names.** ``tc.quad_form``, ``tc.sumsqr``, ``tc.dot``, ``tc.multiply``, ``tc.square``,
 ``tc.fmax``, ``tc.fmin``, ``tc.vertcat`` and ``tc.horzcat`` take CVXPY's and CasADi's names; each
-returns the same expression as the pytenscalc operation the tables below give.
+returns the same expression as the pyTensCalc operation the tables below give.
 
 From CasADi
 -----------
@@ -75,7 +75,7 @@ through ``Opti`` or ``nlpsol``. The table translates the ``Opti`` stack; ``nlpso
    :widths: 45 55
 
    * - CasADi
-     - pytenscalc
+     - pyTensCalc
    * - ``opti = ca.Opti()``
      - nothing: the problem is the arguments of ``tc.optimize``
    * - ``x = opti.variable(n, m)``
@@ -125,7 +125,7 @@ through ``Opti`` or ``nlpsol``. The table translates the ``Opti`` stack; ``nlpso
    * - ``ca.fabs``, ``ca.norm_1``, ``ca.if_else``
      - not smooth: slack variables and inequalities
 
-What CasADi has and pytenscalc does not: functions and integrators inside the graph (``Function``,
+What CasADi has and pyTensCalc does not: functions and integrators inside the graph (``Function``,
 ``integrator``), callbacks, quasi-Newton Hessians, and solvers other than its own (the Hessian is
 always exact). Dynamics are written explicitly, as equalities between consecutive states.
 
@@ -156,7 +156,7 @@ duration :math:`\delta`, minimize :math:`\sum_k p_k^2 + 0.1 \sum_k u_k^2` from t
    sol = opti.solve()
    print(np.round(sol.value(u)[:3], 4))  # [-1. -1. -1.]
 
-In pytenscalc, the controls are a vector (shape ``(T,)``, not 1 by :math:`T`), the bounds two
+In pyTensCalc, the controls are a vector (shape ``(T,)``, not 1 by :math:`T`), the bounds two
 inequalities, and the initial values of ``x`` and ``u`` are given:
 
 .. code-block:: python
@@ -215,7 +215,7 @@ From CVXPY
 ----------
 
 CVXPY checks that a problem is convex by its rules (disciplined convex programming, DCP), rewrites
-it into a conic program and passes that to a solver such as Clarabel, OSQP or SCS. pytenscalc does
+it into a conic program and passes that to a solver such as Clarabel, OSQP or SCS. pyTensCalc does
 none of this rewriting: the problem is solved as written, with its derivatives.
 
 .. list-table::
@@ -223,7 +223,7 @@ none of this rewriting: the problem is solved as written, with its derivatives.
    :widths: 45 55
 
    * - CVXPY
-     - pytenscalc
+     - pyTensCalc
    * - ``x = cp.Variable(n)``, ``cp.Variable((n, m))``
      - ``x = tc.variable("x", n)``, ``tc.variable("x", n, m)``, listed in ``variables=[...]``
    * - ``p = cp.Parameter(n)``; ``p.value = value``
@@ -257,11 +257,11 @@ none of this rewriting: the problem is solved as written, with its derivatives.
 
 **Parameters anywhere.** DPP lets a parameter multiply only an expression without parameters, so a
 CVXPY model often precomputes products of data as parameters of their own (a weight times a
-matrix, the square root of a weight in a sum of squares). In pytenscalc a parameter can appear
+matrix, the square root of a weight in a sum of squares). In pyTensCalc a parameter can appear
 anywhere, in products with other parameters or inside nonlinear functions: ``tc.sum(w * (A @ x -
 b) ** 2)`` with parameters ``w``, ``A`` and ``b`` is fine.
 
-**An initial value.** CVXPY needs none; pytenscalc needs one strictly inside the inequalities. For
+**An initial value.** CVXPY needs none; pyTensCalc needs one strictly inside the inequalities. For
 the slack variables of a 1-norm, a large value does it (below, :math:`v = 1` with :math:`x = 0`).
 
 The example below is a lasso with a box, :math:`\min_x \|A x - b\|_2^2 + \gamma \|x\|_1` with
@@ -287,7 +287,7 @@ The example below is a lasso with a box, :math:`\min_x \|A x - b\|_2^2 + \gamma 
    problem.solve(solver=cp.CLARABEL)
    print(round(problem.value, 4))  # 22.0343
 
-In pytenscalc the 1-norm becomes the sum of slack variables :math:`v` with :math:`-v \le x \le v`:
+In pyTensCalc the 1-norm becomes the sum of slack variables :math:`v` with :math:`-v \le x \le v`:
 
 .. code-block:: python
 
@@ -318,6 +318,6 @@ In pytenscalc the 1-norm becomes the sum of slack variables :math:`v` with :math
    print(result.status)  # 0
    print(round(float(solver.get_outputs()["J"]), 4))  # 22.0343
 
-The cost agrees with CVXPY's to the solvers' tolerances: pytenscalc stops when its duality gap is
+The cost agrees with CVXPY's to the solvers' tolerances: pyTensCalc stops when its duality gap is
 below ``desired_duality_gap`` (default ``1e-5``), so its cost may exceed the optimum by about as
 much; tighten that option, and ``grad_tolerance`` and ``equal_tolerance``, for more digits.

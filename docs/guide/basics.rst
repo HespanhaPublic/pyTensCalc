@@ -1,14 +1,14 @@
 Basics
 ======
 
-Computations and optimizations in pytenscalc are defined with symbolic expressions: objects of the
+Computations and optimizations in pyTensCalc are defined with symbolic expressions: objects of the
 class :class:`~pytenscalc.symbolic.node.Expression`, each of which stands for a tensor whose value
 is only known when the generated code runs.
 
 What are tensors?
 -----------------
 
-In pytenscalc, tensors are multi-dimensional arrays of real numbers, as numpy arrays. The *shape* of
+In pyTensCalc, tensors are multi-dimensional arrays of real numbers, as numpy arrays. The *shape* of
 a tensor is a tuple with the number of entries along each dimension. The following table shows
 common tensors and their shapes:
 
@@ -38,13 +38,13 @@ common tensors and their shapes:
 
 .. warning::
 
-   pytenscalc distinguishes a scalar, a 1-vector and a 1-by-1 matrix, and also an :math:`n`-vector
+   pyTensCalc distinguishes a scalar, a 1-vector and a 1-by-1 matrix, and also an :math:`n`-vector
    and an :math:`n`-by-1 matrix. Adding a 2-vector to a 2-by-1 matrix is an error; an explicit
    reshape must make the shapes equal first.
 
 The one exception is a scalar: it can be combined with a tensor of any shape, with the
 understanding that the operation applies to *every entry* of the tensor (``x + 1`` adds 1 to each
-entry of ``x``). Unlike numpy, pytenscalc does not broadcast other shapes: a 3-by-4 matrix plus a
+entry of ``x``). Unlike numpy, pyTensCalc does not broadcast other shapes: a 3-by-4 matrix plus a
 4-vector is an error.
 
 Building symbolic expressions
@@ -75,7 +75,7 @@ brackets:
    print(x)  # x[3]
    print(x * x + 1)  # (tprod[3](x[3],[1],x[3],[1])+ones([3]))
 
-The node ``tprod`` is the tensor product that pytenscalc uses for all products, and the constant 1
+The node ``tprod`` is the tensor product that pyTensCalc uses for all products, and the constant 1
 was expanded to a vector of ones of the shape of ``x``. Constants with up to 4 entries are printed
 with their values, larger ones only with their shape (``constant[3,4]``). Printing shows the graph
 up to a depth of 3; the function :func:`~pytenscalc.symbolic.display.to_string` takes another depth.
@@ -90,9 +90,9 @@ name:
    print(value)  # [2. 6.]
 
 Given a list of expressions, it returns a list of values. This is meant for checking results; the
-code that pytenscalc generates (see :doc:`computation`) is much faster for repeated evaluations.
+code that pyTensCalc generates (see :doc:`computation`) is much faster for repeated evaluations.
 
-There is no global state: pytenscalc keeps no table of expressions, so there is nothing to clear
+There is no global state: pyTensCalc keeps no table of expressions, so there is nothing to clear
 before defining a new computation (TensCalc needs ``clear all``). Expressions are compared by their
 structure, with the method :meth:`~pytenscalc.symbolic.node.Expression.same_as`. Since the operator
 ``==`` builds an equality constraint for optimization problems, it cannot compare expressions, and
@@ -172,7 +172,7 @@ explicitly; the second one also takes a shape, to which the value is reshaped (i
    print(tc.as_expression(5).shape)  # ()
 
 Constants whose entries are all 0 or all 1, and identity matrices, become the special nodes
-``zeros``, ``ones`` and ``eye`` described below, which pytenscalc simplifies in later operations
+``zeros``, ``ones`` and ``eye`` described below, which pyTensCalc simplifies in later operations
 (``tc.as_expression(np.eye(3))`` prints as ``eye([3,3])``). A 2-D SciPy sparse matrix or array stays
 sparse in a constant.
 
@@ -264,7 +264,7 @@ The following functions and methods change the shape of a tensor or combine tens
        :class:`~pytenscalc.symbolic.affine.AffineBlock` objects) and zeros elsewhere. For a
        tensor ``x``, the dimension ``axis`` is expanded this way.
 
-The order of the entries matters when a reshape is combined with values: in pytenscalc, a 2-by-3
+The order of the entries matters when a reshape is combined with values: in pyTensCalc, a 2-by-3
 matrix reshaped to a 6-vector lists its first row, then its second row:
 
 .. code-block:: python

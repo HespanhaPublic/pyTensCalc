@@ -207,7 +207,7 @@ Logical-valued operations
 -------------------------
 
 In TensCalc the comparison operators are used mostly to write the constraints of optimizations, and
-in pytenscalc that is all they do: ``X == Y``, ``X >= Y`` and ``X <= Y`` build constraints, which
+in pyTensCalc that is all they do: ``X == Y``, ``X >= Y`` and ``X <= Y`` build constraints, which
 are passed to the solvers (see :doc:`optimization`). They are not logical-valued expressions.
 
 .. list-table:: Constraints
@@ -298,14 +298,14 @@ Each of these functions is a shorthand for :func:`tc.componentwise
 New entry-wise functions
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-TensCalc stores a MATLAB function handle in the expression. In pytenscalc an entry-wise function is
+TensCalc stores a MATLAB function handle in the expression. In pyTensCalc an entry-wise function is
 registered once under a name, with :func:`tc.register <pytenscalc.symbolic.componentwise.register>`,
 and expressions refer to it by that name. The registration gives:
 
 - the name;
 - a numpy function, which computes the values of the entries of an array;
 - the C expression of one entry, used by the C backend: a string where ``{x}`` stands for the
-  argument (pytenscalc puts it in parentheses, so a template such as ``{x}*{x}`` is safe);
+  argument (pyTensCalc puts it in parentheses, so a template such as ``{x}*{x}`` is safe);
 - optionally, the derivative: a function that takes the argument, an Expression, and returns the
   Expression of the derivative at each entry. Without it, the new function cannot be
   differentiated.
@@ -525,7 +525,7 @@ constraints make the problem smooth, without losing convexity:
      \min \bigl\{ v + f(x) : v \in \mathbb{R}, x \in \mathbb{R}^n, -v \le x \le v,
      F(x) \ge 0, G(x) = 0 \bigr\}.
 
-In pytenscalc, the slack variables are ordinary variables and the constraints are written with the
+In pyTensCalc, the slack variables are ordinary variables and the constraints are written with the
 comparison operators; for the 1-norm and the infinity norm:
 
 .. code-block:: python

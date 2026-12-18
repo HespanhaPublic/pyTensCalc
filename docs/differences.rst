@@ -1,7 +1,7 @@
 Differences from the published algorithms
 =========================================
 
-pytenscalc's solvers are based on two papers:
+pyTensCalc's solvers are based on two papers:
 
 .. [TC] J. P. Hespanha, "TensCalc: A toolbox to generate fast code to solve nonlinear constrained
    minimizations and compute Nash equilibria", *Mathematical Programming Computation*,
@@ -12,12 +12,12 @@ pytenscalc's solvers are based on two papers:
    guarantees", *Mathematics of Control, Signals, and Systems*, 36:381-421, 2024,
    https://doi.org/10.1007/s00498-023-00371-4 (arXiv 2205.08038).
 
-This page lists where pytenscalc does something other than what these papers describe. The
+This page lists where pyTensCalc does something other than what these papers describe. The
 differences are of two kinds, marked at the end of each item:
 
-- *(TensCalc)*: TensCalc's MATLAB code already differs from the paper, and pytenscalc follows the
+- *(TensCalc)*: TensCalc's MATLAB code already differs from the paper, and pyTensCalc follows the
   code;
-- *(pytenscalc)*: a change made by pytenscalc itself.
+- *(pyTensCalc)*: a change made by pyTensCalc itself.
 
 The :doc:`tenscalc-users` covers the differences from TensCalc that a user sees (names,
 conventions, results), and :doc:`changes` ranks the changes by their effect on speed, code size,
@@ -28,13 +28,13 @@ Building expressions
 
 - Expressions are immutable nodes compared by a structural hash, with no global table; the caches
   of derivatives and substitutions live on the nodes. [TC]_ (Section 3) keeps every expression in
-  the global table of ``Tcalculus``. *(pytenscalc)*
+  the global table of ``Tcalculus``. *(pyTensCalc)*
 - Simplifications: all those of TensCalc's ``tprod_simplify.m``, and the operands of ``plus`` are
   sorted, where [TC]_ (Section 8) lists only the removal of ``+0``, ``×0`` and ``×1``.
-  *(TensCalc)* pytenscalc also keeps a ``ones`` factor that TensCalc lost and removes unused
-  summations. *(pytenscalc)*
+  *(TensCalc)* pyTensCalc also keeps a ``ones`` factor that TensCalc lost and removes unused
+  summations. *(pyTensCalc)*
 - Constraints can be written with ``>=``, ``<=``, ``matrix_ge`` and ``matrix_le``, besides ``==``,
-  ``>`` and ``<``. *(pytenscalc)*
+  ``>`` and ``<``. *(pyTensCalc)*
 
 Symbolic processing of the solvers
 ----------------------------------
@@ -58,25 +58,25 @@ Code generation
 
 - The generated C code keeps its state in a struct of fixed size passed by pointer (no global
   variables, no ``malloc``, several instances at once), loaded in Python with :mod:`ctypes`; [TC]_
-  keeps it in one global array. *(pytenscalc)*
-- The C solver loop is generated from pytenscalc's Python solver loop, and gives the same iterates
-  bit for bit; it is not TensCalc's template ``ipmPD_CSsolver.c``. *(pytenscalc)*
+  keeps it in one global array. *(pyTensCalc)*
+- The C solver loop is generated from pyTensCalc's Python solver loop, and gives the same iterates
+  bit for bit; it is not TensCalc's template ``ipmPD_CSsolver.c``. *(pyTensCalc)*
 - The scalar instructions are split into ``noinline`` functions of at most 300 operands, compiled
   with ``-O1`` (``-O0`` above a million operands); [TC]_ uses 100 instructions per function and
-  ``-Ofast``. *(pytenscalc)*
+  ``-Ofast``. *(pyTensCalc)*
 - Runs of at least 8 similar instructions of any type become loops, as do the terms of long
   instructions and copies; [TC]_ (Remark 7.1) loops over runs of at least 50 instructions, and only
-  for ``sum``, ``sumprod`` and ``div``. *(pytenscalc)*
+  for ``sum``, ``sumprod`` and ``div``. *(pyTensCalc)*
 - Instructions are numbered in topological order as they are built (TensCalc's sort by Gwinner's
   algorithm is not used), nonzeros are stored in row-major order, memory is reused first-fit within
-  each dependency group, and values that nothing reads get no memory. *(pytenscalc)*
+  each dependency group, and values that nothing reads get no memory. *(pyTensCalc)*
 - Besides C, the code can be generated in Python: ``python`` (dense numpy), ``python-sparse``
   (sparse, with QDLDL and an ordering computed at run time) and ``python-scipy`` (SciPy's sparse
   matrices and ``splu``). These are closer to TensCalc's option of factoring with UMFPACK than to
-  permutations fixed when the code is generated. *(pytenscalc)*
+  permutations fixed when the code is generated. *(pyTensCalc)*
 - Not kept: the cmex and MATLAB class wrappers, UMFPACK's atomic factorizations, the typical values
   that guide the orderings, and the assembly output. Added: the cache of generated solvers
-  (:doc:`the package pedigrees <pedigrees/guide>`). *(pytenscalc)*
+  (:doc:`the package pedigrees <pedigrees/guide>`). *(pyTensCalc)*
 
 The solver loop
 ---------------
@@ -88,7 +88,7 @@ These apply to minimization and equilibrium; the min-max solver has its own sect
   *(TensCalc)*
 - **Scaling.** The inequalities are scaled (``scale_inequalities``, on by default), and so may be
   the cost (``scale_cost``); [TC]_ leaves these out. *(TensCalc)* The outputs are returned
-  unscaled. *(pytenscalc)*
+  unscaled. *(pyTensCalc)*
 - **Step size.** The largest step allowed by the linearization of :math:`F`, times 0.99, then
   checked on the true :math:`F`, halving the step as needed, and set to 0 below ``alpha_min``;
   [TC]_ computes the largest step from :math:`F` itself. *(TensCalc)*
@@ -105,22 +105,22 @@ These apply to minimization and equilibrium; the min-max solver has its own sect
   fall below ``add_eye_to_hessian_tolerance`` (:math:`10^{-6}`); the status is a bit mask, and
   ``max_iter`` is 200 by default. *(TensCalc)* A starting point on or outside the boundary of the
   inequalities stops with the status ``VIOLATED_CONSTRAINTS`` instead of producing NaN.
-  *(pytenscalc)*
+  *(pyTensCalc)*
 - **Not ported:** Mehrotra's correction (``skip_affine=False``) and the sensitivity outputs.
 
 The min-max solver
 ------------------
 
-[TC]_ treats a min-max problem as a Nash equilibrium. pytenscalc follows TensCalc's
+[TC]_ treats a min-max problem as a Nash equilibrium. pyTensCalc follows TensCalc's
 ``ipmPDminmax_CS.m``, which implements [MM]_ (Algorithm 1) only in part.
 
 - **Inertia control is off by default** (``adjust_add_eye_to_hessian=False``, with the multiples
   fixed at :math:`10^{-9}`), so the default solver takes plain Newton steps. On [MM]_'s Example 2,
   an equilibrium that is not a local min-max, TensCalc's default solver reports success at (0, 0).
-  *(TensCalc)* With ``check_inertia=True`` (the default), pytenscalc checks the inertia when
+  *(TensCalc)* With ``check_inertia=True`` (the default), pyTensCalc checks the inertia when
   the exit tests pass, with or without the adjustment, and returns ``WRONG_INERTIA`` instead of
   ``SUCCESS`` at a stationary point that is not a local min-max; the optimization solver has the
-  same option. *(pytenscalc)*
+  same option. *(pyTensCalc)*
 - **Lines 7-8 of [MM]_'s Algorithm 1 are missing**: raising the multiple :math:`\epsilon_x` until
   :math:`J_{zz} + \mu E` loses the desired inertia, the step that repels equilibria that are not
   min-max points. With the adjustment on, Example 2 still converges to (0, 0), and the solver exits
@@ -134,7 +134,7 @@ The min-max solver
   :math:`\Gamma` as in [MM]_'s Remark 1, and the equality rows get an extra
   :math:`-\epsilon_{eq}`. *(TensCalc)* The LDL factorization with 1×1 pivots gets the counts right
   where TensCalc's 2×2 blocks did not, but it can break down on a zero pivot (not tested).
-  *(pytenscalc)*
+  *(pyTensCalc)*
 - **No slack variables.** The Newton matrix has rows :math:`\mathrm{diag}(F/\lambda)` instead, the
   inequalities are scaled, :math:`\lambda_0 = \mu/F` and :math:`\nu_0 = 1`; [MM]_ uses slack
   variables scaled by :math:`S^{-1}`. *(TensCalc)*
@@ -142,7 +142,7 @@ The min-max solver
   :math:`b \leftarrow \sigma b` when :math:`\|g\| \le b`, :math:`\alpha \in (0, 1]` and
   :math:`\|g\| \le \delta_s`. *(TensCalc)* Two errors of TensCalc are fixed: the update of the
   multiples compares their value, not a flag, with the maximum, and the equality constraints of
-  both players are stacked, not put side by side. *(pytenscalc)*
+  both players are stacked, not put side by side. *(pyTensCalc)*
 - Not checked: whether the schedule of the multiples meets [MM]_'s stability condition (46).
 
 Linear algebra
@@ -151,32 +151,32 @@ Linear algebra
 - **LDL.** The ordering is SuperLU's minimum degree on the structure of :math:`A + A'`
   (``MMD_AT_PLUS_A``), not SYMAMD as in [TC]_; on ``c-blocks``, the Newton matrix is ordered and
   factored on the stages of its blocks where it has them (``c_ldl_ordering="stages"``, the
-  default). *(pytenscalc)* The factorization reads only the
-  lower triangle. *(pytenscalc)* The inertia is taken from the signs of ``ldl_d``, which [TC]_
+  default). *(pyTensCalc)* The factorization reads only the
+  lower triangle. *(pyTensCalc)* The inertia is taken from the signs of ``ldl_d``, which [TC]_
   leaves out. *(TensCalc)*
 - **LU.** The ordering is chosen with threshold pivoting 0.01 on random values in [1, 1.5]
-  *(TensCalc)*, computed with SuperLU *(pytenscalc)*; [TC]_ uses COLAMD on values in [0, 1].
+  *(TensCalc)*, computed with SuperLU *(pyTensCalc)*; [TC]_ uses COLAMD on values in [0, 1].
 - **LU in the C code of the equilibrium solver: perturbed pivots.** As in [TC]_, the pivots of the
   LU factorization are fixed when the code is generated, chosen from random values of the Newton
   matrix. Near a solution, one of them can cancel to 0 at run time, and [TC]_ then stops with a
   singular Newton matrix (the matrix game of ``test_scaling_is_transparent``, solved to
-  :math:`10^{-9}`). pytenscalc replaces each pivot smaller than :math:`\tau = 10^{-8}` times the
+  :math:`10^{-9}`). pyTensCalc replaces each pivot smaller than :math:`\tau = 10^{-8}` times the
   largest entry of its column by that value, with its sign (option ``lu_pivot_threshold``; the
   stage LU of ``c-blocks`` has its own, ``stage_lu_pivot_threshold``, off by default, since no
   problem tried needs it there). This is
   the static pivoting with perturbation of SuperLU_DIST; generated solvers with fixed pivots, such
   as CVXGEN and ECOS, use LDL with regularization instead. The LDL paths keep
   ``add_eye_to_hessian`` with the inertia check, since ECOS's sign-forcing regularization would
-  hide a wrong inertia. *(pytenscalc)*
+  hide a wrong inertia. *(pyTensCalc)*
 - **LU in the C code of the equilibrium solver: conditional iterative refinement.** With perturbed
   pivots, the factors are those of a nearby matrix :math:`\tilde W`, and the direction
-  :math:`dx = \tilde W^{-1} b` loses accuracy. pytenscalc refines it with the same factors,
+  :math:`dx = \tilde W^{-1} b` loses accuracy. pyTensCalc refines it with the same factors,
   :math:`dx \leftarrow dx + \tilde W^{-1}(b - W\,dx)`, at most twice (option
   ``lu_refinement_steps``), and only while the relative residual
   :math:`\|b - W\,dx\|_\infty / \|b\|_\infty` is above :math:`10^{-8}` (option
   ``lu_refinement_tolerance``). The test is made at run time by the solver loop, since the
   generated code has no branches: the code computes the direction, the residual and one refinement
-  as separate functions, and the loop calls the refinement only when needed. *(pytenscalc)*
+  as separate functions, and the loop calls the refinement only when needed. *(pyTensCalc)*
 
   - Unperturbed pivots leave relative residuals of :math:`10^{-16}` to :math:`1.2\cdot 10^{-10}`
     (a matrix game and ``mpcmhe_dcmotor``), and pivots perturbed with :math:`\tau = 10^{-2}` or
@@ -190,7 +190,7 @@ Linear algebra
     TensCalc in all 460 solves; the remaining cost is the residual of each step (first solve
     0.31 ms, against 0.21 ms with no refinement).
 - A matrix that is not factored, given to ``mldivide`` or ``mrdivide``, is factored with LU on the
-  fly. *(pytenscalc)*
+  fly. *(pyTensCalc)*
 
 Interface
 ---------
@@ -199,4 +199,4 @@ Interface
   :func:`~pytenscalc.solvers.equilibrium.equilibrium` and :func:`~pytenscalc.solvers.minmax.minmax`
   return classes whose instances have ``set_*``, ``solve`` and ``get_outputs``; the C code exports
   functions ``<prefix>_create``, ``<prefix>_init``, ``<prefix>_solve`` and ``<prefix>_free``.
-  *(pytenscalc)*
+  *(pyTensCalc)*

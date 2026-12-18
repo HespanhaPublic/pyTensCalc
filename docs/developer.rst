@@ -1,7 +1,7 @@
 Developer notes
 ===============
 
-These notes are for those who change pytenscalc itself: how the package is organized, how an
+These notes are for those who change pyTensCalc itself: how the package is organized, how an
 expression becomes a solver, the rules the code follows, and how to add an operation or a backend.
 :doc:`differences` lists where the algorithms differ from the papers they are based on, and
 :doc:`tenscalc-users` the changes from TensCalc, including the errors of TensCalc found while
@@ -51,7 +51,7 @@ The package follows the layers of TensCalc:
 ``packages/pedigrees/``
    The package ``pedigrees``, a cache of outputs keyed by their parameters, which the solvers use
    for their cache. It is a member of the uv workspace, with its own ``pyproject.toml`` and tests
-   (``packages/pedigrees/tests/``), and imports nothing from pytenscalc, so that other projects can
+   (``packages/pedigrees/tests/``), and imports nothing from pyTensCalc, so that other projects can
    use it.
 
 ``tests/``

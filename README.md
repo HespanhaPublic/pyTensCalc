@@ -5,9 +5,9 @@ Python.
 
 ## What it does
 
-pytenscalc turns an optimization problem written as formulas into a solver specialized to that
+pyTensCalc turns an optimization problem written as formulas into a solver specialized to that
 problem. The variables and parameters can be arrays of any dimension (tensors); the cost and the
-constraints are written with numpy-like operators. pytenscalc then:
+constraints are written with numpy-like operators. pyTensCalc then:
 
 - computes the gradient and the Hessian symbolically, keeping track of which entries are
   structurally zero;
@@ -85,7 +85,7 @@ longer than CVXPY's and than CasADi's interpreted solver's (details in
 
 ## Installation
 
-pytenscalc needs Python 3.12 or later, and a C compiler (`cc`) for the C backends. With
+pyTensCalc needs Python 3.12 or later, and a C compiler (`cc`) for the C backends. With
 [uv](https://docs.astral.sh/uv/), from the repository's root:
 
 ```sh
@@ -103,7 +103,7 @@ Codex, GitHub Copilot, Cursor, Gemini CLI and other agents that read skills, fol
 
 ## Relation to TensCalc
 
-pytenscalc is a port of [TensCalc](https://github.com/hespanha/tenscalc), a MATLAB toolbox by the
+pyTensCalc is a port of [TensCalc](https://github.com/hespanha/tenscalc), a MATLAB toolbox by the
 same author ([user guide](https://tenscalc.readthedocs.io); algorithms in J. P. Hespanha,
 _Mathematical Programming Computation_ 14:451-496, 2022). It keeps TensCalc's symbolic tensor
 calculus, its sparsity analysis and scalarization, and its interior-point algorithms for
@@ -124,7 +124,7 @@ What differs:
   builds 4.4 to 39 times faster.
 - **A cache of solvers by default**, keyed by the problem's structure (package
   `packages/pedigrees`), instead of FunParTools' pedigrees, which TensCalc uses only on request.
-- **Fixes.** Errors found in TensCalc are fixed in pytenscalc and listed in the guide for TensCalc
+- **Fixes.** Errors found in TensCalc are fixed in pyTensCalc and listed in the guide for TensCalc
   users ([docs/tenscalc-users.rst](docs/tenscalc-users.rst)); for example, the C backend's LU
   perturbs tiny pivots, where TensCalc's equilibrium solver could stop on a singular Newton matrix.
 - **Not ported:** TensCalc's applications (`Tmpc`, `Tmpcmhe`, the `ts*` time-series tools), the

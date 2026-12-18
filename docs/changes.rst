@@ -1,7 +1,7 @@
 Changes from TensCalc, by impact
 ================================
 
-This page lists every change pytenscalc makes to TensCalc that affects the speed of the solves, the
+This page lists every change pyTensCalc makes to TensCalc that affects the speed of the solves, the
 size of the generated code, the time of the build or the robustness of the solvers, ranked by how
 much each one matters, with the measurements behind it. Each change appears once, under its largest
 effect, with its other effects beside it. The details of each algorithm are in :doc:`differences`,
@@ -13,7 +13,7 @@ blocks of the computation. Times of one change are measured with and without it,
 problem, unless the comparison says otherwise.
 
 Overall, on TensCalc's examples (``sls_box_400_32``, ``l2_200``, ``l1l2_200``, ``l1l2_1000``),
-pytenscalc's ``c`` solvers solve 1.5 to 3.1 times faster than TensCalc's C solvers
+pyTensCalc's ``c`` solvers solve 1.5 to 3.1 times faster than TensCalc's C solvers
 (``cmex2optimizeCS``) and build 4.4 to 39 times faster (202 s against 5.2 s on
 ``sls_box_400_32``). Both were compiled with ``-O1`` for that comparison; TensCalc's default is
 ``-O0``.
@@ -130,7 +130,7 @@ Robustness
 1. **Perturbed static pivots and conditional refinement in the equilibrium solver's LU** (C
    backends). The pivots of the LU are fixed when the code is generated. Near a solution one of them
    can cancel, and TensCalc then divides by zero and stops (``SINGULAR_HESSIAN`` on the matrix game
-   of ``test_scaling_is_transparent``, solved to :math:`10^{-9}`). pytenscalc replaces each pivot
+   of ``test_scaling_is_transparent``, solved to :math:`10^{-9}`). pyTensCalc replaces each pivot
    smaller than :math:`10^{-8}` times the largest entry of its column, and refines the Newton
    direction at most twice while its relative residual is above :math:`10^{-8}`, a test made at run
    time so that the refinement costs nothing when no pivot was perturbed. On the closed loop of
@@ -140,14 +140,14 @@ Robustness
 2. **Inertia from the LDL's diagonal.** The min-max solver counts the signs of the LDL's pivots to
    check the inertia of the Newton matrix. TensCalc's MATLAB backend takes the diagonal of MATLAB's
    ``ldl``, ignoring its 2 by 2 blocks, so the counts are wrong: on case 5.5 of ``minmaxTest`` it
-   raises the regularization to about 10 and ends at the iteration limit, where pytenscalc's LDL
+   raises the regularization to about 10 and ends at the iteration limit, where pyTensCalc's LDL
    with 1 by 1 pivots stops with success at iteration 9 (verified by test).
-3. **C solver loops that compile and link.** The C solver loop is generated from pytenscalc's
+3. **C solver loops that compile and link.** The C solver loop is generated from pyTensCalc's
    Python loop, with the same iterates bit for bit, and compiles alone with
    ``cc -std=c99 -Wall -Werror``. TensCalc's template ``ipmPD_CSsolver.c`` does not compile below
    ``solverVerboseLevel`` 2 with clang 13 or later (verified by test), and its min-max template
    calls functions that are never generated, so ``cmex2minmaxCS`` cannot link (verified in the
-   code); pytenscalc's min-max solver runs in C.
+   code); pyTensCalc's min-max solver runs in C.
 4. **Fixes in the min-max solver.** The regularization update compares the multiple, not its flag,
    with its maximum; the equality constraints of the two players are stacked, not put side by side;
    and an error message names the right constraints. Iterates can differ from TensCalc's.
@@ -190,7 +190,7 @@ so this is not listed as a robustness property.
 Losses
 ------
 
-Where pytenscalc is slower, larger or does less than TensCalc:
+Where pyTensCalc is slower, larger or does less than TensCalc:
 
 - **Python backends on small problems.** Dense ``python`` solves 75 times slower than TensCalc's
   MATLAB code on ``l1l2_200``, since TensCalc's MATLAB code uses sparse matrices. ``python-scipy``

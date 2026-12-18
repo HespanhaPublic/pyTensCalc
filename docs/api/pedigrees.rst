@@ -1,8 +1,8 @@
 pedigrees: cache of outputs
 ===========================
 
-A separate package in the same repository (``packages/pedigrees``), which pytenscalc uses to cache
-its generated solvers. It imports nothing from pytenscalc, and nothing outside the standard library
+A separate package in the same repository (``packages/pedigrees``), which pyTensCalc uses to cache
+its generated solvers. It imports nothing from pyTensCalc, and nothing outside the standard library
 (numpy arrays are described only when numpy is already imported). The :doc:`guide
 <../pedigrees/guide>` explains when to use it, with examples; this page lists what it offers.
 

@@ -9,9 +9,9 @@ looks wrong, the cause is one of three kinds, and each needs a different fix:
   options unsuited to the problem;
 - **the linear algebra of the generated code**: a pivot order fixed when the code is generated (the
   C backends) meeting a zero or tiny pivot at run time;
-- **a bug in pytenscalc**.
+- **a bug in pyTensCalc**.
 
-pytenscalc installs a guide that finds which, written for an AI coding agent but readable by
+pyTensCalc installs a guide that finds which, written for an AI coding agent but readable by
 anyone, and commands for its experiments.
 
 The guide
@@ -34,7 +34,7 @@ With an AI coding agent
 
 - **Agents that read skills** (Claude Code, Codex, GitHub Copilot, Cursor, Gemini CLI, OpenCode
   and others that read the Agent Skills format, ``SKILL.md``): install the skill once, in the
-  project where you use pytenscalc,
+  project where you use pyTensCalc,
 
   .. code-block:: bash
 
@@ -47,7 +47,7 @@ With an AI coding agent
   solver, the data or how to get it, the status and what you expected); the agent picks the skill
   from its description, or you can name it (in Claude Code, type ``/pytenscalc-debug-solver``
   followed by the description). The skill loads the guide and runs the commands below. Run
-  ``install-skill`` again after upgrading pytenscalc, to update the copies.
+  ``install-skill`` again after upgrading pyTensCalc, to update the copies.
 - **Other agents**: give them the guide (the path printed by ``python -m pytenscalc.debugging
   guide``) with the description of the failure, and ask them to follow it.
 
@@ -107,5 +107,5 @@ The Newton matrix's size is the number of variables, equality constraints and in
 ``PROBLEM`` is ``path/to/module.py:function``, a function that returns the problem: ``name``,
 ``data`` (the values to set), ``build(backend, folder)`` (returns the solver class), ``mu0`` and
 ``max_iter``. The template ``example_problem.py`` sits next to the guide (and in the installed
-skill's folder). In pytenscalc's repository, ``PROBLEM`` can also be a benchmark name
+skill's folder). In pyTensCalc's repository, ``PROBLEM`` can also be a benchmark name
 (``mpc_unicycle_200``, ...).

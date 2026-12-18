@@ -5,8 +5,8 @@ pedigrees: a cache of outputs
 them back when the same computation is asked for again, in this run or in a later one. Each saved
 result is a folder (an *entry*) with the outputs and a readable file, ``pedigree.json``, that
 records the parameters that produced them: the *pedigree* of the outputs. It is a small package of
-the pyTensCalc repository (``packages/pedigrees``), with no dependencies, which pytenscalc uses to
-cache its generated solvers; it imports nothing from pytenscalc and can be used on its own.
+the pyTensCalc repository (``packages/pedigrees``), with no dependencies, which pyTensCalc uses to
+cache its generated solvers; it imports nothing from pyTensCalc and can be used on its own.
 
 When to use it
 --------------
@@ -208,7 +208,7 @@ compared with the new ones, so two keys that share those digits get two entries
 Outputs that are files
 ----------------------
 
-Some results are files, or objects that cannot be pickled (pytenscalc's compiled solvers are both).
+Some results are files, or objects that cannot be pickled (pyTensCalc's compiled solvers are both).
 For them, give ``output``, the name of the function's parameter that receives the folder to write
 into, and ``load``, which makes the result from that folder. The function then returns ``None``, or
 a dictionary of information to store in the pedigree (not part of the key). Every call returns
@@ -240,7 +240,7 @@ Choosing the cache per call
 ``folder`` and ``name`` can be functions of the parameters (the arguments by name, defaults
 filled in). A ``folder`` function that returns ``None`` runs the function without a cache: then,
 with ``load``, it writes into the argument ``output`` when the caller gives it, else into a new
-temporary folder. pytenscalc's solver generators work this way: their argument ``cache=False`` or
+temporary folder. pyTensCalc's solver generators work this way: their argument ``cache=False`` or
 ``folder=<path>`` skips the cache, and ``classname`` names the entries.
 
 .. code-block:: python

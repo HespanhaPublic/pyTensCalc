@@ -1,12 +1,12 @@
 Installation
 ============
 
-pytenscalc needs Python 3.12 or later. It is not on PyPI yet: it is installed from its repository,
+pyTensCalc needs Python 3.12 or later. It is not on PyPI yet: it is installed from its repository,
 `<https://github.com/hespanha/pyTensCalc>`_. Its dependencies are numpy, SciPy, ``qdldl`` (the
 QDLDL sparse LDL factorization, for the ``"python-sparse"`` and ``"python-scipy"`` backends) and
 ``pedigrees``, a small package of the same repository (in ``packages/pedigrees``) that keeps the
 cache of generated solvers. Unlike TensCalc, which needs the MATLAB toolboxes FunParTools and
-CmexTools, pytenscalc needs no other toolbox. The backend ``"jax"`` needs JAX, installed with the
+CmexTools, pyTensCalc needs no other toolbox. The backend ``"jax"`` needs JAX, installed with the
 extra ``jax`` (``uv add "<path to pyTensCalc>[jax]"``, or ``pip install "<path>[jax]"``; for
 GPUs, install JAX's CUDA version as JAX's documentation explains). JAX has no recent version for
 macOS on Intel processors, so the extra installs nothing there.
@@ -26,10 +26,10 @@ tests):
    uv run python -m pytest
 
 The command ``uv sync`` creates the virtual environment ``.venv`` in the repository, with
-pytenscalc installed in editable mode and the development tools (pytest, ruff). Scripts then run
+pyTensCalc installed in editable mode and the development tools (pytest, ruff). Scripts then run
 with ``uv run python <script>``; for example, ``uv run python examples/sls.py``.
 
-To use pytenscalc from another uv project, add it from the clone; uv finds ``pedigrees`` in the
+To use pyTensCalc from another uv project, add it from the clone; uv finds ``pedigrees`` in the
 clone's workspace (add the option ``--editable`` to follow changes to the clone):
 
 .. code-block:: sh
@@ -40,7 +40,7 @@ With pip
 --------
 
 In a virtual environment of your choice, install ``pedigrees`` first, since pip cannot find it on
-PyPI, then pytenscalc:
+PyPI, then pyTensCalc:
 
 .. code-block:: sh
 
@@ -98,9 +98,9 @@ an error from the compilation; the Python backends still work.
 The debugging skill for coding agents
 -------------------------------------
 
-pytenscalc installs a guide for finding why a solver fails, and a skill that applies it, for Claude
+pyTensCalc installs a guide for finding why a solver fails, and a skill that applies it, for Claude
 Code and the coding agents that read the Agent Skills format (Codex, GitHub Copilot, Cursor, Gemini
-CLI, ...). To install the skill in the project where you use pytenscalc (in ``.claude/skills/`` and
+CLI, ...). To install the skill in the project where you use pyTensCalc (in ``.claude/skills/`` and
 ``.agents/skills/``; the option ``--user`` installs it for every project, in the home folder):
 
 .. code-block:: sh
@@ -119,7 +119,7 @@ save each solver they generate in a cache, and a later call for the same problem
 of generating it again. An entry is reused only when everything that affects the code is the same:
 the problem (compared by the structure of its expressions, not by the names of the Python
 variables), the options, the backend, the class name, the compiler and the versions of Python,
-pytenscalc, numpy and SciPy. During development, any change to pytenscalc's source also makes new
+pyTensCalc, numpy and SciPy. During development, any change to pyTensCalc's source also makes new
 entries.
 
 The cache is a folder, chosen in this order:
@@ -165,7 +165,7 @@ folder of items 2 and 3 above):
 Known issues
 ------------
 
-* pytenscalc has been developed on macOS. The C backend is checked on Linux (GCC, Clang), macOS
+* pyTensCalc has been developed on macOS. The C backend is checked on Linux (GCC, Clang), macOS
   (Apple Clang, Intel and Apple Silicon) and Windows (MSVC's ``cl`` and MinGW's ``gcc``), by
   building and running small solvers of each kind; the full test suite runs on macOS. The Python
   backends do not depend on the operating system.

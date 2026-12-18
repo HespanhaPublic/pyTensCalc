@@ -2,7 +2,7 @@ Guide for TensCalc users
 ========================
 
 This page is for readers who know `TensCalc <https://github.com/hespanha/tenscalc>`_, the MATLAB
-toolbox that pytenscalc ports. It lists the names that changed, the conventions that follow Python
+toolbox that pyTensCalc ports. It lists the names that changed, the conventions that follow Python
 and numpy rather than MATLAB, what is not ported, and where results can differ from TensCalc's.
 :doc:`differences` compares the solvers' algorithms with the published ones.
 
@@ -25,7 +25,7 @@ available as ``tc.<name>`` after ``import pytenscalc as tc``, except where a mod
    :widths: 45 55
 
    * - TensCalc (MATLAB)
-     - pytenscalc (Python)
+     - pyTensCalc (Python)
    * - ``Tvariable('x',[3,4])``
      - ``tc.variable("x", 3, 4)`` or ``tc.variable("x", (3, 4))``
    * - ``Tconstant(value,osize)``
@@ -180,7 +180,7 @@ Shapes are tuples
 -----------------
 
 A shape is a tuple of integers, and a scalar has the shape ``()``. TensCalc turns a size ``[n,1]``
-into ``[n]``; pytenscalc does not: ``tc.variable("x", 3, 1)`` is a 3 by 1 matrix, and
+into ``[n]``; pyTensCalc does not: ``tc.variable("x", 3, 1)`` is a 3 by 1 matrix, and
 ``tc.variable("x", 3)`` is a vector. Values given to a generated class must have the shape of the
 variable.
 
@@ -188,7 +188,7 @@ Expressions are immutable values
 --------------------------------
 
 TensCalc keeps every expression in a global table, and ``Tcalculus.clear`` empties it.
-pytenscalc has no global table: an expression is an immutable
+pyTensCalc has no global table: an expression is an immutable
 :class:`~pytenscalc.symbolic.node.Expression` that holds its operands, and identical
 subexpressions are recognized by a structural hash (``X.key``, ``X.same_as(Y)``). Two variables
 with the same name and shape are the same variable, even when created separately; nothing needs to
@@ -276,7 +276,7 @@ What is not ported
 - **The applications**: ``Tmpc``, ``Tmpcmhe``, ``TvariablesMPC``, the time-series functions
   ``ts*``, ``@TCsysid``, ``nlss``, ``TClasso`` and ``TCconvexOverbound``.
 - **Code targets**: the generated MATLAB code, cmex gateways and Simulink S-functions. The C code
-  is loaded in Python with ctypes, and also compiles alone (C99 and ``libm``). pytenscalc adds a
+  is loaded in Python with ctypes, and also compiles alone (C99 and ``libm``). pyTensCalc adds a
   JAX backend (``backend="jax"``), which TensCalc does not have.
 - **Symbolic functions**: ``compose``, ``interpolate``, ``Ginterpolate``, ``Hinterpolate`` and
   ``pptrs``, and the gradient of ``interpolate``.
@@ -315,7 +315,7 @@ are compared:
   ``mrdivide``, are scalarized with an LU factorization made on the fly; ``clp`` accepts an ``x``
   that is structurally zero where ``dx`` is not; derivatives of ``atan``, ``srelu`` and
   ``sheaviside`` exist at any order (TensCalc's third derivatives fail).
-- **The C solver loop** is generated from pytenscalc's Python loop, not taken from TensCalc's C
+- **The C solver loop** is generated from pyTensCalc's Python loop, not taken from TensCalc's C
   templates; it prints only when compiled with a verbose flag (the option ``verbose_level``).
 - **LU in the equilibrium solver.** The C backend's LU uses pivots fixed when the code is
   generated, as TensCalc's, and near a solution one of them can cancel to 0, which stops the solver
@@ -328,7 +328,7 @@ are compared:
   found to tighter tolerances than with TensCalc. The function ``lu`` takes the same threshold
   (``pivot_threshold``, 0 by default).
 
-pytenscalc also fixes some errors found in TensCalc while porting it; these change results that a
+pyTensCalc also fixes some errors found in TensCalc while porting it; these change results that a
 TensCalc user might compare:
 
 - ``tprod`` of two ``ones`` sharing a summation, such as ``tprod(Tones(3),-1,Tones(3),-1)``, gives 3
