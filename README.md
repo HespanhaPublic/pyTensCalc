@@ -21,8 +21,8 @@ constraints are written with numpy-like operators. pyTensCalc then:
 
 The generated solver is then called many times with new parameter values, which is what model
 predictive control, moving-horizon estimation and other repeated optimizations need: on the
-benchmark problems, the C solver takes from 0.02 ms per solve (200 variables, no constraints) to 128
-ms (a quadcopter MPC over 500 steps).
+benchmark problems, the C solver takes from 0.02 ms per solve (200 variables, no constraints) to 124
+ms (a quadcopter MPC over 500 steps) on the minimizations, 19 ms with `"c-blocks"`.
 
 Three kinds of problems are supported:
 
@@ -143,8 +143,9 @@ algorithms ([docs/differences.rst](docs/differences.rst)).
 The full documentation is in Sphinx, with sources in [docs/](docs/). It has the user guide
 ([docs/guide/](docs/guide/)), a guide for TensCalc users, the guide of the package `pedigrees`
 ([docs/pedigrees/guide.rst](docs/pedigrees/guide.rst)) and the API reference
-([docs/api/](docs/api/)). It is not hosted online yet: build it (command in
-[INSTALLATION.md](INSTALLATION.md)), then open `docs/_build/html/index.html`.
+([docs/api/](docs/api/)). It is online at
+[pytenscalc.readthedocs.io](https://pytenscalc.readthedocs.io); to build it locally, see the command
+in [INSTALLATION.md](INSTALLATION.md), then open `docs/_build/html/index.html`.
 
 ## Repository
 

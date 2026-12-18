@@ -19,36 +19,6 @@ pyTensCalc generates code to solve constrained optimizations of the form
 where the variable :math:`x` can include several tensors, and the inequality and equality
 constraints can be written with inequalities and equalities between tensors.
 
-The method
-~~~~~~~~~~
-
-The solver stacks all the optimization variables into one vector :math:`u`, all the equalities into
-one vector :math:`G(u)` and all the inequalities into one vector :math:`F(u)`, and finds a point
-where the gradient of the Lagrangian
-
-.. math::
-
-   L(u, \nu, \lambda) = f(u) + \nu' G(u) - \lambda' F(u)
-
-vanishes, with :math:`G(u) = 0`, :math:`F(u) \ge 0`, :math:`\lambda \ge 0` and
-:math:`\lambda_i F_i(u) = \mu` for every :math:`i`. Each iteration takes a Newton step on these
-equations, with a line search that keeps :math:`F(u) > 0` and :math:`\lambda > 0`, and then
-decreases the barrier parameter :math:`\mu`. The solver stops when the gradient of the Lagrangian,
-the equalities and the duality gap are all below their tolerances. The Newton matrix is factored
-with an LDL factorization, after adding small multiples of the identity to the Hessian and to the
-block of the equalities, which the solver adjusts as it goes. The method is that of the TensCalc
-paper, with the changes listed in :doc:`../differences`.
-
-.. warning::
-
-   On a nonconvex problem, the solver seeks a local minimum but does not guarantee one. When the
-   Newton direction has zero or negative curvature, it adds a larger multiple of the identity to the
-   Hessian, so that its steps go downhill, and it stops only once that multiple is small again
-   (``adjust_add_eye_to_hessian``, on by default). The curvature is checked only along the step, so
-   the solver can still stop at a saddle point or a maximum; it then reports the status
-   ``WRONG_INERTIA`` (see `Second-order conditions`_). A local minimum need not be the global one:
-   it is up to the user to start the search in a region where the desired optimum is.
-
 A first example
 ~~~~~~~~~~~~~~~
 
@@ -64,7 +34,7 @@ is, finds the closest :math:`x` with :math:`\sum_i x_i = 1` and :math:`x \ge 0`:
 
    c = tc.variable("c", 3)
    x = tc.variable("x", 3)
-   J = tc.norm2(x - c)
+   J = tc.norm2(x - c)  # the squared Euclidean norm ||x - c||^2
 
    Projection = tc.optimize(
        objective=J,
@@ -79,12 +49,17 @@ is, finds the closest :math:`x` with :math:`\sum_i x_i = 1` and :math:`x \ge 0`:
 
    solver = Projection()
    solver.set_c(np.array([0.8, 0.6, -0.5]))
-   solver.set_x(np.full(3, 1 / 3))  # initial value, inside the constraints
+   solver.set_x(np.full(3, 1 / 3))  # initial value, strictly inside x > 0
    result = solver.solve(mu0=1.0, max_iter=50)
    print(result.status, result.iterations)  # 0 8
    outputs = solver.get_outputs()
    print(np.round(outputs["x"], 4))  # [0.6 0.4 0. ]
    print(round(float(outputs["J"]), 4))  # 0.33
+
+The generated class is saved in a cache, so the same call later loads it instead of generating it
+again (see `The cache of generated solvers`_). The cache lives next to the virtual environment that
+runs Python; outside a virtual environment, give it a folder with the argument ``cache``, such as
+``cache="solver-cache"``, or the call raises an error.
 
 The arguments of :func:`~pytenscalc.solvers.optimize.optimize` are:
 
@@ -106,20 +81,22 @@ The arguments of :func:`~pytenscalc.solvers.optimize.optimize` are:
 
 ``outputs``
    A dictionary of the expressions whose values the solver returns, by name. They may use the
-   variables, the parameters and the special variables listed below.
+   variables, the parameters and the special variables of `Special variables in the outputs`_.
 
 ``options``
    An :class:`~pytenscalc.solvers.options.OptimizeOptions` (see `Options`_).
 
 ``backend``
    The type of code to generate: ``"python"`` (the default), ``"python-sparse"``,
-   ``"python-scipy"``, ``"jax"`` or ``"c"`` (see `Types of code`_).
+   ``"python-scipy"``, ``"jax"``, ``"c"`` or ``"c-blocks"`` (see `Types of code`_). Start with
+   ``"python"`` while the problem changes, and switch to ``"c"`` once it works and speed matters.
 
 ``classname``
    The name of the class, and of the generated files (default ``"Optimizer"``).
 
 ``compiler``
-   The C compiler of the backend ``"c"``: by default the environment variable ``CC``, else ``cc``.
+   The C compiler of the backends ``"c"`` and ``"c-blocks"``: by default the environment variable
+   ``CC``, else ``cc``.
 
 ``folder`` and ``cache``
    Where the generated code goes (see `The cache of generated solvers`_).
@@ -129,8 +106,8 @@ in ``_``, since the solver reserves those names.
 
 The initial value of every optimization variable must strictly satisfy the inequality constraints
 (here :math:`x > 0`); the equalities need not hold at the start (slack variables remove the first
-requirement: see :ref:`optimization-slack-start`). The solver does not change the
-values given with ``set_x``, so a second call to ``solve`` starts again from them.
+requirement: see :ref:`optimization-slack-start`). The solver does not change the values given with
+``set_x``, so a second call to ``solve`` starts again from them.
 
 .. warning::
 
@@ -138,77 +115,227 @@ values given with ``set_x``, so a second call to ``solve`` starts again from the
    lies on its boundary, such as :math:`x = 0` above: the status is ``VIOLATED_CONSTRAINTS``, and
    the number of iterations 0.
 
-Special variables in the outputs
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The solver class
+~~~~~~~~~~~~~~~~
 
-The outputs may use variables with the following names, which the solver replaces by its own
-values at the last iterate. Create each with ``tc.variable`` and the right shape:
+An instance of the class returned by :func:`~pytenscalc.solvers.optimize.optimize` has these
+methods (from :class:`~pytenscalc.solvers.optimize.OptimizerMixin` and the generated code):
 
-``lambda1_``, ``lambda2_``, ...
-   Dual variables of the inequality constraints, in the order in which the inequalities appear in
-   ``constraints``, with the shapes of the constraints.
+``set_<name>(value)``
+   One for each parameter, and one for each optimization variable, which sets its initial value.
 
-``nu1_``, ``nu2_``, ...
-   Dual variables of the equality constraints, in the same way.
+``set(**values)``
+   Sets several at once, by name: ``solver.set(c=c0, x=x0)`` is ``solver.set_c(c0)`` followed by
+   ``solver.set_x(x0)``.
 
-``u_``, ``F_``, ``G_``, ``lambda_``, ``nu_``
-   The vectors with all the primal variables, all the inequalities, all the equalities, and their
-   dual variables, stacked.
+``solve(mu0=1.0, max_iter=200, add_eye_to_hessian=1e-9, loop=None)``
+   Solves from the values set, starting with the barrier parameter ``mu0`` (see `The method`_),
+   for at most ``max_iter`` Newton steps. A smaller ``mu0`` suits a start close to the solution
+   (see `Repeated solves`_). The argument ``add_eye_to_hessian`` gives the initial multiples of
+   the identity added to the Hessian and to the block of the equalities (one number for both, or a
+   tuple). On the C backends, ``loop="c"`` (their default) runs the whole loop in one call to the
+   library, and ``loop="python"`` runs the loop in Python, calling the generated functions; both
+   take the same steps. On the JAX backend, ``loop="jax"`` (its default) runs the whole loop in
+   one compiled JAX function; it prints no table at ``verbose_level=3``, which needs
+   ``loop="python"``.
 
-``mu_``
-   The barrier parameter.
+``solve_batch(values, mu0=1.0, max_iter=200, add_eye_to_hessian=1e-9, devices=None)``
+   JAX backend only: solves a batch of problems at once (see `Batches of problems`_).
 
-``Hess_``, ``dHess_``, ``lHess_``
-   The Newton matrix, and the D and L factors of its LDL factorization (of the scaled problem, see
-   below).
+``get_outputs()``
+   The values of the outputs at the last iterate, as a dictionary by name.
 
-``Lf_u_``, ``Lf_uu_``
-   The gradient and the Hessian of the Lagrangian with respect to :math:`u`. TensCalc's guide calls
-   the gradient ``Grad_``, a name that does not exist in either package.
+``get_parameters()``
+   Everything that defines a run of the solver, as a dictionary of plain values, for logging: the
+   generator, backend and version, the options, the sizes, the shapes of the variables and
+   parameters, the names of the outputs, the problem's expressions (by their structural hashes),
+   how the C code was built, and the arguments of the last ``solve``. The values of the
+   parameters are not included.
 
-``b_``, ``dx_``
-   The right-hand side and the solution of the last Newton system (of the scaled problem).
-
-``addEye2HessianU_``, ``addEye2HessianEq_``
-   The multiples of the identity added to the Hessian and to the block of the equalities.
-
-By default (``scale_inequalities=True``), the solver multiplies each inequality by a constant so
-that it starts at :math:`1 \ge 0`, and with ``scale_cost`` it multiplies the cost by a constant
-too. The scaling does not change the outputs: the dual variables, ``mu_`` and the derivatives of the
-Lagrangian are those of the problem as written, whose dual variables satisfy
-:math:`\nabla f + \nabla G' \nu - \nabla F' \lambda = 0`. Only the Newton system (``Hess_``,
-``dHess_``, ``lHess_``, ``b_``, ``dx_``) is that of the scaled problem the solver works on.
+The method ``solve`` returns a :class:`~pytenscalc.solvers.ipm_solver.SolveResult`, with the
+fields ``status``, ``iterations`` (the number of Newton steps) and ``time`` (in seconds), the
+property ``message``, and the method ``as_dict``. The status is a
+:class:`~pytenscalc.solvers.ipm_solver.Status`, an :class:`enum.IntFlag` with TensCalc's bits:
+``Status.SUCCESS`` (0) is a clean exit; otherwise one of ``VIOLATED_CONSTRAINTS`` (1),
+``NEGATIVE_DUAL`` (2), ``SINGULAR_HESSIAN`` (4), ``MAX_ITERATIONS`` (8) or ``WRONG_INERTIA``
+(4096) tells why the solver stopped. With ``MAX_ITERATIONS``, the other flags tell what was still
+above its tolerance: the gradient (``LARGE_GRADIENT``), the equalities (``LARGE_EQUALITIES``), the
+duality gap (``LARGE_GAP``), the barrier parameter (``LARGE_BARRIER``), the last steps
+(``STEP_BELOW_MIN``, ``STEP_BELOW_TENTH``, ``STEP_BELOW_HALF``) and the multiple of the identity
+added to the Hessian (``LARGE_ADD_EYE``):
 
 .. code-block:: python
 
-   nu1_ = tc.variable("nu1_")  # the equality sum(x) == 1 is a scalar
-   lambda1_ = tc.variable("lambda1_", 3)  # the inequality x >= 0 has the shape of x
-
-   ProjectionDuals = tc.optimize(
-       objective=J,
-       variables=[x],
-       constraints=[tc.sum(x) == 1, x >= 0],
-       parameters=[c],
-       outputs={"x": x, "nu": nu1_, "lambda": lambda1_},
-       options=tc.OptimizeOptions(verbose_level=0),
-       classname="ProjectionDuals",
-   )
-   solver = ProjectionDuals()
+   solver = Projection()
    solver.set(c=np.array([0.8, 0.6, -0.5]), x=np.full(3, 1 / 3))
-   solver.solve()
-   outputs = solver.get_outputs()
-   print(round(float(outputs["nu"]), 4))  # 0.4
-   print(np.round(outputs["lambda"], 4))  # [0.  0.  1.4]
+   result = solver.solve(max_iter=3)
+   print(tc.Status.MAX_ITERATIONS in result.status)  # True
+   print(result.message)  # maximum number of iterations reached
 
-Only the inequality :math:`x_3 \ge 0`, which is active at the solution, has a nonzero dual
-variable.
+   result = solver.solve()
+   print(result.status == tc.Status.SUCCESS)  # True
+   print(result.as_dict()["flags"])  # ['SUCCESS']
+
+   parameters = solver.get_parameters()
+   print(parameters["backend"], parameters["sizes"])
+   # python {'primal': 3, 'equalities': 1, 'inequalities': 3}
+   print(parameters["solve"])
+   # {'mu0': 1.0, 'max_iter': 200, 'add_eye_to_hessian': 1e-09, 'loop': 'python'}
+
+With ``verbose_level=2`` (the default), each call to ``solve`` also prints a summary, such as::
+
+   ipm_solve (coupled_alphas=1, add_eye_to_hessian=1, adjust=1, use_inertia=0): 3 primal variables, 1 equality constraints, 3 inequality constraints
+     -> clean exit
+      8 iterations, status 0 (clean exit), cost 3.300017e-01, |grad| ..., ... ms
+
+The class itself has the attributes ``options``, ``backend``, ``sizes`` (the numbers of primal
+variables, equalities and inequalities), ``output_names`` and ``cache_entry``, and a docstring that
+summarizes the problem.
+
+.. _optimization-when-a-solve-fails:
+
+When a solve fails
+~~~~~~~~~~~~~~~~~~
+
+The status says why the solver stopped, and what to try first:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 3 4 5
+
+   * - Status
+     - What happened
+     - What to try first
+   * - ``VIOLATED_CONSTRAINTS``, 0 iterations
+     - The initial value violates an inequality or lies on its boundary.
+     - Start strictly inside every inequality, or move the inequality onto a slack variable
+       (:ref:`optimization-slack-start`).
+   * - ``VIOLATED_CONSTRAINTS``, later
+     - An iterate left the inequalities.
+     - Watch the iterations with ``verbose_level=3``; try another start.
+   * - ``NEGATIVE_DUAL``
+     - A dual variable became negative: a step overshot.
+     - Watch the iterations with ``verbose_level=3``; try the same solve on ``backend="python"``.
+   * - ``SINGULAR_HESSIAN``
+     - A NaN appeared in the gradient or the Newton direction.
+     - Look for a NaN in the data, or a function undefined at the start (a logarithm or square
+       root of a nonpositive number, a division by zero); otherwise, try ``backend="python"``.
+   * - ``MAX_ITERATIONS``
+     - The limit ``max_iter`` was reached; the other flags say what had not converged.
+     - Raise ``max_iter``; watch the iterations with ``verbose_level=3``; start closer to the
+       solution.
+   * - ``WRONG_INERTIA``
+     - The gradient vanishes, but the point is not a local minimum (a saddle point or a maximum).
+     - Start from another point (see `Second-order conditions`_).
+
+When the first try does not help:
+
+1. Print ``result.as_dict()``: the status, the names of its flags, the message and the number of
+   iterations.
+2. Check that the initial value satisfies every inequality strictly.
+3. Solve again with ``verbose_level=3``, which prints a line per iteration: the cost, the norms of
+   the gradient and of the equalities, the barrier parameter and the step sizes.
+4. Solve the same problem with ``backend="python"``: if it succeeds where ``"c"`` fails, the cause
+   is the linear algebra of the generated code, not the problem.
+5. Solve again from slightly perturbed initial values: different results mean that the problem has
+   several local solutions close to each other.
+
+:doc:`debugging` gives the commands that run these experiments, and a guide that an AI coding agent
+can follow.
+
+.. _optimization-repeated-solves:
+
+Repeated solves
+~~~~~~~~~~~~~~~
+
+The class is generated once and then solves the same problem many times with new values of the
+parameters, as in model predictive control, where the problem is solved again at every sampling
+time with new measurements. Successive problems are often close, so the last solution is a good
+start for the next one (a *warm start*). A warm start sits near the boundary of the inequalities
+that are active at the solution, so start it with a small barrier parameter ``mu0``: with the
+default ``mu0=1``, the solver first moves away from that boundary, and the warm start can take more
+steps than a cold one:
+
+.. code-block:: python
+
+   solver = Projection()
+   solver.set_x(np.full(3, 1 / 3))  # the first start
+   for k in range(5):
+       solver.set_c(np.array([0.8, 0.6, -0.5]) + 0.05 * k * np.array([1.0, -1.0, 0.5]))
+       result = solver.solve(mu0=1e-2)
+       outputs = solver.get_outputs()
+       solver.set_x(outputs["x"])  # warm start: the next solve starts from this solution
+   print(result.status, result.iterations, np.round(outputs["x"], 4))  # 0 6 [0.8 0.2 0. ]
+
+Here the warm-started solves take 6 Newton steps, against 8 from the cold start and 10 warm-started
+with ``mu0=1``. A solution stays strictly inside the inequalities (by about the final barrier
+parameter divided by the dual variable), so it is a valid start. The scripts of ``examples/`` in the
+repository (such as ``mpc_dcmotor.py``, ``mpc_unicycle.py`` and ``mpcmhe_dcmotor.py``) run closed
+loops of model predictive control and estimation this way.
+
+The method
+~~~~~~~~~~
+
+The solver can be used without the details of its method; this section explains what the options
+and the special variables below refer to, and can be skipped on a first read.
+
+Intuitively, the solver replaces each inequality :math:`F_i(x) \ge 0` by a penalty
+:math:`-\mu \log F_i(x)` added to the cost. The penalty is small far from the boundary and grows
+without bound as :math:`F_i(x)` approaches 0, so the iterates never leave the inequalities (which
+is why the start must satisfy them strictly). The solver then applies Newton's method, which
+repeatedly fits a quadratic to the penalized problem, using its gradient and Hessian, and moves
+toward the minimum of that quadratic, while it shrinks the *barrier parameter* :math:`\mu` toward 0,
+so that the minimum of the penalized problem approaches the constrained minimum. Along the way it
+also computes the *dual variables* (Lagrange multipliers): :math:`\lambda_i`, close to
+:math:`\mu / F_i(x)`, for each inequality and :math:`\nu_j` for each equality. At the solution,
+:math:`\lambda_i` is the rate at which the optimal cost would decrease if the inequality
+:math:`F_i(x) \ge 0` were relaxed to :math:`F_i(x) \ge -\epsilon`; it is zero for an inequality that
+is not *active* (does not hold with equality) at the solution.
+
+Formally, the solver stacks all the optimization variables into one vector :math:`u`, all the
+equalities into one vector :math:`G(u)` and all the inequalities into one vector :math:`F(u)`, and
+finds a point where the gradient of the Lagrangian
+
+.. math::
+
+   L(u, \nu, \lambda) = f(u) + \nu' G(u) - \lambda' F(u)
+
+vanishes, with :math:`G(u) = 0`, :math:`F(u) \ge 0`, :math:`\lambda \ge 0` and
+:math:`\lambda_i F_i(u) = \mu` for every :math:`i` (these are the first-order optimality
+conditions, the constrained counterpart of :math:`f'(x) = 0`, with :math:`\mu = 0` at the exact
+solution). Each iteration takes a Newton step on these equations, with a *line search* that takes
+a fraction of the step, short enough to keep :math:`F(u) > 0` and :math:`\lambda > 0`, and then
+decreases the barrier parameter :math:`\mu`. The solver stops when the gradient of the Lagrangian,
+the equalities and the *duality gap* (:math:`\lambda' F(u)`, a measure of how far the iterate still
+is from the exact solution) are all below their tolerances. The linear system of each Newton step
+has a symmetric matrix, the *Newton matrix*, which holds the Hessian of the Lagrangian and the
+derivatives of the constraints. It is solved with an LDL factorization (:math:`L D L'`, with
+:math:`L` triangular and :math:`D` diagonal), after adding small multiples of the identity to the
+Hessian and to the block of the equalities, which the solver adjusts as it goes. The method is that
+of the TensCalc paper, with the changes listed in :doc:`../differences`.
+
+.. warning::
+
+   On a nonconvex problem (one whose cost or constraints are not bowl-shaped, so that it can have
+   several local minima), the solver seeks a local minimum but does not guarantee one. When the
+   Newton direction has zero or negative curvature, it adds a larger multiple of the identity to the
+   Hessian, so that its steps go downhill, and it stops only once that multiple is small again
+   (``adjust_add_eye_to_hessian``, on by default). The curvature is checked only along the step, so
+   the solver can still stop at a saddle point or a maximum; it then reports the status
+   ``WRONG_INERTIA`` (see `Second-order conditions`_). A local minimum need not be the global one:
+   it is up to the user to start the search in a region where the desired optimum is. On a convex
+   problem (a convex cost, linear equalities and concave :math:`F`), every local minimum is global.
 
 Options
 ~~~~~~~
 
 The options are the fields of the frozen dataclass
 :class:`~pytenscalc.solvers.options.OptimizeOptions`, which takes them as keyword arguments. They
-have TensCalc's defaults and names in snake case (``gradTolerance`` is ``grad_tolerance``):
+have TensCalc's defaults and names in snake case (``gradTolerance`` is ``grad_tolerance``). The
+defaults suit most problems. The options most users change are ``verbose_level`` (3 prints a line
+per iteration, useful when a solve fails) and the tolerances (``grad_tolerance``,
+``equal_tolerance``, ``desired_duality_gap``), for more or less accuracy; together with the argument
+``max_iter`` of ``solve``. The others tune the method and the C code.
 
 .. list-table::
    :header-rows: 1
@@ -227,6 +354,10 @@ have TensCalc's defaults and names in snake case (``gradTolerance`` is ``grad_to
    * - ``desired_duality_gap``
      - ``1e-5``
      - Duality gap below which the optimization ends.
+   * - ``verbose_level``
+     - ``2``
+     - 0 and 1 silent (TensCalc's level 1 only adds the solve time, which pyTensCalc always
+       reports), 2 a summary of each solve, 3 a line per iteration.
    * - ``scale_inequalities``
      - ``True``
      - Multiply each inequality by a constant so that it starts at :math:`1 \ge 0`.
@@ -268,10 +399,6 @@ have TensCalc's defaults and names in snake case (``gradTolerance`` is ``grad_to
    * - ``add_eye_to_hessian_tolerance``
      - ``1e-6``
      - The solver only stops once the multiple added to the Hessian is below this value.
-   * - ``verbose_level``
-     - ``2``
-     - 0 and 1 silent (TensCalc's level 1 only adds the solve time, which pyTensCalc always
-       reports), 2 a summary of each solve, 3 a line per iteration.
    * - ``c_max_operands_per_function``, ``c_max_operands_for_o1``, ``c_min_instructions_for_loop``
      - see the class
      - C backends only: how the C code is split into functions, which functions are compiled with
@@ -286,28 +413,97 @@ have TensCalc's defaults and names in snake case (``gradTolerance`` is ``grad_to
        ``"minimum_degree"`` (SuperLU's) and ``"grouped"`` (a minimum degree on groups of rows that
        repeats stage by stage) choose an ordering for every case.
 
-Of TensCalc's other options, only one path of the method is ported: ``skip_affine``,
-``smaller_newton_matrix`` and ``use_ldl`` exist with TensCalc's defaults (``True``, ``False`` and
-``True``), and other values raise ``NotImplementedError``; ``delta`` is therefore unused. TensCalc's
-options that concern MATLAB (Simulink libraries, the path of the dynamic library) have no
-counterpart.
+By default (``scale_inequalities=True``), the solver multiplies each inequality by a constant so
+that it starts at :math:`1 \ge 0`, and with ``scale_cost`` it multiplies the cost by a constant
+too. The scaling does not change the outputs: the dual variables, ``mu_`` and the derivatives of the
+Lagrangian are those of the problem as written, whose dual variables satisfy
+:math:`\nabla f + \nabla G' \nu - \nabla F' \lambda = 0`. Only the Newton system (``Hess_``,
+``dHess_``, ``lHess_``, ``b_``, ``dx_``) is that of the scaled problem the solver works on.
+
+TensCalc's options that are not listed here are in :doc:`../tenscalc-users`.
+
+Special variables in the outputs
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The outputs may use variables with the following names, which the solver replaces by its own
+values at the last iterate. Create each with ``tc.variable`` and the right shape. The first two are
+the ones most users need; the others serve to inspect the method.
+
+``lambda1_``, ``lambda2_``, ...
+   Dual variables of the inequality constraints, in the order in which the inequalities appear in
+   ``constraints``, with the shapes of the constraints.
+
+``nu1_``, ``nu2_``, ...
+   Dual variables of the equality constraints, in the same way.
+
+``u_``, ``F_``, ``G_``, ``lambda_``, ``nu_``
+   The vectors with all the primal variables, all the inequalities, all the equalities, and their
+   dual variables, stacked.
+
+``mu_``
+   The barrier parameter.
+
+``Hess_``, ``dHess_``, ``lHess_``
+   The Newton matrix, and the D and L factors of its LDL factorization (of the scaled problem, see
+   `Options`_).
+
+``Lf_u_``, ``Lf_uu_``
+   The gradient and the Hessian of the Lagrangian with respect to :math:`u`. TensCalc's guide calls
+   the gradient ``Grad_``, a name that does not exist in either package.
+
+``b_``, ``dx_``
+   The right-hand side and the solution of the last Newton system (of the scaled problem).
+
+``addEye2HessianU_``, ``addEye2HessianEq_``
+   The multiples of the identity added to the Hessian and to the block of the equalities.
+
+The solver recognizes a special variable by its name, so it is created like any other variable:
+
+.. code-block:: python
+
+   nu1_ = tc.variable("nu1_")  # the equality sum(x) == 1 is a scalar
+   lambda1_ = tc.variable("lambda1_", 3)  # the inequality x >= 0 has the shape of x
+
+   ProjectionDuals = tc.optimize(
+       objective=J,
+       variables=[x],
+       constraints=[tc.sum(x) == 1, x >= 0],
+       parameters=[c],
+       outputs={"x": x, "nu": nu1_, "lambda": lambda1_},
+       options=tc.OptimizeOptions(verbose_level=0),
+       classname="ProjectionDuals",
+   )
+   solver = ProjectionDuals()
+   solver.set(c=np.array([0.8, 0.6, -0.5]), x=np.full(3, 1 / 3))
+   solver.solve()
+   outputs = solver.get_outputs()
+   print(round(float(outputs["nu"]), 4))  # 0.4
+   print(np.round(outputs["lambda"], 4))  # [0.  0.  1.4]
+
+Only the inequality :math:`x_3 \ge 0`, which is active at the solution (it holds with equality),
+has a nonzero dual variable.
 
 Second-order conditions
 ~~~~~~~~~~~~~~~~~~~~~~~
+
+The first-order conditions are the constrained counterpart of :math:`f'(x) = 0`, and the
+second-order conditions that of :math:`f''(x) > 0`: in every direction in which the variables can
+move without breaking the active constraints, the cost curves upward.
 
 The solver stops at a point that satisfies the first-order conditions. On a nonconvex problem such a
 point can be a saddle point or a maximum, not a minimum, and the first-order conditions alone do not
 tell them apart. The adjustment of the multiples of the identity added to the Hessian steers the
 optimization solver toward local minima (see the warning in `The method`_), but it checks the
 curvature only along each step, and the min-max solver does not adjust them by default. With
-``check_inertia=True``, the default of
-:func:`~pytenscalc.solvers.optimize.optimize` and :func:`~pytenscalc.solvers.minmax.minmax`, the
-solver also checks the second-order conditions when it exits: the Hessian of the Lagrangian must be
-positive definite on the directions that keep the active constraints (for a min-max, also negative
-definite in the maximizer's variables). It reads them from the inertia of the last factorization of
-the Newton matrix, the numbers of its positive and negative pivots, which the solver has already
-computed, so the check costs almost nothing when the solver runs; it adds 2 to 13% to the generated
-code. Pivots within :math:`10^{-9}` times the largest count as neither positive nor negative, so the
+``check_inertia=True``, the default of :func:`~pytenscalc.solvers.optimize.optimize` and
+:func:`~pytenscalc.solvers.minmax.minmax`, the solver also checks the second-order conditions when
+it exits: the Hessian of the Lagrangian must be positive definite on the directions that keep the
+active constraints (for a min-max, also negative definite in the maximizer's variables). It reads
+them from the *inertia* of the last factorization of the Newton matrix: the numbers of positive and
+negative entries of the diagonal factor :math:`D` of its LDL factorization, which equal the numbers
+of positive and negative eigenvalues of the matrix. The solver has already computed them, so the
+check costs almost nothing when the solver runs; it adds 2 to 13% to the generated code. Entries of
+:math:`D` within :math:`10^{-9}` times the largest count as neither positive nor negative, so the
 flat directions of convex problems pass. When the check fails, the status is ``WRONG_INERTIA``
 (4096) instead of ``SUCCESS``, and the summary printed by the solver names the function that shows
 the directions of wrong curvature, :func:`~pytenscalc.debugging.second_order.second_order_directions`
@@ -376,7 +572,10 @@ the solution, so the solver may need more iterations.
 Avoiding lack of smoothness
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Norms are not smooth:
+The solver uses the first and second derivatives of the cost and constraints (Newton's method fits a
+quadratic to them at each iterate). At a kink, such as :math:`|x|` at 0, these derivatives jump or
+do not exist, and the iterates can oscillate around the kink instead of converging. Norms have
+kinks:
 
 - the 2-norm is not differentiable at the origin, because of the square root;
 - the 1-norm is not differentiable where an entry is zero, because of the absolute value;
@@ -426,8 +625,11 @@ constraints make the problem smooth, without losing convexity:
      \min \bigl\{ v + f(x) : v \in \mathbb{R}, x \in \mathbb{R}^n, -v \le x \le v,
      F(x) \ge 0, G(x) = 0 \bigr\}.
 
-In pyTensCalc, the slack variables are ordinary variables and the constraints are written with the
-comparison operators; for the 1-norm and the infinity norm of a vector :math:`z`:
+The new problems have the same solutions: at the optimum of the second one, for example,
+:math:`v_i = |x_i|`, since a larger :math:`v_i` would only raise the cost, and the constraints
+:math:`-v_i \le x_i \le v_i` keep it from being smaller. In pyTensCalc, the slack variables are
+ordinary variables and the constraints are written with the comparison operators; for the 1-norm
+and the infinity norm of a vector :math:`z`:
 
 .. code-block:: python
 
@@ -452,8 +654,9 @@ time to build the class (generate and, for C, compile the code) and the time to 
    sparse problems become slow, since every matrix is dense.
 
 ``"python-sparse"``
-   numpy with a fixed sparsity pattern: the code is scalarized (every entry of every node is
-   traced), and the values are stored as flat arrays of their nonzero entries, computed with index
+   numpy with a fixed sparsity pattern: the code is *scalarized* (every entry of every node is
+   traced, so that the entries known to be zero whatever the data, the structural zeros, are
+   skipped), and the values are stored as flat arrays of their nonzero entries, computed with index
    operations; the Newton matrix is factored with QDLDL. The build traces every entry, which takes
    seconds on medium problems, but the solve is fast.
 
@@ -477,23 +680,52 @@ time to build the class (generate and, for C, compile the code) and the time to 
 
 ``"c"``
    Scalarized C code, sparse, with the whole solver loop in C, compiled into a shared library that
-   the class calls (as TensCalc's ``cmex2optimizeCS``). The fastest solves, at the cost of the
-   compilation, and it needs a C compiler (``cc``).
+   the class calls (as TensCalc's ``cmex2optimizeCS``). The fastest solves on small and mid-size
+   problems, at the cost of the compilation, and it needs a C compiler (``cc``).
 
 ``"c-blocks"``
    C code as loop nests over blocks of entries, with the state, functions and solver loop of
-   ``"c"``. Its code stays small as the problem grows (40 to 300 KB on the benchmarks, whatever
-   their size), and its LDL is factored stage by stage when the Newton matrix has stages (option
-   ``c_ldl_ordering``). A node with no rule for its blocks is written as scalar instructions, as on
-   ``"c"``: the results are right but the code is larger, and the build warns with
-   :class:`~pytenscalc.codegen.core.block_instructions.ScalarNodesWarning`.
+   ``"c"``: the most scalable backend. Its code does not grow with the horizon of a problem (0.04 to
+   3 MB of C source on the benchmarks, the same at every horizon), and its LDL is factored stage by
+   stage when the Newton matrix has *stages*, the repeated blocks, one per time step, of MPC and MHE
+   problems (option ``c_ldl_ordering``). A node with no rule for its blocks is written as scalar
+   instructions, as on ``"c"``: the results are right but the code is larger, and the build warns
+   with :class:`~pytenscalc.codegen.core.block_instructions.ScalarNodesWarning`.
+
+The same problem on the C backend only needs another ``backend`` (this compiles a small library,
+which takes about a second):
+
+.. code-block:: python
+
+   ProjectionC = tc.optimize(
+       objective=J,
+       variables=[x],
+       constraints=[tc.sum(x) == 1, x >= 0],
+       parameters=[c],
+       outputs={"x": x},
+       options=tc.OptimizeOptions(verbose_level=0),
+       backend="c",
+       classname="ProjectionC",
+   )
+   solver = ProjectionC()
+   solver.set(c=np.array([0.8, 0.6, -0.5]), x=np.full(3, 1 / 3))
+   result = solver.solve()
+   print(result.status, np.round(solver.get_outputs()["x"], 4))  # 0 [0.6 0.4 0. ]
 
 Timing and the choice of backend
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+In short: start with ``"python"`` or ``"python-scipy"`` while the formulation changes; use
+``"python-sparse"`` for small and medium sparse problems without a C compiler; use ``"c"`` for the
+fastest solves of small and mid-size problems, and ``"c-blocks"`` for large structured ones (MPC
+and MHE over long horizons); use ``"python-scipy"`` for problems too large to scalarize, and
+``"jax"`` for dense problems on GPUs and for batches.
+
 The table summarizes the benchmarks of the repository (``benchmarks/README.md``: least squares with
 1-norms, MPC and MPC-MHE problems, on one laptop with an Intel Core i7). The build is the code
 generation and, for C, the compilation, paid once per problem, since the cache keeps the solver.
+The solve times of a few of these problems against TensCalc, CasADi and CVXPY are in the
+introduction (:doc:`intro`).
 
 .. list-table::
    :header-rows: 1
@@ -504,29 +736,53 @@ generation and, for C, the compilation, paid once per problem, since the cache k
      - Solve
      - Use it for
    * - ``"c"``
-     - 1.2-54
-     - 1.5 to 3.1 times faster than TensCalc's C solvers
+     - 1.2-45
+     - up to 2.7 times faster than TensCalc's C solvers
      - repeated solves (MPC, estimation): solves in milliseconds
    * - ``"c-blocks"``
-     - 0.85-63
-     - 0.85 to 1.16 times the time of ``"c"``; less on the largest MPC problem
+     - 0.74-16
+     - 0.78 to 1.3 times the time of ``"c"``; 0.10 to 0.20 times on the largest MPC problems
      - large structured problems, whose code on ``"c"`` takes long to build
    * - ``"python-sparse"``
-     - 0.07-5.5
-     - about TensCalc's MATLAB code; 33 to 70 times slower than ``"c"``
+     - 0.07-5.7
+     - about TensCalc's MATLAB code; 27 to 76 times slower than ``"c"`` on TensCalc's examples
      - sparse problems without a C compiler
    * - ``"python-scipy"``
-     - 0.03-0.27
-     - 1.4 to 2.9 times slower than TensCalc's MATLAB code
+     - 0.03-0.37
+     - 3 times slower than TensCalc's MATLAB code on small problems, faster on larger sparse ones
      - quick builds, problems too large to scalarize
    * - ``"python"``
-     - 0.02-0.08
+     - 0.03-0.10
      - fine on small dense problems, very slow on sparse ones
      - small dense problems, debugging
    * - ``"jax"``
      - 0.28-1.0
-     - fastest Python backend on a dense problem, 14 times slower than ``"c"`` on the CPU
+     - fastest Python backend on a dense problem, 10 times slower than ``"c"`` on the CPU
      - GPUs and batches of problems
+
+Some conclusions from the benchmarks:
+
+- The ``c`` backend solves 27 to 76 times faster than ``python-sparse`` on TensCalc's examples,
+  and up to 2.7 times faster than TensCalc's C code (about the same on the dense
+  ``sls_box_400_32``), which takes 4.8 to 39 times longer to build. Use it when the same problem is
+  solved many times with new parameters (model predictive control, estimation).
+- The ``python-sparse`` backend is the fastest of the Python backends on sparse problems of small
+  and medium size, such as those of ``examples/l1l2estimationCS.py`` and ``examples/mls.py``. Its
+  build grows with the number of entries it traces (5.7 s on ``l1l2_1000``).
+- The ``python-scipy`` backend builds in under a second and handles large problems with dense
+  blocks, such as those of ``examples/slseq.py`` (10000 by 800 least squares, whose Newton matrix
+  has a dense 800 by 800 block), where it takes 150-185 ms per Newton step. ``python-sparse`` also
+  builds that example, in 4.5 to 7.7 s, since it traces only the patterns of the nodes whose
+  entries it does not need, and takes 121-127 ms per Newton step; ``c`` cannot, since it
+  scalarizes every node, and scalarizing :math:`2 A'A` alone takes 6.4 billion products. The dense
+  ``python`` backend takes 410-450 ms per step, TensCalc's MATLAB code about 100 ms. On small
+  problems ``python-scipy`` is slower than ``python-sparse``.
+- The dense ``python`` backend has the shortest builds. It is about as fast as ``python-sparse`` on
+  the dense ``sls_box_400_32``, but 99 times slower on the sparse ``l1l2_200``. It suits small
+  problems, debugging and the first runs of a new formulation.
+
+The tables of every backend on every problem, and how to run the benchmarks, are in
+``benchmarks/README.md`` in the repository.
 
 To time a solver, ``solve`` returns the time (``result.time``, in seconds) and the number of
 Newton steps (``result.iterations``). When two backends, or two options, can take different paths,
@@ -555,203 +811,6 @@ problems; to have one device per core, set the environment variable ``XLA_FLAGS`
 imported::
 
    XLA_FLAGS=--xla_force_host_platform_device_count=6 python script.py
-
-The table below gives the times of TensCalc's examples on the four backends and on TensCalc (on a
-MacBook Pro with an Intel Core i7-8850H, December 14, 2026; TensCalc timed December 9): the median
-of repeated solves, and the build. The problems
-are ``sls_box_400_32``, least squares with box constraints and a dense 400 by 32 matrix
-(``examples/sls.py``), and ``l1l2_200`` and ``l1l2_1000``, the smoothing of 200 and 1000
-measurements with L1 terms written as inequalities, which are sparse
-(``examples/l1l2estimationCS.py``).
-
-.. list-table::
-   :header-rows: 2
-   :stub-columns: 1
-
-   * - Backend
-     - Solve (ms)
-     -
-     -
-     - Build (s)
-     -
-     -
-   * -
-     - ``sls_box_400_32``
-     - ``l1l2_200``
-     - ``l1l2_1000``
-     - ``sls_box_400_32``
-     - ``l1l2_200``
-     - ``l1l2_1000``
-   * - ``python``
-     - 17.5
-     - 7609
-     - not run
-     - 0.03
-     - 0.08
-     - not run
-   * - ``python-sparse``
-     - 20.5
-     - 83.0
-     - 237
-     - 0.07
-     - 0.64
-     - 5.47
-   * - ``python-scipy``
-     - 34.9
-     - 141
-     - 610
-     - 0.04
-     - 0.11
-     - 0.27
-   * - ``c``
-     - 0.42
-     - 1.18
-     - 7.13
-     - 5.18
-     - 4.05
-     - 23.2
-   * - TensCalc, MATLAB code
-     - 13.3
-     - 101
-     - 421
-     - 14.0
-     - 2.6
-     - 2.5
-   * - TensCalc, C code
-     - 0.62
-     - 2.33
-     - 16.2
-     - 202
-     - 18.0
-     - 103
-
-Every backend finds the same cost on every problem, in the same number of Newton steps. The
-details, and how to run the benchmarks, are in ``benchmarks/README.md`` in the repository.
-
-Some conclusions:
-
-- The ``c`` backend solves 33 to 70 times faster than the fastest Python backend, and 1.5 to 2.3
-  times faster than TensCalc's C code (3.1 times on ``l2_200``), which takes 4.4 to 39 times longer
-  to build. Use it when the
-  same problem is solved many times with new parameters (model predictive control, estimation).
-- The ``python-sparse`` backend is the fastest of the Python backends on sparse problems of small
-  and medium size, such as those of ``examples/l1l2estimationCS.py`` and ``examples/mls.py``. Its
-  build grows with the number of entries it traces (5.5 s on ``l1l2_1000``).
-- The ``python-scipy`` backend builds in under a second and is the only one that can generate large
-  problems with dense blocks, such as those of ``examples/slseq.py`` (10000 by 800 least squares,
-  whose Newton matrix has a dense 800 by 800 block): the ``python-sparse`` and ``c`` backends
-  scalarize, and scalarizing :math:`2 A'A` alone takes 6.4 billion products. There it takes 150-185
-  ms per Newton step, against 410-450 ms for the dense ``python`` backend and about 100 ms for
-  TensCalc's MATLAB code. On small problems it is slower than ``python-sparse``.
-- The dense ``python`` backend has the shortest builds, but it is not faster than ``python-sparse``
-  even on the dense ``sls_box_400_32``, and it is 75 times slower on ``l1l2_200``. It suits small
-  problems, debugging and the first runs of a new formulation.
-
-In short: start with ``"python"`` or ``"python-scipy"`` while the formulation changes; use
-``"python-sparse"`` for small and medium sparse problems without a C compiler; use ``"c"`` for the
-fastest solves; and use ``"python-scipy"`` for problems too large to scalarize.
-
-The same problem on the C backend only needs another ``backend`` (this compiles a small library,
-which takes about a second):
-
-.. code-block:: python
-
-   ProjectionC = tc.optimize(
-       objective=J,
-       variables=[x],
-       constraints=[tc.sum(x) == 1, x >= 0],
-       parameters=[c],
-       outputs={"x": x},
-       options=tc.OptimizeOptions(verbose_level=0),
-       backend="c",
-       classname="ProjectionC",
-   )
-   solver = ProjectionC()
-   solver.set(c=np.array([0.8, 0.6, -0.5]), x=np.full(3, 1 / 3))
-   result = solver.solve()
-   print(result.status, np.round(solver.get_outputs()["x"], 4))  # 0 [0.6 0.4 0. ]
-
-The solver class
-----------------
-
-An instance of the class returned by :func:`~pytenscalc.solvers.optimize.optimize` has these
-methods (from :class:`~pytenscalc.solvers.optimize.OptimizerMixin` and the generated code):
-
-``set_<name>(value)``
-   One for each parameter, and one for each optimization variable, which sets its initial value.
-
-``set(**values)``
-   Sets several at once, by name: ``solver.set(c=c0, x=x0)`` is ``solver.set_c(c0)`` followed by
-   ``solver.set_x(x0)``.
-
-``solve(mu0=1.0, max_iter=200, add_eye_to_hessian=1e-9, loop=None)``
-   Solves from the values set, starting with the barrier parameter ``mu0``, for at most
-   ``max_iter`` Newton steps. The argument ``add_eye_to_hessian`` gives the initial multiples of
-   the identity added to the Hessian and to the block of the equalities (one number for both, or a
-   tuple). On the C backend, ``loop="c"`` (its default) runs the whole loop in one call to the
-   library, and ``loop="python"`` runs the loop in Python, calling the generated functions; both
-   take the same steps. On the JAX backend, ``loop="jax"`` (its default) runs the whole loop in
-   one compiled JAX function; it prints no table at ``verbose_level=3``, which needs
-   ``loop="python"``.
-
-``solve_batch(values, mu0=1.0, max_iter=200, add_eye_to_hessian=1e-9, devices=None)``
-   JAX backend only: solves a batch of problems at once (see `Batches of problems`_).
-
-``get_outputs()``
-   The values of the outputs at the last iterate, as a dictionary by name.
-
-``get_parameters()``
-   Everything that defines a run of the solver, as a dictionary of plain values, for logging: the
-   generator, backend and version, the options, the sizes, the shapes of the variables and
-   parameters, the names of the outputs, the problem's expressions (by their structural hashes),
-   how the C code was built, and the arguments of the last ``solve``. The values of the
-   parameters are not included.
-
-The method ``solve`` returns a :class:`~pytenscalc.solvers.ipm_solver.SolveResult`, with the
-fields ``status``, ``iterations`` (the number of Newton steps) and ``time`` (in seconds), the
-property ``message``, and the method ``as_dict``. The status is a
-:class:`~pytenscalc.solvers.ipm_solver.Status`, an :class:`enum.IntFlag` with TensCalc's bits:
-``Status.SUCCESS`` (0) is a clean exit; otherwise one of ``VIOLATED_CONSTRAINTS`` (1),
-``NEGATIVE_DUAL`` (2), ``SINGULAR_HESSIAN`` (4), ``MAX_ITERATIONS`` (8) or ``WRONG_INERTIA``
-(4096, the second-order check of `Second-order conditions`_) tells why the solver stopped. With ``MAX_ITERATIONS``, the other flags tell what was still above its tolerance: the
-gradient (``LARGE_GRADIENT``), the equalities (``LARGE_EQUALITIES``), the duality gap
-(``LARGE_GAP``), the barrier parameter (``LARGE_BARRIER``), the last steps (``STEP_BELOW_MIN``,
-``STEP_BELOW_TENTH``, ``STEP_BELOW_HALF``) and the multiple of the identity added to the Hessian
-(``LARGE_ADD_EYE``):
-
-.. code-block:: python
-
-   solver = Projection()
-   solver.set(c=np.array([0.8, 0.6, -0.5]), x=np.full(3, 1 / 3))
-   result = solver.solve(max_iter=3)
-   print(tc.Status.MAX_ITERATIONS in result.status)  # True
-   print(result.message)  # maximum number of iterations reached
-
-   result = solver.solve()
-   print(result.status == tc.Status.SUCCESS)  # True
-   print(result.as_dict()["flags"])  # ['SUCCESS']
-
-   parameters = solver.get_parameters()
-   print(parameters["backend"], parameters["sizes"])
-   # python {'primal': 3, 'equalities': 1, 'inequalities': 3}
-   print(parameters["solve"])
-   # {'mu0': 1.0, 'max_iter': 200, 'add_eye_to_hessian': 1e-09, 'loop': 'python'}
-
-With ``verbose_level=2`` (the default), each call to ``solve`` also prints a summary, such as::
-
-   ipm_solve (coupled_alphas=1, add_eye_to_hessian=1, adjust=1, use_inertia=0): 3 primal variables, 1 equality constraints, 3 inequality constraints
-     -> clean exit
-      8 iterations, status 0 (clean exit), cost 3.300017e-01, |grad| ..., ... ms
-
-The class itself has the attributes ``options``, ``backend``, ``sizes`` (the numbers of primal
-variables, equalities and inequalities), ``output_names`` and ``cache_entry``, and a docstring that
-summarizes the problem.
-
-Sensitivity variables
----------------------
-
-TensCalc can compute the sensitivity of the optimal cost with respect to some variables
-(``sensitivityVariables`` and ``Tvars2optimizeCS``). pyTensCalc does not port this feature yet.
 
 The cache of generated solvers
 ------------------------------
@@ -790,13 +849,13 @@ The cache folder is, in order:
 1. the argument ``cache``, when it is a path;
 2. the environment variable ``PYTENSCALC_CACHE``;
 3. a folder ``.pytenscalc-cache`` next to the virtual environment that runs Python (for a project's
-   ``.venv``, in the project's folder). Outside a virtual environment, without one of the first
-   two, :func:`~pytenscalc.solvers.optimize.optimize` raises an error.
+   ``.venv``, in the project's folder; add it to ``.gitignore`` if git should ignore it). Outside a
+   virtual environment, without one of the first two, the generator raises a ``RuntimeError``.
 
 With ``cache=False`` the code goes to a new temporary folder, and with ``folder=<path>`` it goes to
 that folder; in both cases, the cache is neither looked up nor filled. Each entry is a folder
-``<classname>-<hash>`` with the generated code and a readable ``pedigree.json``, which lists the
-parameters of the key.
+``<classname>-<hash>`` with the generated code (and, for the C backends, the compiled library) and
+a readable ``pedigree.json``, which lists the parameters of the key.
 
 Entries are never removed automatically. The functions
 :func:`~pytenscalc.solvers.cache.cache_entries` and :func:`~pytenscalc.solvers.cache.clear_cache`
@@ -831,35 +890,29 @@ Nash equilibria
 ---------------
 
 The function :func:`tc.equilibrium <pytenscalc.solvers.equilibrium.equilibrium>` generates code to
-compute a Nash equilibrium of two players,
+compute a Nash equilibrium of two players, a pair of decisions from which neither player gains by
+changing its own decision alone:
 
 .. math::
 
-   u^* \in \arg\min_u \Big\{ f(u, d^*, x) : F_1(u, d^*, x) \ge 0,\ G_1(u, d^*, x) = 0,\
-   H(u, d^*, x) = 0 \Big\}
+   u^* \in \arg\min_u \Big\{ f_1(u, d^*, z) : F_1(u, d^*, z) \ge 0,\ G_1(u, d^*, z) = 0,\
+   K(u, d^*, z) = 0 \Big\}
 
-   d^* \in \arg\min_d \Big\{ g(u^*, d, x) : F_2(u^*, d, x) \ge 0,\ G_2(u^*, d, x) = 0,\
-   H(u^*, d, x) = 0 \Big\}
+   d^* \in \arg\min_d \Big\{ f_2(u^*, d, z) : F_2(u^*, d, z) \ge 0,\ G_2(u^*, d, z) = 0,\
+   K(u^*, d, z) = 0 \Big\}
 
-where the variables :math:`u`, :math:`d` and :math:`x` can include several tensors. The *latent*
-variables :math:`x` appear in both minimizations and are defined by the equalities
-:math:`H(u, d, x) = 0`, the latent constraints, which must have as many entries as :math:`x`; they
-are not free variables of either player.
+where the variables :math:`u` of player 1, :math:`d` of player 2 and :math:`z` can include several
+tensors. The *latent* variables :math:`z` appear in both minimizations and are defined by the
+equalities :math:`K(u, d, z) = 0`, the latent constraints, which must have as many entries as
+:math:`z`; they are not free variables of either player.
 
 The arguments are ``objective1``, ``variables1`` and ``constraints1`` for player 1, the same with
 ``2`` for player 2, ``latent_variables`` and ``latent_constraints`` (equalities only), and
 ``parameters``, ``outputs``, ``options`` (an
 :class:`~pytenscalc.solvers.options.EquilibriumOptions`), ``backend``, ``classname``, ``folder``
-and ``cache`` as for
-:func:`~pytenscalc.solvers.optimize.optimize`. The options have the same fields, but by default the
-(nonsymmetric) Newton matrix is factored with LU and no multiple of the identity is added. Two
-fields are only for the LU: in the C backend, whose pivots are fixed when the code is generated,
-``lu_pivot_threshold`` (default ``1e-8``) replaces each pivot smaller than that fraction of the
-largest entry of its column, keeping its sign, so that a pivot that cancels near the solution does
-not stop the solver (on ``c-blocks``, whose stage LU orders its pivots by the stages, the separate
-option ``stage_lu_pivot_threshold`` applies, default 0: off); ``lu_refinement_steps`` (default 2)
-then refines the Newton direction with the
-same factors, to recover the accuracy lost. 0 turns either off. The class has the same methods.
+and ``cache`` as for :func:`~pytenscalc.solvers.optimize.optimize`. The options have the same
+fields, but by default the (nonsymmetric) Newton matrix is factored with LU and no multiple of the
+identity is added. The class has the same methods.
 
 A zero-sum matrix game, in which player 1 picks a row with probabilities :math:`u`, player 2 a
 column with probabilities :math:`d`, and player 1 pays :math:`u' A d` to player 2:
@@ -890,29 +943,29 @@ column with probabilities :math:`d`, and player 1 pays :math:`u' A d` to player 
    print(np.round(outputs["u"], 4), np.round(outputs["d"], 4))  # [0.4 0.6] [0.4 0.6]
    print(round(float(outputs["value"]), 4))  # 0.2
 
-A game with latent variables :math:`x = u + d`, where player 1 minimizes
-:math:`\|x - 1\|^2 + \|u\|^2` and player 2 minimizes :math:`\|x + 1\|^2 + \|d\|^2`; the
-equilibrium is :math:`u = 1`, :math:`d = -1`, :math:`x = 0`:
+A game with latent variables :math:`z = u + d`, where player 1 minimizes
+:math:`\|z - 1\|^2 + \|u\|^2` and player 2 minimizes :math:`\|z + 1\|^2 + \|d\|^2`; the
+equilibrium is :math:`u = 1`, :math:`d = -1`, :math:`z = 0`:
 
 .. code-block:: python
 
    u = tc.variable("u", 3)
    d = tc.variable("d", 3)
-   x = tc.variable("x", 3)
+   z = tc.variable("z", 3)
 
    LatentGame = tc.equilibrium(
-       objective1=tc.norm2(x - 1) + tc.norm2(u),
-       objective2=tc.norm2(x + 1) + tc.norm2(d),
+       objective1=tc.norm2(z - 1) + tc.norm2(u),
+       objective2=tc.norm2(z + 1) + tc.norm2(d),
        variables1=[u],
        variables2=[d],
-       latent_variables=[x],
-       latent_constraints=[x == u + d],
-       outputs={"u": u, "d": d, "x": x},
+       latent_variables=[z],
+       latent_constraints=[z == u + d],
+       outputs={"u": u, "d": d, "z": z},
        options=tc.EquilibriumOptions(verbose_level=0),
        classname="LatentGame",
    )
    solver = LatentGame()
-   solver.set(u=np.zeros(3), d=np.zeros(3), x=np.zeros(3))
+   solver.set(u=np.zeros(3), d=np.zeros(3), z=np.zeros(3))
    print(solver.solve().status)  # 0
    outputs = solver.get_outputs()
    print(np.round(outputs["u"], 4), np.round(outputs["d"], 4))  # [1. 1. 1.] [-1. -1. -1.]
@@ -923,11 +976,20 @@ player, ``P1xnu1_``, ``P2xnu1_``, ... for those of the latent constraints, and `
 ``Lf_ux_``, ``Lg_dx_`` (the gradients of the two Lagrangians) and others, listed in the
 documentation of :func:`~pytenscalc.solvers.equilibrium.equilibrium`.
 
-The Newton matrix of an equilibrium is not symmetric, so the solver factors it with LU by default
-(SciPy's ``splu`` on the Python backends). For a game whose matrix is sparse, ``use_ldl=True``
-(LDL of the normal equations :math:`W^\top W`) solves 1.4 to 4.9 times faster on
+The Newton matrix of an equilibrium, :math:`W`, is not symmetric, so the solver factors it with LU
+by default (SciPy's ``splu`` on ``python-sparse`` and ``python-scipy``, a dense LU on ``python`` and
+``jax``). For a game whose matrix is sparse, ``use_ldl=True`` (an LDL factorization of the
+symmetric matrix :math:`W^\top W` of the normal equations) solves 1.4 to 4.9 times faster on
 ``python-sparse`` and as fast on ``python-scipy``; for a dense one, :math:`W^\top W` is dense and
 LU is much faster.
+
+Two options are only for the LU. In the C backends, whose pivots (the entries an elimination step
+divides by) are fixed when the code is generated, ``lu_pivot_threshold`` (default ``1e-8``)
+replaces each pivot smaller than that fraction of the largest entry of its column, keeping its
+sign, so that a pivot that cancels near the solution does not stop the solver (on ``c-blocks``,
+whose stage LU orders its pivots by the stages, the separate option ``stage_lu_pivot_threshold``
+applies, default 0: off); ``lu_refinement_steps`` (default 2) then refines the Newton direction
+with the same factors, to recover the accuracy lost. 0 turns either off.
 
 Min-max problems
 ----------------
@@ -938,16 +1000,16 @@ The function :func:`tc.minmax <pytenscalc.solvers.minmax.minmax>` generates code
 
    \min_u \max_d \Big\{ f(u, d) : F_u(u) \ge 0,\ G_u(u) = 0,\ F_d(u, d) \ge 0,\ G_d(u, d) = 0 \Big\}
 
-where the constraints of the minimizer cannot depend on the variables :math:`d` of the maximizer.
-The arguments are ``objective``, ``min_variables``, ``max_variables``, ``min_constraints``,
-``max_constraints``, and ``parameters``, ``outputs``, ``options`` (a
-:class:`~pytenscalc.solvers.options.MinmaxOptions`), ``backend``, ``classname``, ``folder`` and
-``cache`` as for :func:`~pytenscalc.solvers.optimize.optimize`. With
-``adjust_add_eye_to_hessian=True`` (the default is ``False`` here), the solver adjusts the
-multiples of the identity it adds to the Hessian from the inertia of the Newton matrix, so that the
-Hessian is positive definite in :math:`u` and negative definite in :math:`d`. This solver implements the
-min-max method of Chinchilla, Yang and Hespanha only in part; :doc:`../differences` lists what is
-missing.
+where :math:`u` are the variables of the minimizer and :math:`d` those of the maximizer, and the
+constraints of the minimizer cannot depend on :math:`d`. The arguments are ``objective``,
+``min_variables``, ``max_variables``, ``min_constraints``, ``max_constraints``, and
+``parameters``, ``outputs``, ``options`` (a :class:`~pytenscalc.solvers.options.MinmaxOptions`),
+``backend``, ``classname``, ``folder`` and ``cache`` as for
+:func:`~pytenscalc.solvers.optimize.optimize`. With ``adjust_add_eye_to_hessian=True`` (the default
+is ``False`` here), the solver adjusts the multiples of the identity it adds to the Hessian from the
+inertia of the Newton matrix, so that the Hessian is positive definite in :math:`u` and negative
+definite in :math:`d`. This solver implements the min-max method of Chinchilla, Yang and Hespanha
+only in part; :doc:`../differences` lists what is missing.
 
 For :math:`f(u, d) = (u + d)^2 - 2 (d + 2)^2` with :math:`-1 \le d \le 1`, the maximizer picks
 :math:`d = -1` for every :math:`u` near the solution, and the saddle point is :math:`u = 1`,

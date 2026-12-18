@@ -206,7 +206,8 @@ Solvers
 The function :func:`~pytenscalc.solvers.optimize.optimize` replaces both ``class2optimizeCS`` and
 ``cmex2optimizeCS``: its argument ``backend`` chooses the generated code (``"python"`` for dense
 numpy arrays, ``"python-sparse"`` and ``"python-scipy"`` for sparse storage in numpy and SciPy,
-``"c"`` for scalarized C code with the solver loop in C). Its arguments take Python names
+``"jax"`` for JAX arrays, ``"c"`` for scalarized C code with the solver loop in C, ``"c-blocks"``
+for C code written as loops over blocks). Its arguments take Python names
 (``variables`` for ``optimizationVariables``, ``outputs`` for ``outputExpressions``, a dictionary
 by name), and the solver options are a
 :class:`~pytenscalc.solvers.options.OptimizeOptions` with snake-case names (``grad_tolerance`` for
@@ -266,13 +267,28 @@ loads the class without generating or compiling the code again. The cache is a f
 ``PYTENSCALC_CACHE``); the arguments ``cache=False`` and ``folder=...`` turn it off. TensCalc's
 generators use FunParTools' pedigrees for this only when asked.
 
+Computations
+------------
+
+- TensCalc generates a MATLAB class, either in MATLAB code (``class2compute``) or calling a C
+  library through ``mex`` (``cmex2compute``), configured by parameter-value pairs. pyTensCalc
+  generates a Python class, in numpy or calling a C library through :mod:`ctypes`, configured by
+  keyword arguments.
+- The C code of TensCalc keeps its state in global variables. In pyTensCalc, each instance of the
+  class has its own state.
+- The C functions read and write values in row-major order (numpy's default), not in MATLAB's
+  column-major order.
+
 What is not ported
 ------------------
 
 - **Sensitivity variables** (``sensitivityVariables``, ``Tvars2optimizeCS``) and the rest of
   ``ipmPD_CS.m``: the affine step (``skipAffine=false``) and the smaller Newton matrix
-  (``smallerNewtonMatrix=true``). The options that select them raise ``NotImplementedError``, as
-  does ``use_ldl=False`` in ``optimize``.
+  (``smallerNewtonMatrix=true``). The options ``skip_affine``, ``smaller_newton_matrix`` and
+  ``use_ldl`` exist with TensCalc's defaults (``True``, ``False`` and ``True``), and other values
+  raise ``NotImplementedError``; ``delta`` is therefore unused.
+- **Options that concern MATLAB** (Simulink libraries, the path of the dynamic library) have no
+  counterpart.
 - **The applications**: ``Tmpc``, ``Tmpcmhe``, ``TvariablesMPC``, the time-series functions
   ``ts*``, ``@TCsysid``, ``nlss``, ``TClasso`` and ``TCconvexOverbound``.
 - **Code targets**: the generated MATLAB code, cmex gateways and Simulink S-functions. The C code
@@ -296,7 +312,9 @@ are compared:
   fill-reducing ordering, the dense Python backend with none), so rounding differs and iteration
   counts can differ by one or two between backends.
 - **Orderings of the factorizations.** The LDL and LU factorizations of the generated code use
-  SciPy's SuperLU orderings, not MATLAB's ``symamd`` and ``lu``. Solutions, determinants and
+  other orderings than MATLAB's ``symamd`` and ``lu``: on the C backends, a minimum degree ordering
+  (or the stages, on ``c-blocks``) and SuperLU's ordering, chosen when the code is generated; on the
+  Python sparse backends, QDLDL's and SciPy's ``splu``, at run time. Solutions, determinants and
   inverses agree; the factors ``ldl_l``, ``ldl_d``, ``lu_l``, ``lu_u`` and ``lu_d`` differ by
   permutations, and they also differ between the generated code and
   :func:`~pytenscalc.symbolic.evaluate.evaluate`.
@@ -324,9 +342,9 @@ are compared:
   direction, at most twice, while its residual relative to the right-hand side is above ``1e-8``,
   which happens only when a pivot was perturbed (the options ``lu_pivot_threshold``,
   ``lu_refinement_steps`` and ``lu_refinement_tolerance`` of
-  :class:`~pytenscalc.solvers.options.EquilibriumOptions`; 0 turns the first two off). Equilibria are then
-  found to tighter tolerances than with TensCalc. The function ``lu`` takes the same threshold
-  (``pivot_threshold``, 0 by default).
+  :class:`~pytenscalc.solvers.options.EquilibriumOptions`; 0 turns the first two off). Equilibria
+  are then found to tighter tolerances than with TensCalc. The function ``lu`` takes the same
+  threshold (``pivot_threshold``, 0 by default).
 
 pyTensCalc also fixes some errors found in TensCalc while porting it; these change results that a
 TensCalc user might compare:

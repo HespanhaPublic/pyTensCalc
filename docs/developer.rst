@@ -236,12 +236,13 @@ For the solvers, a backend also needs a branch in ``write_code`` and ``load_code
 Tests, formatting and documentation
 -----------------------------------
 
-The project uses `uv <https://docs.astral.sh/uv/>`_. Install the development tools and run the
-tests from the repository's root:
+The project uses `uv <https://docs.astral.sh/uv/>`_. Install the development tools (``uv sync``
+installs the dependency group ``dev``, with pytest and ruff, by default) and run the tests from the
+repository's root:
 
 .. code-block:: sh
 
-   uv sync --group dev
+   uv sync
    uv run python -m pytest
 
 Run pytest through ``python -m``: ``uv run pytest`` can find a pytest of another environment on the

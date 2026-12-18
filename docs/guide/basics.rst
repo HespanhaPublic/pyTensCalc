@@ -36,6 +36,8 @@ common tensors and their shapes:
      - ``(n1, n2, ..., nd)``
      - :math:`\mathbb{R}^{n_1\times n_2\times \cdots\times n_d}`
 
+.. _basics-no-broadcasting:
+
 .. warning::
 
    pyTensCalc distinguishes a scalar, a 1-vector and a 1-by-1 matrix, and also an :math:`n`-vector
@@ -75,7 +77,8 @@ brackets:
    print(x)  # x[3]
    print(x * x + 1)  # (tprod[3](x[3],[1],x[3],[1])+ones([3]))
 
-The node ``tprod`` is the tensor product that pyTensCalc uses for all products, and the constant 1
+The node ``tprod`` is the tensor product that pyTensCalc uses for all products (see
+:ref:`operations-tprod`; here it is the entry-by-entry product), and the constant 1
 was expanded to a vector of ones of the shape of ``x``. Constants with up to 4 entries are printed
 with their values, larger ones only with their shape (``constant[3,4]``). Printing shows the graph
 up to a depth of 3; the function :func:`~pytenscalc.symbolic.display.to_string` takes another depth.
@@ -373,10 +376,11 @@ structure: the solver only works with the entries of ``v``.
      Q = tc.vec2tensor(p, P.shape, np.stack([rows, columns], axis=1))
      print(Q.shape)  # (2, 3)
 
-Subscripts that follow a regular pattern (a slice, a diagonal, a sub-block) are stored as an
-:class:`~pytenscalc.symbolic.affine.AffineBlock`: the subscripts ``start + k_1 steps[0] + k_2
-steps[1] + ...`` for ``0 <= k_i < counts[i]``, the first coordinate the fastest. A block can also be
-given directly, which avoids listing the subscripts of a large tensor:
+The rest of this section matters mainly for large problems on the ``"c-blocks"`` backend, and can be
+skipped on a first read. Subscripts that follow a regular pattern (a slice, a diagonal, a sub-block)
+are stored as an :class:`~pytenscalc.symbolic.affine.AffineBlock`: the subscripts ``start + k_0
+steps[0] + k_1 steps[1] + ...`` for ``0 <= k_i < counts[i]``, the first coordinate the fastest. A
+block can also be given directly, which avoids listing the subscripts of a large tensor:
 
 .. code-block:: python
 

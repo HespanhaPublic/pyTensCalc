@@ -7,12 +7,14 @@ looks wrong, the cause is one of three kinds, and each needs a different fix:
 - **the problem or its parameters**: no local solution near the start, a stationary point that is
   not a minimum (or not a saddle, for a min-max), several local solutions, an infeasible start, or
   options unsuited to the problem;
-- **the linear algebra of the generated code**: a pivot order fixed when the code is generated (the
-  C backends) meeting a zero or tiny pivot at run time;
+- **the linear algebra of the generated code**: the C backends decide, when the code is generated,
+  the order in which the linear system of each Newton step eliminates its unknowns; for some data,
+  that order divides by a number that is zero or nearly zero (a zero or tiny *pivot*);
 - **a bug in pyTensCalc**.
 
-pyTensCalc installs a guide that finds which, written for an AI coding agent but readable by
-anyone, and commands for its experiments.
+Start with the table of statuses and the checklist of :ref:`optimization-when-a-solve-fails`. When
+they do not settle it, pyTensCalc installs a guide that finds which, written for an AI coding agent
+but readable by anyone, and commands for its experiments.
 
 The guide
 ---------
@@ -62,7 +64,45 @@ What helps the agent most:
 The commands
 ------------
 
-``python -m pytenscalc.debugging COMMAND PROBLEM`` (``--help`` lists the options):
+``python -m pytenscalc.debugging COMMAND PROBLEM`` (``--help`` lists the options), where
+``PROBLEM`` is ``path/to/module.py:function``, a function that returns the problem: ``name``,
+``data`` (the values to set, by variable name), ``build(backend, folder)`` (returns the solver
+class), ``mu0`` and ``max_iter``. For the simplex projection of :doc:`optimization`:
+
+.. code-block:: python
+   :class: no-test
+
+   # my_problem.py; run: python -m pytenscalc.debugging backends my_problem.py:problem
+   from types import SimpleNamespace
+
+   import numpy as np
+
+   import pytenscalc as tc
+
+
+   def build(backend, folder):
+       c = tc.variable("c", 3)
+       x = tc.variable("x", 3)
+       return tc.optimize(
+           objective=tc.norm2(x - c),
+           variables=[x],
+           constraints=[tc.sum(x) == 1, x >= 0],
+           parameters=[c],
+           outputs={"x": x},
+           options=tc.OptimizeOptions(verbose_level=0),
+           backend=backend,
+           classname="Projection",
+           folder=folder,
+       )
+
+
+   def problem():
+       data = {"c": np.array([0.8, 0.6, -0.5]), "x": np.full(3, 1 / 3)}
+       return SimpleNamespace(name="projection", data=data, build=build, mu0=1.0, max_iter=50)
+
+The template ``example_problem.py`` sits next to the guide (and in the installed skill's folder).
+In pyTensCalc's repository, ``PROBLEM`` can also be a benchmark name (``mpc_unicycle_200``, ...).
+The commands are:
 
 - ``backends``: one solve per backend from the same values; the status, the Newton steps and how
   far the outputs of the backends are from each other.
@@ -74,11 +114,17 @@ The commands
   ``c-blocks`` against a dense LDL on random values (with the first wrong pivot when it is wrong),
   and the zero and small pivots of its fixed pivot order.
 
+Checking the second-order conditions
+------------------------------------
+
 After a solve that returns ``WRONG_INERTIA``, or to check that a point is a local solution, the
 function :func:`~pytenscalc.debugging.second_order.second_order_directions` gives, for each player,
 the curvatures of its Hessian on the directions that keep its constraints, the wrong ones first,
-and those directions in the player's variables; it needs the Newton matrix among the solver's
-outputs:
+and those directions in the player's variables. It needs the Newton matrix among the solver's
+outputs, as the special variable ``Hess_``, whose size is the number of variables, equality
+constraints and inequality constraints (entries, not declarations; for an equilibrium, add the
+latent variables once more). The attribute ``sizes`` of a solver class gives these numbers, so a
+first build without ``Hess_`` tells its size: ``sum(Solver.sizes)`` for a minimization.
 
 .. code-block:: python
 
@@ -94,18 +140,10 @@ outputs:
        outputs={"Hess": tc.variable("Hess_", 2, 2)},  # the Newton matrix: size of x here
        options=tc.OptimizeOptions(verbose_level=0),
    )
+   print(sum(Saddle.sizes))  # 2
    solver = Saddle()
    solver.set_x(np.array([0.5, 0.0]))
    print(solver.solve().status)  # 4096 (WRONG_INERTIA)
    print(describe_second_order(solver))
    # minimizer: 1 of 2 curvatures not positive
    #   curvature -2.0000e+00: x[1] +1.000, x[0] +0.000
-
-The Newton matrix's size is the number of variables, equality constraints and inequality constraints
-(entries, not declarations); for an equilibrium, add the latent variables once more.
-
-``PROBLEM`` is ``path/to/module.py:function``, a function that returns the problem: ``name``,
-``data`` (the values to set), ``build(backend, folder)`` (returns the solver class), ``mu0`` and
-``max_iter``. The template ``example_problem.py`` sits next to the guide (and in the installed
-skill's folder). In pyTensCalc's repository, ``PROBLEM`` can also be a benchmark name
-(``mpc_unicycle_200``, ...).

@@ -9,7 +9,10 @@ input and one per group of outputs. The class recomputes a value only when an in
 has changed.
 
 The interior-point solvers of the next chapter, :doc:`optimization`, are built on this machinery:
-each solver is a generated computation, with the solver's iteration added on top.
+each solver is a generated computation, with the solver's iteration added on top. This chapter is
+for computations other than those solvers (and for optimization methods other than interior-point
+ones); a reader whose main goal is constrained optimization can skip it and go to
+:doc:`optimization`. :doc:`../tenscalc-users` lists how computations differ from TensCalc's.
 
 Defining a computation
 ----------------------
@@ -26,8 +29,8 @@ from :mod:`pytenscalc.codegen`, collects three kinds of declarations:
 
 Each declaration becomes a method of the generated class, with the name given in the declaration.
 The following computation evaluates the cost :math:`J(x) = \|Ax - b\|^2` of a least-squares
-problem, its gradient :math:`g` and Hessian :math:`H` with respect to :math:`x`, and takes a
-Newton step :math:`x \leftarrow x - H^{-1} g`:
+problem, its gradient :math:`g` and Hessian :math:`H` with respect to :math:`x` (see
+:ref:`operations-derivatives`), and takes a Newton step :math:`x \leftarrow x - H^{-1} g`:
 
 .. code-block:: python
 
@@ -62,6 +65,8 @@ the expressions are evaluated before any variable changes, so a copy such as
 be declared as a set: it can hold a state the user never sets, such as a sum updated by one copy and
 reset by another. Every variable the gets and copies use must be set or assigned by a copy;
 otherwise code generation raises a :class:`ValueError`.
+
+.. _computation-dependency-groups:
 
 Dependency groups and lazy recomputation
 ----------------------------------------
@@ -279,15 +284,3 @@ computations with more than a million operands compile with ``-O0`` rather than 
 A get of the C backend cannot return a factorization (such as ``tc.ldl(H)`` itself), only values
 computed from it, such as solutions of linear systems; the Python backend returns a
 :class:`~pytenscalc.symbolic.evaluate.Factorization` object.
-
-Differences from TensCalc
--------------------------
-
-- TensCalc generates a MATLAB class, either in MATLAB code (``class2compute``) or calling a C
-  library through ``mex`` (``cmex2compute``), configured by parameter-value pairs. pyTensCalc
-  generates a Python class, in numpy or calling a C library through :mod:`ctypes`, configured by
-  keyword arguments.
-- The C code of TensCalc keeps its state in global variables. In pyTensCalc, each instance of the
-  class has its own state.
-- The C functions read and write values in row-major order (numpy's default), not in MATLAB's
-  column-major order.

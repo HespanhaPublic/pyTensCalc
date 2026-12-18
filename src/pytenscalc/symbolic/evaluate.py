@@ -56,14 +56,13 @@ def _ldl(matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         tuple[np.ndarray, np.ndarray]: unit lower-triangular ``L`` and diagonal ``d``.
     """
     n = matrix.shape[0]
-    lower = np.eye(n)
-    diagonal = np.zeros(n)
+    lower = np.eye(n)  # shape: (n, n)
+    diagonal = np.zeros(n)  # shape: (n,)
+    # left-looking: column j from the columns before it, one matrix-vector product per column
     for j in range(n):
-        diagonal[j] = matrix[j, j] - np.sum(lower[j, :j] ** 2 * diagonal[:j])
-        for i in range(j + 1, n):
-            lower[i, j] = (
-                matrix[i, j] - np.sum(lower[i, :j] * lower[j, :j] * diagonal[:j])
-            ) / diagonal[j]
+        row_times_d = lower[j, :j] * diagonal[:j]  # shape: (j,)
+        diagonal[j] = matrix[j, j] - lower[j, :j] @ row_times_d
+        lower[j + 1 :, j] = (matrix[j + 1 :, j] - lower[j + 1 :, :j] @ row_times_d) / diagonal[j]
     return lower, diagonal
 
 

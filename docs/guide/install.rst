@@ -2,7 +2,7 @@ Installation
 ============
 
 pyTensCalc needs Python 3.12 or later. It is not on PyPI yet: it is installed from its repository,
-`<https://github.com/hespanha/pyTensCalc>`_. Its dependencies are numpy, SciPy, ``qdldl`` (the
+`<https://github.com/HespanhaPublic/pyTensCalc>`_. Its dependencies are numpy, SciPy, ``qdldl`` (the
 QDLDL sparse LDL factorization, for the ``"python-sparse"`` and ``"python-scipy"`` backends) and
 ``pedigrees``, a small package of the same repository (in ``packages/pedigrees``) that keeps the
 cache of generated solvers. Unlike TensCalc, which needs the MATLAB toolboxes FunParTools and
@@ -20,7 +20,7 @@ tests):
 
 .. code-block:: sh
 
-   git clone https://github.com/hespanha/pyTensCalc.git
+   git clone https://github.com/HespanhaPublic/pyTensCalc.git
    cd pyTensCalc
    uv sync
    uv run python -m pytest
@@ -44,7 +44,7 @@ PyPI, then pyTensCalc:
 
 .. code-block:: sh
 
-   git clone https://github.com/hespanha/pyTensCalc.git
+   git clone https://github.com/HespanhaPublic/pyTensCalc.git
    pip install ./pyTensCalc/packages/pedigrees ./pyTensCalc
 
 Add the option ``-e`` before each path for an editable install.
@@ -73,7 +73,7 @@ squares problem with the C backend, compiles it (about a second) and solves it o
    A = tc.variable("A", 5, 3)
    b = tc.variable("b", 5)
    x = tc.variable("x", 3)
-   J = tc.norm2(A @ x - b)
+   J = tc.norm2(A @ x - b)  # the squared Euclidean norm ||Ax - b||^2
    Solver = tc.optimize(
        objective=J,
        variables=[x],
@@ -85,7 +85,8 @@ squares problem with the C backend, compiles it (about a second) and solves it o
    )
    solver = Solver()
    rng = np.random.default_rng(0)
-   solver.set(A=rng.random((5, 3)), b=rng.random(5), x=np.full(3, 0.1))  # x: initial value
+   # x starts strictly inside the inequality x > 0, which the solver requires
+   solver.set(A=rng.random((5, 3)), b=rng.random(5), x=np.full(3, 0.1))
    result = solver.solve()
    print(result.status == tc.Status.SUCCESS)  # True
    print(solver.get_outputs()["x"])  # [1.37e-04 3.76e-01 5.75e-01], approximately
@@ -95,72 +96,21 @@ the cost); the options of :class:`~pytenscalc.solvers.options.OptimizeOptions` c
 prints. If ``cc`` is missing, the call to :func:`~pytenscalc.solvers.optimize.optimize` fails with
 an error from the compilation; the Python backends still work.
 
-The debugging skill for coding agents
--------------------------------------
-
-pyTensCalc installs a guide for finding why a solver fails, and a skill that applies it, for Claude
-Code and the coding agents that read the Agent Skills format (Codex, GitHub Copilot, Cursor, Gemini
-CLI, ...). To install the skill in the project where you use pyTensCalc (in ``.claude/skills/`` and
-``.agents/skills/``; the option ``--user`` installs it for every project, in the home folder):
-
-.. code-block:: sh
-
-   python -m pytenscalc.debugging install-skill
-
-Run it again after upgrading pytenscalc. :doc:`debugging` explains how to use it.
-
 The cache of generated solvers
 ------------------------------
 
-Generating a solver, and compiling it for the C backend, can take from a fraction of a second to
-tens of seconds. So the solver generators (:func:`~pytenscalc.solvers.optimize.optimize`,
-:func:`~pytenscalc.solvers.equilibrium.equilibrium` and :func:`~pytenscalc.solvers.minmax.minmax`)
-save each solver they generate in a cache, and a later call for the same problem loads it instead
-of generating it again. An entry is reused only when everything that affects the code is the same:
-the problem (compared by the structure of its expressions, not by the names of the Python
-variables), the options, the backend, the class name, the compiler and the versions of Python,
-pyTensCalc, numpy and SciPy. During development, any change to pyTensCalc's source also makes new
-entries.
+The solver generators save each solver they generate in a cache, a folder, and a later call for the
+same problem loads it instead of generating it again. The folder is the argument ``cache`` of the
+generator (as ``"solver-cache"`` in the example above), else the environment variable
+``PYTENSCALC_CACHE``, else ``.pytenscalc-cache`` next to the virtual environment that runs Python;
+outside a virtual environment, one of the first two must be given, or the generator raises a
+``RuntimeError``. :doc:`optimization` describes the cache in full.
 
-The cache is a folder, chosen in this order:
+Optional: the debugging skill for coding agents
+-----------------------------------------------
 
-1. the argument ``cache`` of the solver generator, when it is a path (as ``"solver-cache"`` in the
-   example above, relative to the current folder);
-2. the environment variable ``PYTENSCALC_CACHE``;
-3. the folder ``.pytenscalc-cache`` next to the virtual environment that runs Python: for a
-   project's ``.venv``, in the project's folder. Add it to ``.gitignore`` if git should ignore it.
-
-Outside a virtual environment, one of the first two must be given, or the generator raises a
-``RuntimeError``. The argument ``cache=False`` turns the cache off.
-
-Each entry is a folder with the generated code (and, for the C backend, the compiled library) and a
-readable ``pedigree.json`` with the parameters of its key. A second call with the same problem
-returns at once, and the class records the entry it came from:
-
-.. code-block:: python
-
-   Solver = tc.optimize(
-       objective=J,
-       variables=[x],
-       constraints=[x >= 0],
-       parameters=[A, b],
-       outputs={"J": J, "x": x},
-       backend="c",
-       cache="solver-cache",
-   )
-   print(Solver.cache_entry)  # solver-cache/Optimizer-<hash>
-
-Entries are never removed automatically. The functions
-:func:`~pytenscalc.solvers.cache.cache_entries` and :func:`~pytenscalc.solvers.cache.clear_cache`
-list and remove them; both take the same argument ``cache`` as the generators (by default, the
-folder of items 2 and 3 above):
-
-.. code-block:: python
-
-   from pytenscalc.solvers.cache import cache_entries, clear_cache
-
-   print([entry.name for entry in cache_entries("solver-cache")])  # ['Optimizer']
-   print(clear_cache("solver-cache"))  # 1, the number of entries removed
+pyTensCalc installs a guide for finding why a solver fails, and a skill for AI coding agents that
+applies it; :doc:`debugging` explains how to install and use them.
 
 Known issues
 ------------
@@ -176,7 +126,7 @@ Known issues
 * On Windows, a loaded library cannot be deleted: :func:`~pytenscalc.solvers.cache.clear_cache`
   keeps, with a warning, the entries whose solvers are loaded in a running Python process.
 * The builds of ``"python-sparse"`` and ``"c"`` scalarize the computation, writing one
-  instruction per structural nonzero, so they get slow for large problems (about 10 and 20 seconds
+  instruction per structural nonzero, so they get slow for large problems (about 6 and 17 seconds
   for the largest benchmark, a smoothing of 1000 measurements); ``"python-scipy"`` builds it in
   half a second.
 * The dense ``"python"`` backend ignores sparsity, so it is very slow on large sparse problems.

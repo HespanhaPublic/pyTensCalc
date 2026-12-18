@@ -33,8 +33,9 @@ Building expressions
   sorted, where [TC]_ (Section 8) lists only the removal of ``+0``, ``×0`` and ``×1``.
   *(TensCalc)* pyTensCalc also keeps a ``ones`` factor that TensCalc lost and removes unused
   summations. *(pyTensCalc)*
-- Constraints can be written with ``>=``, ``<=``, ``matrix_ge`` and ``matrix_le``, besides ``==``,
-  ``>`` and ``<``. *(pyTensCalc)*
+- Constraints can be written with ``>=`` and ``<=``, besides ``==``, ``>`` and ``<``
+  (``matrix_ge`` and ``matrix_le`` exist as expressions, but the solvers do not accept them yet).
+  *(pyTensCalc)*
 
 Symbolic processing of the solvers
 ----------------------------------

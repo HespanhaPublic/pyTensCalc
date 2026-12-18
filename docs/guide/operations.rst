@@ -92,11 +92,9 @@ code, but not differentiated.
 No broadcasting
 ~~~~~~~~~~~~~~~
 
-As in TensCalc, and unlike numpy and MATLAB, the entry-by-entry operations (``+``, ``-``, ``*``,
-``/``, ``tc.maximum``, ``tc.minimum``) need operands of the same shape, with one exception: a scalar
-(an expression of shape ``()`` or a number) combines with a tensor of any shape, entry by entry.
-Dimensions of length 1 are not expanded, so a tensor of shape ``(3, 1)`` cannot be added to one of
-shape ``(3, 2)``:
+The entry-by-entry operations (``+``, ``-``, ``*``, ``/``, ``tc.maximum``, ``tc.minimum``) need
+operands of the same shape, except for scalars (see :ref:`no broadcasting
+<basics-no-broadcasting>`):
 
 .. code-block:: python
 
@@ -203,8 +201,8 @@ Products are simplified when they are built: a product whose operand is itself a
 into a single ``tprod``, and products with identity matrices, tensors of ones or zeros are
 simplified, so the form displayed for an expression may differ from the one written.
 
-Logical-valued operations
--------------------------
+Comparisons and constraints
+---------------------------
 
 In TensCalc the comparison operators are used mostly to write the constraints of optimizations, and
 in pyTensCalc that is all they do: ``X == Y``, ``X >= Y`` and ``X <= Y`` build constraints, which
@@ -225,7 +223,8 @@ are passed to the solvers (see :doc:`optimization`). They are not logical-valued
      - Every entry of ``Y - X`` is nonnegative.
    * - ``tc.matrix_ge(X, Y)``, ``tc.matrix_le(X, Y)``
      - The symmetric matrix ``X - Y`` (``Y - X`` for ``matrix_le``) is positive definite
-       (TensCalc's ``mge`` and ``mle``).
+       (TensCalc's ``mge`` and ``mle``). These exist as expressions only: the solvers do not accept
+       them yet.
 
 The operands follow the rules of the entry-by-entry operations: the same shape, or a scalar with a
 tensor. The operator ``!=`` raises a ``TypeError``, and so does the truth value of an expression,
@@ -310,7 +309,8 @@ and expressions refer to it by that name. The registration gives:
   Expression of the derivative at each entry. Without it, the new function cannot be
   differentiated.
 
-For example, the function :math:`x / (1 + |x|)`, whose derivative is :math:`1 / (1 + |x|)^2`:
+For example, the function :math:`x / (1 + |x|)`, whose derivative is :math:`1 / (1 + |x|)^2` (the
+example checks it with ``tc.gradient``, described in :ref:`operations-derivatives`):
 
 .. code-block:: python
 
@@ -451,24 +451,33 @@ determinants are the same.
 Which factorization to use
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+Both factorizations solve a linear system by elimination: each step divides by a *pivot*, a
+diagonal entry of the matrix being reduced, and a zero pivot makes the elimination fail.
+
 - The LDL factorization is faster and needs less memory, but:
 
   - it is only for symmetric matrices: the entries above the main diagonal are ignored;
-  - it does not pivot. A pivot that is structurally zero (known to be zero from the sparsity of
-    the matrix) makes code generation fail with an error that suggests ``tc.lu``; a pivot that
-    becomes zero only at run time gives a division by zero.
+  - it does not exchange rows to avoid a small pivot (it does not *pivot*). A pivot that is
+    structurally zero (known to be zero from the sparsity of the matrix) makes code generation fail
+    with an error that suggests ``tc.lu``; a pivot that becomes zero only at run time gives a
+    division by zero.
 
 - The LU factorization is a little slower and stores both factors, but it applies to nonsymmetric
   matrices and to matrices with zeros on the main diagonal.
 
-Both factorizations use "psychologically triangular" factors: triangular up to a permutation. The
-permutations are chosen when the code is generated, from the sparsity pattern of the matrix, to
-reduce the fill-in of sparse factors and the computation time: a minimum degree ordering for LDL,
-and SuperLU's ordering with threshold pivoting for LU, on random typical values of the matrix. The
-generated code does not pivot at run time.
+The rest of this section can be skipped on a first read. Both factorizations use "psychologically
+triangular" factors: triangular up to a permutation (an order of elimination of the unknowns). On
+the C backends, the permutations are chosen when the code is generated, from the sparsity pattern
+of the matrix, to reduce the fill-in of sparse factors and the computation time: a minimum degree
+ordering (or the stages of the problem, on ``c-blocks``) for LDL, and SuperLU's ordering with
+threshold pivoting for LU, on random typical values of the matrix; the C code does not pivot at run
+time. The Python sparse backends factor with QDLDL and SciPy's ``splu``, which order and pivot at
+run time.
 
 The function :func:`tc.chol <pytenscalc.symbolic.linalg.chol>` builds a Cholesky factorization,
 but, as in TensCalc, no code can be generated for it; use ``tc.ldl`` instead.
+
+.. _operations-derivatives:
 
 Derivatives
 -----------

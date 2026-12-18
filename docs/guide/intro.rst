@@ -11,55 +11,123 @@ pyTensCalc is aimed at problems where many computations (for example, optimizati
 fast, with parameters that change from one instance to the next while the structure of the
 computation stays the same. This is common when the computation depends on measured data and the
 optimum must be found for large or evolving datasets: robust estimation and classification, maximum
-likelihood estimation, model predictive control (MPC), moving horizon estimation (MHE), and combined
-MPC-MHE, which requires a saddle-point equilibrium.
+likelihood estimation, model predictive control (MPC: choosing the next control inputs by
+optimizing the predicted behavior of a system over a horizon, again at every sampling time), moving
+horizon estimation (MHE: estimating the current state of a system by fitting a model to its last
+measurements), and combined MPC-MHE, which requires a saddle-point equilibrium (a point that is a
+minimum for one player and a maximum for the other).
+
+Which optimizations is pyTensCalc best at?
+------------------------------------------
+
+pyTensCalc is aimed at optimizations that must be solved many times, fast. With ``"c"``, these are
+problems with up to a few thousand variables and constraints, solved in a few milliseconds, or
+about a hundred for the largest MPC problems timed. With ``"c-blocks"``, whose code does not grow
+with the size of the problem, they can be larger when their structure repeats, as in MPC and MHE
+over long horizons; the largest timed so far have up to about 5000 variables and 4000 constraints,
+solved in 7 to 50 milliseconds. The variables to optimize can be tensors of any number of
+dimensions, and the cost function and constraints are written as formulas with Python operators on
+symbolic tensors.
+
+The solvers use primal-dual interior-point methods: algorithms that stay strictly inside the
+inequality constraints and approach their boundary only as they converge, updating the variables
+(the primal variables) and the multipliers of the constraints (the dual variables) together. The
+derivatives they need are computed symbolically, so no derivative has to be written by hand. Besides
+minimization (:func:`~pytenscalc.solvers.optimize.optimize`), pyTensCalc generates solvers for Nash
+equilibria (:func:`~pytenscalc.solvers.equilibrium.equilibrium`) and min-max problems
+(:func:`~pytenscalc.solvers.minmax.minmax`).
+
+How does the syntax compare with numpy?
+---------------------------------------
+
+Computations are written with operations on symbolic variables that resemble numpy's operators and
+functions: ``+ - * / **`` act entry by entry, ``@`` is the matrix product, ``.T`` the transpose and
+``[]`` indexing, with 0-based indices and numpy's rules (an integer index drops a dimension, a
+slice keeps it). Functions have numpy's names where numpy has the operation (``sum``,
+``maximum``, ``concatenate``, ``reshape``...) and TensCalc's names for its own concepts
+(``tprod``, ``norm2``, ``ldl``...). CVXPY's and CasADi's names for some operations
+(``quad_form``, ``sumsqr``, ``vertcat``...) are aliases of pyTensCalc's (:doc:`../porting`). The
+example below builds a matrix-vector product and evaluates it numerically with
+:func:`pytenscalc.symbolic.evaluate.evaluate`:
+
+.. code-block:: python
+
+   import numpy as np
+   import pytenscalc as tc
+
+   A = tc.variable("A", 2, 3)
+   x = tc.variable("x", 3)
+   y = A @ x + 1  # shape (2,)
+   print(tc.evaluate(y, {"A": np.ones((2, 3)), "x": np.arange(3.0)}))  # [4. 4.]
+
+A few differences from numpy must be kept in mind:
+
+* pyTensCalc is strict about shapes: only scalars are expanded to the shape of the other operand,
+  so a vector of shape ``(2,)`` and a matrix of shape ``(2, 1)`` cannot be added without an explicit
+  reshape (:ref:`no broadcasting <basics-no-broadcasting>`). This is likely the cause of most errors
+  of numpy users who start with pyTensCalc.
+* A few functions behave differently from numpy's function of the same name; for example, the
+  inverse ``inv`` and the determinant ``det`` apply only to a matrix factored by ``ldl`` or ``lu``
+  (``tc.det(tc.lu(M))``; see :doc:`operations`).
+* Some functions do not exist in numpy but lead to more efficient code; most notably ``tprod``, a
+  general product of tensors (:ref:`operations-tprod`), which ``tc.einsum`` also writes with
+  numpy's notation.
+* ``tc.norm2(x)`` is the *squared* Euclidean norm, the sum of the squares of the entries.
+
+Why is the generated code fast?
+-------------------------------
+
+The speed comes from a combination of features, all automated in the code generation:
+
+* intermediate results are reused within and across the iterations of the solver: the generated
+  code recomputes a value only when an input it depends on has changed (see
+  :ref:`computation-dependency-groups`);
+* the *sparsity* of the matrices is found when the code is generated and exploited: the entries
+  known to be zero whatever the data (*structural zeros*, such as the off-diagonal entries of a
+  diagonal matrix) are never computed or stored;
+* the generated C code allocates no memory at run time: its state has sizes fixed when the code
+  is generated;
+* the C code is flat, which helps the pipelining and caching of the processor.
+
+The price of this speed is that the structure of the computation is fixed when the code is
+generated. This has two consequences:
+
+* the sizes of all variables must be given when the code is generated, and
+* the sparsity of every computation is found when the code is generated, assuming that the values
+  of the parameters are, in general, nonzero.
 
 What code does pyTensCalc generate?
 -----------------------------------
 
 The same computation, or the same solver, can be generated by six backends, chosen with the
 argument ``backend`` of the solver generators (such as
-:func:`~pytenscalc.solvers.optimize.optimize`):
+:func:`~pytenscalc.solvers.optimize.optimize`); :doc:`optimization` describes them in detail. If
+unsure, start with ``"python"``, and switch to ``"c"`` once the problem works and speed matters.
 
 ``"python"``
-   Python code on dense numpy arrays. It builds in a fraction of a second and is the reference for
-   the other backends, but it ignores sparsity, so it is slow on large sparse problems. It suits
-   small dense problems and debugging.
+   Python code on dense numpy arrays: the quickest to build and the reference for the other
+   backends, but slow on large sparse problems.
 
 ``"python-sparse"``
-   Python code on numpy vectors that hold only the structural nonzeros of each value, in a sparsity
-   pattern fixed when the code is generated. The ``ldl`` factorizations use QDLDL (the package
-   ``qdldl``), the ``lu`` factorizations SciPy's sparse LU. It is the choice for sparse problems
+   Python code on numpy arrays that hold only the nonzero entries: the choice for sparse problems
    without a C compiler.
 
 ``"python-scipy"``
-   Python code on SciPy sparse matrices, with whole-matrix operations, as TensCalc's MATLAB code.
-   Its build is the fastest of the sparse backends, and it handles problems too large for the
-   scalarization of ``"python-sparse"`` and ``"c"``.
+   Python code on SciPy sparse matrices, as TensCalc's MATLAB code: quick builds, and problems too
+   large for the other sparse backends.
 
 ``"jax"``
-   The code of ``"python"`` on JAX arrays, in double precision, with each group of operations
-   compiled by XLA. On the optimization solvers the whole solver loop is one compiled JAX function,
-   which also solves batches of problems at once (with ``jax.vmap``, split across the CPU cores or
-   the GPUs). It needs the extra ``pytenscalc[jax]``, and suits dense problems, GPUs and batches.
+   The code of ``"python"`` on JAX arrays, compiled by XLA: dense problems, GPUs and batches of
+   problems solved at once.
 
 ``"c"``
-   Scalarized C code: one instruction per structural nonzero, with the sparse LDL and LU
-   factorizations unrolled when the code is generated and runs of similar instructions written as
-   loops. The code is C99 and needs only the C standard library and ``libm``. pyTensCalc compiles
-   it with the system C compiler into a shared library and loads it with :mod:`ctypes`. For the
-   optimization solvers, the solver loop is also generated in C, so a whole solve is one call from
-   Python. This backend is aimed at small to mid-size problems that must be solved in a few
-   milliseconds.
+   C code with one instruction per nonzero entry, and the whole solver loop in C, compiled into a
+   library: the fastest solves of small and mid-size problems, in milliseconds.
 
 ``"c-blocks"``
-   C code written as loop nests over blocks of entries, which pyTensCalc finds in the structure of
-   the expressions (patterned sparsification): the code grows with the number of blocks, not with
-   the size of the problem. When the Newton matrix has stages, as in MPC and MHE problems, its LDL
-   factorization (and the LU of the equilibrium solver) is ordered and computed stage by stage,
-   with loops over the stages. The state, the exported functions and the solver loop in C are
-   those of ``"c"``. It is the most scalable backend: it suits large structured problems, whose
-   scalar code on ``"c"`` takes long to build.
+   C code written as loops over blocks of entries, whose size does not grow with the size of the
+   problem: the most scalable backend, for large structured problems such as MPC and MHE over long
+   horizons.
 
 The generated classes look the same from Python whatever the backend: they differ in the speed of
 their build and of their solves, compared in the next section. The changes from TensCalc behind
@@ -98,17 +166,17 @@ each solved to the same optimum by every tool (to 6 digits or better):
      - CasADi (IPOPT)
      - CVXPY (Clarabel)
    * - ``sls_box_400_32``
-     - 0.42
-     - 0.65
-     - 20.5
+     - 0.59
+     - 0.66
+     - 15.8
      - 0.62
      - 13.3
      - 30.2
      - 9.6
    * - ``l1l2_1000``
-     - 7.1
-     - 10.2
-     - 237
+     - 8.7
+     - 6.8
+     - 239
      - 16.2
      - 421
      - 205
@@ -116,15 +184,15 @@ each solved to the same optimum by every tool (to 6 digits or better):
    * - ``mpc_dcmotor_30``
      - 0.16
      - 0.15
-     - 27.3
+     - 20.0
      - —
      - —
      - 10.3
      - 2.1
    * - ``mpc_unicycle_200``
-     - 2.1
-     - 2.8
-     - 84
+     - 2.3
+     - 2.4
+     - 143
      - —
      - —
      - 42.9
@@ -139,112 +207,28 @@ gives CasADi's virtual machine).
 
 ``"c"`` writes one instruction per structural nonzero, so its code, and its build time, grow with
 the size of the problem. ``"c-blocks"`` writes loops over blocks of entries and grows with the
-number of blocks, so it is the backend for large problems: on these small problems its solves take
-0.94 to 1.5 times as long as those of ``"c"``, and it builds the largest in 14 seconds against 23.
-On the largest MPC problem of the benchmarks (a quadcopter over 500 samples), each of its Newton
-steps takes 0.38 times as long as one of ``"c"``.
+number of blocks, so it is the backend for large problems: on these problems its solves take 0.78
+to 1.1 times as long as those of ``"c"``, and it builds the largest of them in 2.2 seconds
+against 17. On
+the largest MPC problems of the benchmarks, it is much faster: on a quadcopter over 500 samples
+(about 3500 variables), each of its Newton steps takes 0.15 times as long as one of ``"c"`` (19
+against 124 ms per solve), and on a combined MPC and MHE of a unicycle, 0.10 times (50 against 884
+ms per solve).
 
-The price of this speed is the build: the solvers above take 1.6 to 23 seconds to generate and
+The price of this speed is the build: the solvers above take 1.6 to 17 seconds to generate and
 compile, while CasADi and CVXPY build in a fraction of a second. A build is done once per problem
 structure and cached, so it is paid back after a few hundred solves, as in MPC and MHE, where the
 same problem is solved at every sampling time with new data. The full tables, with more problems,
 all the backends and CVXPYgen, are in the repository's
 `benchmarks/README.md <https://github.com/HespanhaPublic/pyTensCalc/blob/main/benchmarks/README.md>`_.
 
-Which optimizations is pyTensCalc best at?
-------------------------------------------
+Reading this guide
+------------------
 
-pyTensCalc is aimed at optimizations that must be solved many times, fast. With ``"c"``, these are
-problems with up to a few thousand variables and constraints, solved in a few milliseconds. With
-``"c-blocks"``, whose code does not grow with the size of the problem, they can be larger when their
-structure repeats, as in MPC and MHE over long horizons; the largest timed so far have up to about
-5000 variables and 4000 constraints, solved in 10 to 60 milliseconds. The variables to optimize can
-be tensors of any number of dimensions, and the cost function and constraints are written as
-formulas with Python operators on symbolic tensors.
-
-The solvers use primal-dual interior-point methods, with the gradient and the Hessian of the
-Lagrangian computed symbolically, so no derivative has to be written by hand. Besides minimization
-(:func:`~pytenscalc.solvers.optimize.optimize`), pyTensCalc generates solvers for Nash equilibria
-(:func:`~pytenscalc.solvers.equilibrium.equilibrium`) and min-max problems
-(:func:`~pytenscalc.solvers.minmax.minmax`).
-
-Why is the generated code fast?
--------------------------------
-
-The speed comes from a combination of features, all automated in the code generation:
-
-* intermediate results are reused within and across the iterations of the solver: the generated
-  code recomputes a value only when an input it depends on has changed;
-* the sparsity of the matrices is found when the code is generated and exploited;
-* the generated C code allocates no memory at run time: its state has sizes fixed when the code
-  is generated;
-* the C code is flat, which helps the pipelining and caching of the processor.
-
-The price of this speed is that the structure of the computation is fixed when the code is
-generated. This has two consequences:
-
-* the sizes of all variables must be given when the code is generated, and
-* the sparsity of every computation is found when the code is generated, assuming that the values
-  of the parameters are, in general, nonzero.
-
-How does the syntax compare with numpy?
----------------------------------------
-
-Computations are written with operations on symbolic variables that resemble numpy's operators and
-functions: ``+ - * / **`` act entry by entry, ``@`` is the matrix product, ``.T`` the transpose and
-``[]`` indexing, with 0-based indices and numpy's rules (an integer index drops a dimension, a
-slice keeps it). Functions have numpy's names where numpy has the operation (``sum``,
-``maximum``, ``concatenate``, ``reshape``...) and TensCalc's names for its own concepts
-(``tprod``, ``norm2``, ``ldl``...). CVXPY's and CasADi's names for some operations
-(``quad_form``, ``sumsqr``, ``vertcat``...) are aliases of pyTensCalc's (:doc:`../porting`). The example below builds a matrix-vector product and evaluates
-it numerically with :func:`pytenscalc.symbolic.evaluate.evaluate`:
-
-.. code-block:: python
-
-   import numpy as np
-   import pytenscalc as tc
-
-   A = tc.variable("A", 2, 3)
-   x = tc.variable("x", 3)
-   y = A @ x + 1  # shape (2,)
-   print(tc.evaluate(y, {"A": np.ones((2, 3)), "x": np.arange(3.0)}))  # [4. 4.]
-
-A few differences from numpy must be kept in mind:
-
-* pyTensCalc is strict about shapes. Only scalars are expanded to the shape of the other operand
-  (numpy's broadcasting rules do not apply otherwise), so a vector of shape ``(2,)`` and a matrix of
-  shape ``(2, 1)`` cannot be added without an explicit :func:`~pytenscalc.symbolic.shaping.reshape`:
-
-  .. code-block:: python
-
-     u = tc.variable("u", 2)
-     v = tc.variable("v", 2, 1)
-     try:
-         u + v
-     except ValueError as error:
-         print(error)  # operands of different shapes: (2,) and (2, 1)
-     w = u + tc.reshape(v, (2,))  # shape (2,)
-
-  This is likely the cause of most errors of numpy users who start with pytenscalc.
-
-* A few functions behave differently from numpy's function of the same name. For example, the
-  inverse ``inv`` and the determinant ``det`` apply only to a matrix factored by ``ldl`` or ``lu``:
-
-  .. code-block:: python
-
-     M = tc.variable("M", 2, 2)
-     d = tc.det(tc.lu(M))  # tc.det(M) raises a TypeError
-     print(tc.evaluate(d, {"M": np.array([[2.0, 1.0], [1.0, 3.0]])}))  # 5.0, up to rounding
-
-* Some functions do not exist in numpy but lead to more efficient code; most notably
-  :func:`~pytenscalc.symbolic.tprod.tprod`, a general product of tensors. It includes as special
-  cases the matrix product ``@``, sums over rows or columns, the trace, the main diagonal of a
-  matrix and the Euclidean norm, and their generalizations to tensors of any number of dimensions.
-  Its labels are those of TensCalc (positive labels are the positions in the result, negative
-  labels are summed); :func:`~pytenscalc.symbolic.tprod.einsum` writes the same products with
-  numpy's notation:
-
-  .. code-block:: python
-
-     z1 = tc.tprod(A, [1, -1], x, [-1])  # A @ x
-     z2 = tc.einsum("ij,j->i", A, x)  # the same product
+To solve a first optimization, read :doc:`install` (with its check example); :doc:`basics`, up to
+"Symbolic variables"; and in :doc:`optimization`, "A first example", "The solver class", "When a
+solve fails", "Repeated solves" and "Writing problems for the solver". :doc:`debugging` helps when
+a solve fails. The rest can wait until it is needed: :doc:`computation` (code generation for
+computations other than the solvers), the tensor product and the linear algebra of
+:doc:`operations`, "The method" and the options of :doc:`optimization`, and its sections on Nash
+equilibria and min-max problems.

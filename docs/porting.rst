@@ -3,10 +3,10 @@ Guide for CasADi and CVXPY users
 
 This page is for readers who know `CasADi <https://web.casadi.org>`_ or `CVXPY
 <https://www.cvxpy.org>`_ and want to write the same optimization in pytenscalc. It explains the
-ideas that differ, then translates each tool's names, with a worked example per tool. The repository's
-``benchmarks/`` folder holds more pairs: the same problems in pyTensCalc (``bench_pytenscalc.py``)
-and in CVXPY (``bench_cvxpy.py``), written by hand, and in CasADi (``bench_casadi.py``), built from
-pyTensCalc's expressions.
+ideas that differ, then translates each tool's names, with a worked example per tool. The
+repository's ``benchmarks/`` folder holds more pairs: the same problems in pyTensCalc
+(``bench_pytenscalc.py``) and in CVXPY (``bench_cvxpy.py``), written by hand, and in CasADi
+(``bench_casadi.py``), built from pyTensCalc's expressions.
 
 The pyTensCalc examples on this page use:
 
@@ -34,8 +34,9 @@ the call to :func:`tc.optimize <pytenscalc.solvers.optimize.optimize>` says whic
 optimization variables, are set on the solver instance by name.
 
 **Tensors, as numpy.** A variable has any number of dimensions (``tc.variable("x", 3)`` is a vector
-of shape ``(3,)``, not a 3 by 1 matrix), and indexing, slicing, broadcasting and ``reshape`` follow
-numpy (row-major order). ``*`` multiplies entry by entry, ``@`` is the matrix product.
+of shape ``(3,)``, not a 3 by 1 matrix), and indexing, slicing and ``reshape`` follow numpy
+(row-major order); there is no broadcasting, except of scalars. ``*`` multiplies entry by entry,
+``@`` is the matrix product.
 
 **Constraints are comparisons.** ``==``, ``>=`` and ``<=`` between expressions build the
 constraints, entry by entry; bounds on a variable are constraints too (``x >= 0``).

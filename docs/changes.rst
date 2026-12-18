@@ -7,16 +7,17 @@ much each one matters, with the measurements behind it. Each change appears once
 effect, with its other effects beside it. The details of each algorithm are in :doc:`differences`,
 and the changes a user sees (names, conventions, fixed errors) in :doc:`tenscalc-users`.
 
-The numbers come from the benchmarks of the repository (``benchmarks/README.md``), on a MacBook Pro with an Intel Core i7-8850H, in December
+The numbers come from the benchmarks of the repository (``benchmarks/README.md``), on a MacBook Pro
+with an Intel Core i7-8850H, in December
 2026. ``c`` and ``c-blocks`` are the two C backends: scalar instructions, and loop nests over the
 blocks of the computation. Times of one change are measured with and without it, on the same
 problem, unless the comparison says otherwise.
 
 Overall, on TensCalc's examples (``sls_box_400_32``, ``l2_200``, ``l1l2_200``, ``l1l2_1000``),
-pyTensCalc's ``c`` solvers solve 1.5 to 3.1 times faster than TensCalc's C solvers
-(``cmex2optimizeCS``) and build 4.4 to 39 times faster (202 s against 5.2 s on
-``sls_box_400_32``). Both were compiled with ``-O1`` for that comparison; TensCalc's default is
-``-O0``.
+pyTensCalc's ``c`` solvers solve up to 2.7 times faster than TensCalc's C solvers
+(``cmex2optimizeCS``), about as fast on the dense ``sls_box_400_32``, and build 4.8 to 39 times
+faster (202 s against 5.1 s on ``sls_box_400_32``). Both were compiled with ``-O1`` for that
+comparison; TensCalc's default is ``-O0``.
 
 Solve speed
 -----------
@@ -36,11 +37,11 @@ Solve speed
    horizon toward the middle, as loops over the repeated stages, instead of SuperLU's minimum
    degree on its entries. On the 13 benchmark problems, compared with minimum degree on
    ``c-blocks``: 4.5 times faster on ``mpcmhe_unicycle_80_30`` (7.4 against 33.3 ms, the same 40
-   Newton steps), 10% faster on ``mpc_quadcopter_100`` and 24% per Newton step on ``mpc_quadcopter_500`` (where
-   the two take other paths), and from 3% faster to 7% slower on the other
-   minimizations. The build and the C source no longer grow with the horizon (below). The default
-   of ``c-blocks`` (option ``c_ldl_ordering="stages"``); it applies to an ``ldl`` used only by
-   ``ldl_d`` and the solve of one vector, and the other factorizations use minimum degree. The
+   Newton steps), 10% faster on ``mpc_quadcopter_100`` and 24% per Newton step on
+   ``mpc_quadcopter_500`` (where the two take other paths), and from 3% faster to 7% slower on the
+   other minimizations. The build and the C source no longer grow with the horizon (below). The
+   default of ``c-blocks`` (option ``c_ldl_ordering="stages"``); it applies to an ``ldl`` used only
+   by ``ldl_d`` and the solve of one vector, and the other factorizations use minimum degree. The
    equilibrium solver's LU is written on stages too, after a permutation of its rows (computed on
    the blocks) that puts a nonzero on every diagonal entry: on ``mpcmhe_dcmotor_300_200`` the build
    takes 3.7 instead of 17.3 s and the C source is 0.62 instead of 3.11 MB (the same at every
@@ -63,13 +64,14 @@ Solve speed
    source. On both C backends, always.
 6. ``c-blocks`` **on the largest problems.** Loop nests over the blocks of the computation, instead
    of one instruction per nonzero, make the machine code 1.1 to 4.9 times smaller than ``c``'s.
-   Where ``c``'s code overflows the caches, each Newton step is faster: 0.39 times ``c``'s time per
-   step on ``mpc_quadcopter_500`` (estimated cause, not measured). Elsewhere, solves take 0.85 to
-   1.16 times ``c``'s, timed interleaved. A separate backend (``backend="c-blocks"``), compiled
-   with ``-O1 -funroll-loops``.
+   Where ``c``'s code overflows the caches, each Newton step is faster: 0.15 times ``c``'s time per
+   step on ``mpc_quadcopter_500``, 0.10 on ``mpcmhe_unicycle_160_60`` and 0.20 on
+   ``mpcmhe_unicycle_80_30`` (estimated cause, not measured; with the stage LDL, item 2).
+   Elsewhere, solves take 0.78 to 1.3 times ``c``'s. A separate backend (``backend="c-blocks"``),
+   compiled with ``-O1 -funroll-loops``.
 7. ``python-sparse``. Nonzero vectors with a pattern fixed when the code is generated, and QDLDL
    for the LDL: 1.8 times faster than TensCalc's MATLAB code (``class2optimizeCS``) on
-   ``l1l2_1000`` (237 against 421 ms) and 1.2 times on ``l1l2_200``. Slower on the small problems
+   ``l1l2_1000`` (239 against 421 ms) and 1.3 times on ``l1l2_200``. Slower on the small problems
    (see Losses).
 
 Size of the generated code
@@ -115,9 +117,10 @@ Build time
    in 1.7 s instead of 6.4 s, ``mpcmhe_unicycle_80_30`` in 14.2 s instead of 48.1 s, and
    ``mpc_quadcopter_500`` in 6.9 s instead of 12.8 s. On the smallest problems it costs up to 0.9 s
    more.
-6. ``c-blocks`` (Solve speed, item 6). Builds 1.2 to 2.9 times faster than ``c`` on TensCalc's
-   examples, about 1.2 times slower on the MPC problems at the sizes of the examples (before the
-   stage LDL).
+6. ``c-blocks`` (Solve speed, item 6). Builds 1.6 to 7.8 times faster than ``c`` on TensCalc's
+   examples, and on the MPC problems from 1.5 times slower (``mpc_dcmotor_30``) to 3.1 times faster
+   (``mpc_unicycle_200``) at the sizes of the examples, 1.6 to 6.1 times faster at the larger
+   sizes.
 7. **Patterns only in** ``python-sparse``. Nodes whose values are not needed entry by entry are
    traced for their patterns only: ``examples/slseq.py`` builds in 4.5 to 7.7 s, where scalarizing
    every node would take about 10 hours.
@@ -161,7 +164,7 @@ Robustness
    size), ``ldl`` (which read the upper triangle). Failures: ``mpower(X,3)`` (an undefined
    variable), third derivatives of ``atan``, ``srelu`` and ``sheaviside`` (chains that end early),
    ``clp`` with a structurally zero operand. ``lu_d`` changes sign consistently across backends.
-   The list, with the lines of TensCalc, is in :doc:`tenscalc-users`.
+   The differences they make in results are listed in :doc:`tenscalc-users`.
 8. **Sums of products without the whole product.** A sum over an index of a product is merged into
    one ``tprod``, where TensCalc first builds the product's whole tensor: in ``python-scipy`` that
    tensor took 17 to 18 GB on the quadratic game of ``TCgames`` at size 2000.
@@ -192,17 +195,17 @@ Losses
 
 Where pyTensCalc is slower, larger or does less than TensCalc:
 
-- **Python backends on small problems.** Dense ``python`` solves 75 times slower than TensCalc's
+- **Python backends on small problems.** Dense ``python`` solves 76 times slower than TensCalc's
   MATLAB code on ``l1l2_200``, since TensCalc's MATLAB code uses sparse matrices. ``python-scipy``
-  is 1.4 to 2.9 times slower than TensCalc's MATLAB code, and ``python-sparse`` 1.5 to 1.6 times
-  slower on ``sls_box_400_32`` and ``l2_200``. On ``examples/slseq.py``, ``python-sparse`` takes
+  is 3.0 and 3.4 times slower than TensCalc's MATLAB code on ``sls_box_400_32`` and ``l2_200``, and
+  ``python-sparse`` 1.2 and 2.0 times slower. On ``examples/slseq.py``, ``python-sparse`` takes
   121 to 127 ms per Newton step and ``python-scipy`` 150 to 185 ms, against about 100 ms for
   TensCalc's MATLAB code.
 - ``jax`` **on the CPU.** 2.2 times faster than TensCalc's MATLAB code on the dense
-  ``sls_box_400_32``, but 37 times slower on the sparse ``l1l2_200`` and 14 times slower than ``c``;
+  ``sls_box_400_32``, but 37 times slower on the sparse ``l1l2_200`` and 10 times slower than ``c``;
   its first solve compiles for 0.7 to 7.9 s. Not timed on a GPU, its target.
 - ``c-blocks``. Its state is 1.3 to 2.1 times larger than ``c``'s, and it solves ``sls_box_400_32``
-  slightly slower than TensCalc's C code (0.65 against 0.62 ms).
+  slightly slower than TensCalc's C code (0.66 against 0.62 ms).
 - **Not ported.** Mehrotra's correction (``skip_affine=False``), which may save Newton steps; the
   smaller Newton matrix; the sensitivity outputs; UMFPACK's atomic factorizations; the typical values
   that guide the orderings; the MATLAB, cmex and Simulink targets. The full list is in
