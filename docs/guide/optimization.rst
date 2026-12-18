@@ -41,10 +41,13 @@ paper, with the changes listed in :doc:`../differences`.
 
 .. warning::
 
-   The solver only looks for points that satisfy the first-order optimality conditions, so it may
-   find a minimum, a maximum or a saddle point of a nonconvex problem. It is up to the user to
-   restrict the search to a region where the desired optimum is, or to check the solution
-   afterwards (the output ``Hess_``, described below, can help).
+   On a nonconvex problem, the solver seeks a local minimum but does not guarantee one. When the
+   Newton direction has zero or negative curvature, it adds a larger multiple of the identity to the
+   Hessian, so that its steps go downhill, and it stops only once that multiple is small again
+   (``adjust_add_eye_to_hessian``, on by default). The curvature is checked only along the step, so
+   the solver can still stop at a saddle point or a maximum; it then reports the status
+   ``WRONG_INERTIA`` (see `Second-order conditions`_). A local minimum need not be the global one:
+   it is up to the user to start the search in a region where the desired optimum is.
 
 A first example
 ~~~~~~~~~~~~~~~
@@ -125,7 +128,8 @@ Variables and parameters must be created with ``tc.variable``, with distinct nam
 in ``_``, since the solver reserves those names.
 
 The initial value of every optimization variable must strictly satisfy the inequality constraints
-(here :math:`x > 0`); the equalities need not hold at the start. The solver does not change the
+(here :math:`x > 0`); the equalities need not hold at the start (slack variables remove the first
+requirement: see :ref:`optimization-slack-start`). The solver does not change the
 values given with ``set_x``, so a second call to ``solve`` starts again from them.
 
 .. warning::
@@ -293,7 +297,10 @@ Second-order conditions
 
 The solver stops at a point that satisfies the first-order conditions. On a nonconvex problem such a
 point can be a saddle point or a maximum, not a minimum, and the first-order conditions alone do not
-tell them apart. With ``check_inertia=True``, the default of
+tell them apart. The adjustment of the multiples of the identity added to the Hessian steers the
+optimization solver toward local minima (see the warning in `The method`_), but it checks the
+curvature only along each step, and the min-max solver does not adjust them by default. With
+``check_inertia=True``, the default of
 :func:`~pytenscalc.solvers.optimize.optimize` and :func:`~pytenscalc.solvers.minmax.minmax`, the
 solver also checks the second-order conditions when it exits: the Hessian of the Lagrangian must be
 positive definite on the directions that keep the active constraints (for a min-max, also negative
@@ -312,6 +319,126 @@ in one region of its initial states, the min-max solution does not satisfy the f
 conditions, and the solver stops at points that the check rejects, but also at local saddle points
 with the right inertia, which only a global check of the maximizer's problem rejects. Starting the
 solver from several points, as that example does, is the usual remedy.
+
+Writing problems for the solver
+-------------------------------
+
+.. _optimization-slack-start:
+
+Starting outside the inequalities
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The initial value must satisfy every inequality strictly, but the equalities need not hold at the
+start. So an inequality can be moved onto a new variable, a slack variable, tied to the original
+expression by an equality: the inequality :math:`F(x) > 0` becomes
+
+.. math::
+
+   s > 0, \qquad F(x) = s,
+
+and only :math:`s` must start inside its inequality. Start :math:`s` at :math:`F(x)`, the value it
+will take, wherever that is positive, so that the equality already holds there; elsewhere, where
+:math:`x` starts on the boundary or outside, any positive value will do. In the example of the
+simplex above, the slack ``s`` takes over the inequality :math:`x \ge 0`, and the solver now starts
+from a point with an entry on the boundary, from which the first formulation stops at once:
+
+.. code-block:: python
+
+   s = tc.variable("s", 3)  # slack of x >= 0
+
+   ProjectionSlack = tc.optimize(
+       objective=J,
+       variables=[x, s],
+       constraints=[tc.sum(x) == 1, x == s, s >= 0],
+       parameters=[c],
+       outputs={"x": x, "J": J},
+       options=tc.OptimizeOptions(verbose_level=0),
+       backend="python",
+       classname="ProjectionSlack",
+   )
+
+   solver = ProjectionSlack()
+   solver.set_c(np.array([0.8, 0.6, -0.5]))
+   x0 = np.array([0.5, 0.5, 0.0])  # the last entry on the boundary of x >= 0
+   solver.set_x(x0)
+   solver.set_s(np.where(x0 > 0, x0, 0.1))  # s = x where x > 0, else a positive value
+   result = solver.solve(mu0=1.0, max_iter=50)
+   print(result.status, result.iterations)  # 0 8
+   print(np.round(solver.get_outputs()["x"], 4))  # [0.6 0.4 0. ]
+
+The same works for a nonlinear inequality, such as :math:`\|y\|_2^2 \le 1`, written as
+``1 - tc.sum(y * y) == t`` and ``t >= 0`` with a scalar slack ``t``. The price is a larger Newton
+matrix, with one more variable and one more equality per slack, and the start can be farther from
+the solution, so the solver may need more iterations.
+
+.. _optimization-smoothness:
+
+Avoiding lack of smoothness
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Norms are not smooth:
+
+- the 2-norm is not differentiable at the origin, because of the square root;
+- the 1-norm is not differentiable where an entry is zero, because of the absolute value;
+- the infinity norm is not differentiable where two or more entries have the same largest absolute
+  value, because of the maximum.
+
+For an optimization, this is a problem when the optimum lies where the norm is not differentiable,
+which is almost always the case for the 1-norm and the infinity norm. Slack variables and
+constraints make the problem smooth, without losing convexity:
+
+- a minimization with a 2-norm,
+
+  .. math::
+
+     \min \bigl\{ \|x\|_2 + f(x) : x \in \mathbb{R}^n, F(x) \ge 0, G(x) = 0 \bigr\},
+
+  becomes
+
+  .. math::
+
+     \min \bigl\{ v + f(x) : v \in \mathbb{R}, x \in \mathbb{R}^n, v > 0, v^2 \ge \|x\|_2^2,
+     F(x) \ge 0, G(x) = 0 \bigr\};
+
+- a minimization with a 1-norm,
+
+  .. math::
+
+     \min \bigl\{ \|x\|_1 + f(x) : x \in \mathbb{R}^n, F(x) \ge 0, G(x) = 0 \bigr\},
+
+  becomes
+
+  .. math::
+
+     \min \Bigl\{ \sum_i v_i + f(x) : x, v \in \mathbb{R}^n, -v \le x \le v,
+     F(x) \ge 0, G(x) = 0 \Bigr\};
+
+- a minimization with an infinity norm,
+
+  .. math::
+
+     \min \bigl\{ \|x\|_\infty + f(x) : x \in \mathbb{R}^n, F(x) \ge 0, G(x) = 0 \bigr\},
+
+  becomes
+
+  .. math::
+
+     \min \bigl\{ v + f(x) : v \in \mathbb{R}, x \in \mathbb{R}^n, -v \le x \le v,
+     F(x) \ge 0, G(x) = 0 \bigr\}.
+
+In pyTensCalc, the slack variables are ordinary variables and the constraints are written with the
+comparison operators; for the 1-norm and the infinity norm of a vector :math:`z`:
+
+.. code-block:: python
+
+   z = tc.variable("z", 2)
+   v = tc.variable("v", 2)  # slack variables of the 1-norm
+   cost1 = tc.sum(v)  # in place of tc.norm1(z)
+   constraints1 = [z <= v, -v <= z]
+
+   w = tc.variable("w")  # slack variable of the infinity norm, a scalar
+   cost_inf = w  # in place of tc.norminf(z)
+   constraints_inf = [z <= w, -w <= z]
 
 Types of code
 -------------

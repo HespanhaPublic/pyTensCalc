@@ -45,14 +45,18 @@ and the Hessian symbolically and solves with an interior-point method (described
 :doc:`guide/optimization`), as IPOPT in CasADi or Clarabel in CVXPY. Two consequences:
 
 - the initial value must satisfy every inequality strictly (equalities need not hold at the start);
-  the solver stops at once from a point that violates an inequality or lies on its boundary;
+  the solver stops at once from a point that violates an inequality or lies on its boundary, unless
+  the inequality is moved onto a slack variable (see :ref:`optimization-slack-start`);
 - the cost and constraints must be smooth where the solution lies, so absolute values, 1-norms,
   infinity norms and maxima are written with slack variables and inequalities (see
-  :ref:`operations-smoothness`).
+  :ref:`optimization-smoothness`).
 
-**No convexity check.** pyTensCalc accepts nonconvex problems, as CasADi, but the solver finds a
-point that satisfies the first-order conditions: a local minimum, or for a nonconvex problem
-possibly a saddle point or a maximum, which the solver then reports with the status
+**No convexity check.** pyTensCalc accepts nonconvex problems, as CasADi. With its default options,
+the optimization solver seeks a local minimum, a point that satisfies the second-order conditions:
+whenever the Newton direction has zero or negative curvature, it adds a larger multiple of the
+identity to the Hessian (``adjust_add_eye_to_hessian``), so that its steps go downhill, and it
+stops only once that multiple is small again. The curvature is checked only along the step, so the
+solver can still stop at a point that is not a local minimum; it then reports the status
 ``WRONG_INERTIA`` (the option ``check_inertia``, on by default).
 
 **Beyond minimization.** :func:`tc.equilibrium <pytenscalc.solvers.equilibrium.equilibrium>` and

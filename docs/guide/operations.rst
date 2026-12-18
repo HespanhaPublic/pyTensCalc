@@ -424,7 +424,7 @@ below give the same computation:
      - Norm of a vector: ``order`` 2 (the default), 1, ``np.inf`` or another number ``p``; for a
        matrix, ``order`` 1, ``np.inf`` or ``"fro"`` (Frobenius). The 1- and infinity norms of a
        matrix and the infinity norm of a vector have no derivative. Norms are not smooth, which
-       is a problem in optimizations (see :ref:`operations-smoothness`).
+       is a problem in optimizations (see :ref:`optimization-smoothness`).
    * - ``tc.norm2(x)``, ``tc.norm2(x, W)``
      - Sum of the squares of the entries of a tensor, the square of the Euclidean (or Frobenius)
        norm; with a square matrix ``W`` and a vector ``x``, the quadratic form ``x @ W @ x``. It
@@ -469,76 +469,6 @@ generated code does not pivot at run time.
 
 The function :func:`tc.chol <pytenscalc.symbolic.linalg.chol>` builds a Cholesky factorization,
 but, as in TensCalc, no code can be generated for it; use ``tc.ldl`` instead.
-
-.. _operations-smoothness:
-
-Avoiding lack of smoothness
-~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Norms are not smooth:
-
-- the 2-norm is not differentiable at the origin, because of the square root;
-- the 1-norm is not differentiable where an entry is zero, because of the absolute value;
-- the infinity norm is not differentiable where two or more entries have the same largest absolute
-  value, because of the maximum.
-
-For an optimization, this is a problem when the optimum lies where the norm is not differentiable,
-which is almost always the case for the 1-norm and the infinity norm. Slack variables and
-constraints make the problem smooth, without losing convexity:
-
-- a minimization with a 2-norm,
-
-  .. math::
-
-     \min \bigl\{ \|x\|_2 + f(x) : x \in \mathbb{R}^n, F(x) \ge 0, G(x) = 0 \bigr\},
-
-  becomes
-
-  .. math::
-
-     \min \bigl\{ v + f(x) : v \in \mathbb{R}, x \in \mathbb{R}^n, v > 0, v^2 \ge \|x\|_2^2,
-     F(x) \ge 0, G(x) = 0 \bigr\};
-
-- a minimization with a 1-norm,
-
-  .. math::
-
-     \min \bigl\{ \|x\|_1 + f(x) : x \in \mathbb{R}^n, F(x) \ge 0, G(x) = 0 \bigr\},
-
-  becomes
-
-  .. math::
-
-     \min \Bigl\{ \sum_i v_i + f(x) : x, v \in \mathbb{R}^n, -v \le x \le v,
-     F(x) \ge 0, G(x) = 0 \Bigr\};
-
-- a minimization with an infinity norm,
-
-  .. math::
-
-     \min \bigl\{ \|x\|_\infty + f(x) : x \in \mathbb{R}^n, F(x) \ge 0, G(x) = 0 \bigr\},
-
-  becomes
-
-  .. math::
-
-     \min \bigl\{ v + f(x) : v \in \mathbb{R}, x \in \mathbb{R}^n, -v \le x \le v,
-     F(x) \ge 0, G(x) = 0 \bigr\}.
-
-In pyTensCalc, the slack variables are ordinary variables and the constraints are written with the
-comparison operators; for the 1-norm and the infinity norm:
-
-.. code-block:: python
-
-   v = tc.variable("v", 2)  # slack variables of the 1-norm
-   cost1 = tc.sum(v)  # in place of tc.norm1(x)
-   constraints1 = [x <= v, -v <= x]
-
-   w = tc.variable("w")  # slack variable of the infinity norm, a scalar
-   cost_inf = w  # in place of tc.norminf(x)
-   constraints_inf = [x <= w, -w <= x]
-
-These costs and constraints are passed to a solver as described in :doc:`optimization`.
 
 Derivatives
 -----------
