@@ -1,0 +1,10 @@
+/* Tables with many columns (class "compact-table" in the .rst): smaller text and padding so they
+   fit the width of the page. */
+table.compact-table {
+  font-size: 0.8em;
+}
+
+table.compact-table th,
+table.compact-table td {
+  padding: 0.25em 0.5em;
+}

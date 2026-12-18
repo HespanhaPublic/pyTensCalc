@@ -35,6 +35,8 @@ intersphinx_mapping = {
 exclude_patterns = ["_build"]
 html_theme = "furo"
 html_title = "pyTensCalc"
+html_static_path = ["_static"]
+html_css_files = ["custom.css"]
 
 
 def _builtin_type_references(app, doctree) -> None:

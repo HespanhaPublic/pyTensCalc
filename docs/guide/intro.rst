@@ -87,6 +87,7 @@ each solved to the same optimum by every tool (to 6 digits or better):
 .. list-table:: Solve time (ms)
    :header-rows: 1
    :stub-columns: 1
+   :class: compact-table
 
    * - Problem
      - pyTensCalc ``"c"``
