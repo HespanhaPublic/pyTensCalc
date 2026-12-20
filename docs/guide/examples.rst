@@ -88,6 +88,13 @@ constrained problem is the benchmark ``sls_box_400_32`` of the repository's
 TensCalc's C solver, and 15.8 ms on ``"python-sparse"`` against 13.3 ms for TensCalc's MATLAB code
 (the benchmark compiles both C solvers with ``-O1``).
 
+.. figure:: figures/sls_solutions.png
+   :width: 80%
+   :alt: Entries of the two solutions
+
+   The entries of the unconstrained solution and of the solution with bounds: the bounds clip the
+   entries that leave the box, and the others move as well.
+
 Least squares with equality and inequality constraints
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -267,6 +274,15 @@ problem. The two problems are the benchmarks ``l2_200`` and ``l1l2_200`` of
 solver, and 28 Newton steps and 1.57 ms against 2.33 ms. The benchmark ``l1l2_1000``, the same
 problem with 1000 measurements, takes 8.7 ms on ``"c"`` and 6.8 ms on ``"c-blocks"``, against
 16.2 ms for TensCalc's C solver.
+
+.. figure:: figures/l1l2estimationCS_estimates.png
+   :width: 100%
+   :alt: L2 and L1-L2 estimates with outliers
+
+   The L2 estimate (top three panels) and the L1-L2 estimate (bottom three): the measurements with
+   outliers, the estimates against the true position, the estimated noises and the errors. The L1
+   penalty puts the outliers in the noise, so the L1-L2 estimate does not follow them, where the
+   L2 estimate does (around t = 30, 45 and 125).
 
 Square-root lasso regression
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -587,6 +603,13 @@ the Newton steps. The tests check the first solve, at horizon 8, against SciPy's
 controls alone. As the benchmark ``mpc_dcmotor_30``, the first solve takes 14 Newton steps and
 0.16 ms on ``"c"`` (0.15 ms on ``"c-blocks"``, 20.0 ms on ``"python-sparse"``).
 
+.. figure:: figures/mpc_dcmotor_closed_loop.png
+   :width: 80%
+   :alt: Closed loop of the MPC of the DC motor
+
+   The closed loop of the MPC of the DC motor: the angle follows the square wave of the reference,
+   while the velocity and the voltage stay within their bounds.
+
 MPC of a quadcopter
 ~~~~~~~~~~~~~~~~~~~
 
@@ -667,6 +690,14 @@ final position. The tests check the first solve, at horizon 12, against SciPy's 
 positions alone. As the benchmark ``mpc_quadcopter_100``, the first solve takes 29 Newton steps
 and 2.40 ms on ``"c"`` (2.29 ms on ``"c-blocks"``, 168 ms on ``"python-sparse"``).
 
+.. figure:: figures/mpc_quadcopter_closed_loop.png
+   :width: 100%
+   :alt: Closed loop of the MPC of the quadcopter
+
+   The closed loop of the MPC of the quadcopter, from rest to the desired position: the trajectory,
+   the thrusts, the positions, the velocities and the third column of the rotation matrix,
+   against time.
+
 MPC of a unicycle pursuing a target
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -743,6 +774,13 @@ random numbers, and stops with an error if a solve fails. The summary ends with 
 last step and the final distance to the target. As the benchmark ``mpc_unicycle_200``, the first
 solve takes 26 Newton steps and 2.33 ms on ``"c"`` (2.37 ms on ``"c-blocks"``, 143 ms on
 ``"python-sparse"``).
+
+.. figure:: figures/mpc_unicycle_closed_loop.png
+   :width: 70%
+   :alt: Paths of the unicycle and the target
+
+   The paths of the unicycle (black) and of the target (blue) over the 100 steps that the script
+   runs (the MATLAB example runs 1000).
 
 MPC-MHE of a DC motor
 ~~~~~~~~~~~~~~~~~~~~~
@@ -822,6 +860,15 @@ formulations. On this closed loop, the C solver takes the same Newton steps as T
 solves (one per step after the first :math:`L` = 40), with a median of 0.155 ms per solve against TensCalc's 0.35 ms (:doc:`/changes`). As the
 benchmark ``mpcmhe_dcmotor_60_40``, the first solve takes 9 Newton steps and 0.33 ms on ``"c"``
 (0.42 ms on ``"c-blocks"``, 45.0 ms on ``"python-sparse"``).
+
+.. figure:: figures/mpcmhe_dcmotor_closed_loop.png
+   :width: 80%
+   :alt: Closed loop of the MPC-MHE of the DC motor
+
+   The closed loop of the MPC-MHE of the DC motor, with tc.minmax: the true angle, its noisy
+   measurements and its estimate against the reference (top), the true and estimated velocity,
+   and the voltage. During the first L = 40 steps (2 s), the controller only collects
+   measurements.
 
 MPC-MHE of a unicycle pursuing an evader
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -917,6 +964,15 @@ horizons 12 and 8, from two random starts, with both formulations. As the benchm
 ``mpcmhe_unicycle_80_30``, the first solve takes 40 Newton steps and 29.2 ms on ``"c"``, and
 5.83 ms on ``"c-blocks"`` (272 ms on ``"python-sparse"``).
 
+.. figure:: figures/mpcmhe_unicycle_closed_loop.png
+   :width: 70%
+   :alt: Paths of the pursuer and the evader
+
+   The closed loop of the MPC-MHE of the unicycle, with tc.minmax: the paths of the pursuer (black)
+   and of the evader (blue), and, below, the turning rate u of the pursuer and the speed of the
+   evader against time. The pursuer circles the evader, which, with the weight lambda_d = 50 on
+   its disturbance, nearly stops.
+
 Disturbance attenuation for linear systems
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -999,6 +1055,15 @@ The computed region around 0 is :math:`|x_0| \le 4/\sqrt{5} = 1.789` for system 
 paper's Fig. 3 shows (its text gives :math:`\sqrt{3}`), and :math:`|x_0| \le 0.8329` for system
 (14). The paper's figures show twice the costs computed here (a min-max gap of about 1.15 at
 :math:`x_0 = 0` in Fig. 3, 0.59 here), likely costs without the factor 1/2.
+
+.. figure:: figures/disturbance_attenuation_fig5_gain.png
+   :width: 70%
+   :alt: Min-max control and gain against the initial state
+
+   The paper's Fig. 5: the first control of the min-max solution (top) and its gain -u(0)/x0
+   (bottom) against the initial state, for a horizon of 1500, with the linear gains K_inf and
+   K_LQR. Near 0, the min-max control follows the linear gain K_inf; farther away, its gain
+   decreases.
 
 Tutorials of the code generator
 -------------------------------
@@ -1299,6 +1364,22 @@ grow as :math:`N` on every example but the lasso, whose Newton matrix depends on
 features, as in the paper (:math:`N^2`
 for the dense LQR). pyTensCalc builds in seconds where TensCalc took minutes (lasso: 7 against 2,023
 seconds at :math:`N = 1000`; SVM: 5 against 3,991).
+
+.. figure:: figures/scaling_mpcmhe_arx.png
+   :width: 100%
+   :alt: Scaling of the min-max MPC-MHE of an ARX model
+
+   The output of scaling.py for the min-max MPC-MHE of the paper (equilibrium version), against the
+   paper's measurements: build time, library size, data memory, nonzeros of the Newton matrix and
+   of its factor, median solve time and mean Newton steps, against N. The exponents of the fits
+   are in the legends.
+
+.. figure:: figures/scaling_lasso.png
+   :width: 100%
+   :alt: Scaling of the lasso
+
+   The same for the lasso, whose Newton matrix depends only on its 20 features: its nonzeros do not
+   grow with N.
 
 Sparse against dense LQR
 ^^^^^^^^^^^^^^^^^^^^^^^^

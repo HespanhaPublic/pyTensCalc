@@ -2,8 +2,8 @@
 ``uv sync --group examples``).
 
 An example takes ``--plot [FOLDER]`` (:func:`add_arguments`): its figures are saved as PNG files in
-``FOLDER`` (default ``plots/<example>``), and, with ``--show`` as well, shown in windows when
-matplotlib has an interactive backend. matplotlib is imported only when plots are asked for, so the
+``FOLDER`` (default ``plots/<example>``), with their grids on, and, with ``--show`` as well, shown
+in windows when matplotlib has an interactive backend. matplotlib is imported only when plots are asked for, so the
 examples run without it, and without a display.
 """
 
@@ -58,6 +58,7 @@ class Plots:
 
             if not self.show:
                 matplotlib.use("Agg")  # files only: no display needed
+            matplotlib.rcParams["axes.grid"] = True  # every plot with its grid
             self.folder.mkdir(parents=True, exist_ok=True)
 
     @property
