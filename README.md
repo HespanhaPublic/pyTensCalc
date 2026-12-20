@@ -87,8 +87,15 @@ longer than CVXPY's and than CasADi's interpreted solver's (details in
 
 ## Installation
 
-pyTensCalc needs Python 3.12 or later, and a C compiler (`cc`) for the C backends. With
-[uv](https://docs.astral.sh/uv/), after cloning the repository:
+pyTensCalc needs Python 3.12 or later, and a C compiler (`cc`) for the C backends. The last release
+is on PyPI:
+
+```sh
+pip install pytenscalc
+```
+
+To work in the repository (its latest changes, the examples and the tests), with
+[uv](https://docs.astral.sh/uv/):
 
 ```sh
 git clone https://github.com/HespanhaPublic/pyTensCalc.git

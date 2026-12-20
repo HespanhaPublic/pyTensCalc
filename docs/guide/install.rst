@@ -1,11 +1,12 @@
 Installation
 ============
 
-pyTensCalc needs Python 3.12 or later. It is not on PyPI yet: it is installed from its repository,
-`<https://github.com/HespanhaPublic/pyTensCalc>`_. Its dependencies are numpy, SciPy, ``qdldl`` (the
+pyTensCalc needs Python 3.12 or later. It is on PyPI, as ``pytenscalc``; its repository,
+`<https://github.com/HespanhaPublic/pyTensCalc>`_, has the changes made since the last release, the
+examples and the tests. Its dependencies are numpy, SciPy, ``qdldl`` (the
 QDLDL sparse LDL factorization of symmetric matrices, used to solve the linear systems, for the ``"python-sparse"`` and ``"python-scipy"`` backends) and
-``pedigrees``, a small package of the same repository (in ``packages/pedigrees``) that keeps the
-cache of generated solvers. Unlike TensCalc, which needs the MATLAB toolboxes FunParTools and
+``pedigrees``, a small package of the same repository (in ``packages/pedigrees``, also on PyPI)
+that keeps the cache of generated solvers. Unlike TensCalc, which needs the MATLAB toolboxes FunParTools and
 CmexTools, pyTensCalc needs no other toolbox. The backend ``"jax"`` needs JAX, installed with the
 extra ``jax`` (``uv add "<path to pyTensCalc>[jax]"``, or ``pip install "<path>[jax]"``; for
 GPUs, install JAX's CUDA version as JAX's documentation explains). JAX has no recent version for
@@ -39,8 +40,14 @@ clone's workspace (add the option ``--editable`` to follow changes to the clone)
 With pip
 --------
 
-In a virtual environment of your choice, install ``pedigrees`` first, since pip cannot find it on
-PyPI, then pyTensCalc:
+In a virtual environment of your choice, install the last release from PyPI, which brings
+``pedigrees`` with it (``"pytenscalc[jax]"`` adds JAX):
+
+.. code-block:: sh
+
+   pip install pytenscalc
+
+or the repository's latest version, with its own ``pedigrees``:
 
 .. code-block:: sh
 
