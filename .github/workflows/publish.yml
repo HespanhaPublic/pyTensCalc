@@ -1,8 +1,8 @@
 # Builds pedigrees and pytenscalc and uploads them to PyPI by trusted publishing (no token: PyPI
-# trusts this workflow of HespanhaPublic/pyTensCalc, in the environment "pypi"). Started by pushing
-# a tag v<version>, e.g. git tag v0.0.1 && git push origin v0.0.1, or by hand:
-# gh workflow run publish.yml. A version already on PyPI is skipped, so a release that changes only
-# one of the two packages uploads only that one.
+# trusts this workflow of HespanhaPublic/pyTensCalc, in the environment "pypi" for pytenscalc and
+# "pypi-pedigrees" for pedigrees). Started by pushing a tag v<version>
+# (git tag v0.0.1 && git push origin v0.0.1), or by hand: gh workflow run publish.yml. A version
+# already on PyPI is skipped, so a release that changes only one package uploads only that one.
 name: publish
 
 on:
@@ -27,8 +27,26 @@ jobs:
           name: dist
           path: dist/
 
-  publish:
+  # one job and one environment per package: PyPI's pending publishers must differ, so that the
+  # first upload knows which project to create
+  publish-pedigrees:
     needs: build
+    runs-on: ubuntu-latest
+    environment: pypi-pedigrees
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: all/
+      - run: mkdir dist && mv all/pedigrees-* dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+
+  publish-pytenscalc:
+    needs: publish-pedigrees
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -37,7 +55,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: dist
-          path: dist/
+          path: all/
+      - run: mkdir dist && mv all/pytenscalc-* dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           skip-existing: true
