@@ -6,8 +6,10 @@ from .ipm_solver import SolveResult, Status
 from .minmax import MinmaxMixin, minmax
 from .optimize import OptimizerMixin, optimize
 from .options import EquilibriumOptions, MinmaxOptions, OptimizeOptions
+from .structure import DecoupledWarning, StructureWarning
 
 __all__ = [
+    "DecoupledWarning",
     "EquilibriumMixin",
     "EquilibriumOptions",
     "MinmaxMixin",
@@ -16,6 +18,7 @@ __all__ = [
     "OptimizerMixin",
     "SolveResult",
     "Status",
+    "StructureWarning",
     "equilibrium",
     "minmax",
     "optimize",

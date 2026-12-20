@@ -31,7 +31,10 @@ A factorization node gets a :class:`FactorSparsity`: the packed factors of the p
 
 from __future__ import annotations
 
+import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -129,18 +132,64 @@ def _symmetric_from_lower(rows: Rows) -> Rows:
     return result
 
 
-def _typical_values(rows: Rows, seed: int = 0) -> np.ndarray:
+# a structural nonzero that is 0 at a typical instance gets this times the largest value
+TINY_TYPICAL = 1e-12
+
+
+def _typical_values(
+    rows: Rows, seed: int = 0, instruction_values: Mapping[int, float] | None = None
+) -> np.ndarray:
     """Dense matrix with random values in [1, 1.5], equal for equal instructions (TensCalc's
-    choice of typical values)."""
+    choice of typical values), or with the values of the instructions when given (a structural
+    nonzero that is 0 there gets a value ``TINY_TYPICAL`` times the largest, to keep the
+    pattern)."""
     n = len(rows)
     instructions = sorted({k for row in rows for k in row.values()})
-    rng = np.random.default_rng(seed)
-    value_of = dict(zip(instructions, 1 + 0.5 * rng.random(len(instructions))))
+    if instruction_values is not None:
+        given = np.array([instruction_values[k] for k in instructions])  # shape: (nnz,)
+        largest = float(np.max(np.abs(given), initial=0.0)) or 1.0
+        given[given == 0] = TINY_TYPICAL * largest
+        value_of = dict(zip(instructions, given))
+    else:
+        rng = np.random.default_rng(seed)
+        value_of = dict(zip(instructions, 1 + 0.5 * rng.random(len(instructions))))
     matrix = np.zeros((n, n))  # shape: (n, n)
     for i, row in enumerate(rows):
         for j, instruction in row.items():
             matrix[i, j] = value_of[instruction]
     return matrix
+
+
+def _typical_sparse(rows: Rows, seed: int = 0) -> Any:
+    """The values of :func:`_typical_values`, as a ``scipy.sparse`` CSR matrix."""
+    import scipy.sparse
+
+    n = len(rows)
+    instructions = sorted({k for row in rows for k in row.values()})
+    rng = np.random.default_rng(seed)
+    value_of = dict(zip(instructions, 1 + 0.5 * rng.random(len(instructions))))
+    row_index = [i for i, row in enumerate(rows) for _ in row]
+    column_index = [j for row in rows for j in row]
+    values = [value_of[k] for row in rows for k in row.values()]
+    return scipy.sparse.csr_matrix((values, (row_index, column_index)), shape=(n, n))
+
+
+def _without_vanishing_pivots(rows: Rows, permutation: np.ndarray) -> np.ndarray:
+    """The ordering with the pivots that vanish for typical values moved later
+    (:func:`~pytenscalc.codegen.core.orderings.postpone_vanishing_pivots`), with a
+    :class:`~pytenscalc.codegen.core.orderings.VanishingPivotWarning` when there are some."""
+    from .orderings import VanishingPivotWarning, postpone_vanishing_pivots
+
+    changed, moved = postpone_vanishing_pivots(_typical_sparse(rows), permutation)
+    if moved:
+        warnings.warn(
+            f"ldl: {moved} pivot(s) of the order fixed from the sparsity pattern vanish for random "
+            f"values of the entries (matrix of size {len(rows)}); they were moved later. The "
+            "structure warnings of the build (StructureWarning), if any, may name the cause",
+            VanishingPivotWarning,
+            stacklevel=2,
+        )
+    return changed
 
 
 def _symmetric_ordering(rows: Rows, method: str = "minimum_degree") -> np.ndarray:
@@ -152,9 +201,12 @@ def _symmetric_ordering(rows: Rows, method: str = "minimum_degree") -> np.ndarra
             (:func:`~pytenscalc.codegen.core.orderings.grouped_ordering`).
 
     Returns:
-        np.ndarray: ``p``, so that ``A[p][:, p]`` has little fill-in; shape: (n,).
+        np.ndarray: ``p``, so that ``A[p][:, p]`` has little fill-in, with each structurally zero
+        diagonal entry pivoted only after it is filled
+        (:func:`~pytenscalc.codegen.core.orderings.postpone_zero_pivots`) and each pivot that
+        vanishes for typical values moved later (:func:`_without_vanishing_pivots`); shape: (n,).
     """
-    from .orderings import LDL_ORDERINGS, grouped_ordering
+    from .orderings import LDL_ORDERINGS, grouped_ordering, postpone_zero_pivots
 
     if method not in LDL_ORDERINGS:
         raise ValueError(f"unknown LDL ordering {method!r} (one of {LDL_ORDERINGS})")
@@ -162,7 +214,7 @@ def _symmetric_ordering(rows: Rows, method: str = "minimum_degree") -> np.ndarra
     if sum(len(row) for row in rows) == n * n:
         return np.arange(n)
     if method == "grouped":
-        return grouped_ordering(rows)
+        return _without_vanishing_pivots(rows, postpone_zero_pivots(rows, grouped_ordering(rows)))
     # "stages" orders on the blocks (stage_ldl); a matrix factored here has no stages
     import scipy.sparse
     import scipy.sparse.linalg
@@ -178,14 +230,19 @@ def _symmetric_ordering(rows: Rows, method: str = "minimum_degree") -> np.ndarra
         diag_pivot_thresh=0.0,
         options={"SymmetricMode": True},
     )
-    return np.argsort(factor.perm_c)
+    # a zero diagonal entry pivots only once filled (MMD does not see the diagonal)
+    return _without_vanishing_pivots(rows, postpone_zero_pivots(rows, np.argsort(factor.perm_c)))
 
 
-def _lu_ordering(rows: Rows) -> tuple[np.ndarray, np.ndarray]:
+def _lu_ordering(
+    rows: Rows, instruction_values: Mapping[int, float] | None = None
+) -> tuple[np.ndarray, np.ndarray]:
     """Row and column orderings of an LU factorization with threshold pivoting.
 
     Args:
         rows (Rows): the matrix.
+        instruction_values (Mapping[int, float] | None): the values of the matrix's instructions
+            at a typical instance; default random values (:func:`_typical_values`).
 
     Returns:
         tuple[np.ndarray, np.ndarray]: ``p`` and ``q``, so that ``A[p][:, q]`` has little fill-in
@@ -195,7 +252,7 @@ def _lu_ordering(rows: Rows) -> tuple[np.ndarray, np.ndarray]:
     import scipy.sparse
     import scipy.sparse.linalg
 
-    values = _typical_values(rows)  # shape: (n, n)
+    values = _typical_values(rows, instruction_values=instruction_values)  # shape: (n, n)
     pattern = values != 0
     # as UMFPACK (MATLAB's lu): a symmetric ordering for structurally symmetric matrices
     symmetric = bool(np.all(pattern == pattern.T))
@@ -246,6 +303,7 @@ def factorize(
     pivot_threshold: float = 0.0,
     ordering: tuple[np.ndarray, np.ndarray] | None = None,
     ldl_ordering: str = "minimum_degree",
+    typical_values: Mapping[int, float] | None = None,
 ) -> FactorSparsity:
     """Unroll an LDL or LU factorization into scalar instructions.
 
@@ -264,6 +322,9 @@ def factorize(
             again (LDL's ordering depends only on the pattern); None orders it.
         ldl_ordering (str): for ``ldl`` without ``ordering``, the method of
             :func:`_symmetric_ordering`.
+        typical_values (Mapping[int, float] | None): for ``lu``, the values of the matrix's
+            instructions at a typical instance, from which its pivot order comes
+            (:func:`_lu_ordering`); default random values.
 
     Returns:
         FactorSparsity: the packed factors.
@@ -278,7 +339,7 @@ def factorize(
     if kind in ("lu", "lu_sym"):
         if ordering is not None:
             raise ValueError("a given ordering is for ldl only")
-        return _lu(kind, rows, table, pivot_threshold)
+        return _lu(kind, rows, table, pivot_threshold, typical_values)
     raise NotImplementedError(f"scalar instructions for {kind} are not implemented")
 
 
@@ -330,14 +391,18 @@ def _ldl(
 
 
 def _lu(
-    kind: str, rows: Rows, table: InstructionTable, pivot_threshold: float = 0.0
+    kind: str,
+    rows: Rows,
+    table: InstructionTable,
+    pivot_threshold: float = 0.0,
+    typical_values: Mapping[int, float] | None = None,
 ) -> FactorSparsity:
     """LU factorization (``sparsity_lu.m``): rows are eliminated in the order of ``p``, the pivot
     of each column being the first remaining row with a structural nonzero there. With a
     positive ``pivot_threshold``, each pivot is replaced by a ``guard_pivot`` instruction (not in
-    TensCalc)."""
+    TensCalc). The order comes from ``typical_values`` when given (:func:`_lu_ordering`)."""
     n = len(rows)
-    p, q = _lu_ordering(rows)
+    p, q = _lu_ordering(rows, typical_values)
     a = _permute(rows, p, q)
     # largest absolute value of each column of the matrix, for the pivot guards
     scales: list[int | None] = [None] * n

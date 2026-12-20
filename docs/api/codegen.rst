@@ -29,6 +29,8 @@ Factorizations
 
 .. automodule:: pytenscalc.codegen.core.factorizations
 
+.. automodule:: pytenscalc.codegen.core.orderings
+
 Groups of scalar instructions
 -----------------------------
 

@@ -383,3 +383,41 @@ def test_ldl_with_a_given_ordering() -> None:
     assert tables[0].operands == tables[1].operands
     with pytest.raises(ValueError):
         factorizations.factorize("lu", matrix(tables[1]), tables[1], ordering=ordering)
+
+
+def test_run_needed_matches_run_instructions() -> None:
+    """``run_needed`` gives the values of ``run_instructions`` for the instructions it runs."""
+    from pytenscalc.codegen.core.interpreter import run_instructions, run_needed
+
+    expressions = EXPRESSIONS[:5]
+    result = _scalarize(expressions)
+    full = run_instructions(result.table, VALUES)
+    needed = result.sparsity_of(expressions[0]).instructions
+    subset = run_needed(result.table, needed, VALUES)
+    assert set(needed.tolist()) <= set(subset)
+    for k, value in subset.items():
+        assert value == full[k] or (np.isnan(value) and np.isnan(full[k]))
+
+
+def test_lu_pivots_from_typical_inputs() -> None:
+    """With typical inputs, the LU's pivot order comes from the matrix's value there: a diagonal
+    entry tiny at the instance is not a pivot, as it is with random values."""
+    a = tc.variable("a", 3, 3)
+    code = CSparse()
+    code.declare_set(a)
+    code.declare_get(tc.lu(a), "factor")
+    random = scalarize(code)
+    tiny = np.eye(3) + np.ones((3, 3))  # shape: (3, 3)
+    tiny[0, 0] = 1e-9
+    typical = scalarize(code, typical_inputs={"a": tiny})
+    factors = [r.sparsity_of(code.gets[0].expressions[0]) for r in (random, typical)]
+    # rows of the pivots, in the order of the columns
+    assert factors[0].row_permutation[0] == factors[0].column_permutation[0]
+    first_column = factors[1].column_permutation[0]
+    assert factors[1].row_permutation[0] != first_column or first_column != 0
+    # a variable without a value: random values
+    fallback = scalarize(code, typical_inputs={"b": tiny})
+    np.testing.assert_array_equal(
+        fallback.sparsity_of(code.gets[0].expressions[0]).row_permutation,
+        factors[0].row_permutation,
+    )

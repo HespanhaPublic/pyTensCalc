@@ -24,28 +24,33 @@ class ParsedConstraints:
             expressions may use for the duals of the equalities.
         lambda_placeholders (list[Expression]): variables ``lambda1_``, ``lambda2_``, ... for the
             duals of the inequalities.
+        matrix_inequalities (list[Expression]): symmetric matrices that must be positive definite
+            (``matrix_ge``, ``matrix_le``; not in TensCalc's solvers).
     """
 
     equalities: list[Expression]
     inequalities: list[Expression]
     nu_placeholders: list[Expression]
     lambda_placeholders: list[Expression]
+    matrix_inequalities: list[Expression]
 
 
 def parse_constraints(constraints: Sequence[Expression], prefix: str = "") -> ParsedConstraints:
     """Split constraints into equalities and inequalities (``parseConstraints.m``).
 
     ``x == y`` becomes the equality ``x - y = 0`` and ``x >= y`` (or ``y <= x``) the inequality
-    ``x - y >= 0``.
+    ``x - y >= 0``. ``matrix_ge(x, y)`` (or ``matrix_le(y, x)``) becomes the matrix inequality
+    ``x - y`` positive definite.
 
     Args:
-        constraints (Sequence[Expression]): constraints built with ``==``, ``>=`` or ``<=``.
+        constraints (Sequence[Expression]): constraints built with ``==``, ``>=``, ``<=``,
+            ``matrix_ge`` or ``matrix_le``.
         prefix (str): prefix of the names of the placeholders (``P1`` gives ``P1nu1_``).
 
     Returns:
         ParsedConstraints: the constraints and the placeholders of their duals.
     """
-    parsed = ParsedConstraints([], [], [], [])
+    parsed = ParsedConstraints([], [], [], [], [])
     for k, constraint in enumerate(constraints):
         if not isinstance(constraint, Expression):
             raise TypeError(f"constraint {k} is not an expression: {constraint!r}")
@@ -59,9 +64,33 @@ def parse_constraints(constraints: Sequence[Expression], prefix: str = "") -> Pa
             parsed.inequalities.append(expression)
             name = f"{prefix}lambda{len(parsed.lambda_placeholders) + 1}_"
             parsed.lambda_placeholders.append(variable(name, expression.shape))
+        elif constraint.kind == "ispositivedefinite":
+            expression = constraint.operands[0]
+            if expression.ndim != 2 or expression.shape[0] != expression.shape[1]:
+                raise ValueError(
+                    f"constraint {k}: a matrix inequality needs a square matrix, not shape "
+                    f"{expression.shape}"
+                )
+            parsed.matrix_inequalities.append(expression)
         else:
             raise NotImplementedError(f"constraint of type {constraint.kind} is not implemented")
     return parsed
+
+
+def refuse_matrix_inequalities(*parsed: ParsedConstraints, solver: str) -> None:
+    """Raise when constraints include a matrix inequality, which only :func:`optimize` solves.
+
+    Args:
+        *parsed (ParsedConstraints): the parsed constraints.
+        solver (str): the name of the solver, for the message.
+
+    Raises:
+        NotImplementedError: when one of them has a matrix inequality.
+    """
+    if any(p.matrix_inequalities for p in parsed):
+        raise NotImplementedError(
+            f"{solver} does not accept matrix inequalities (matrix_ge, matrix_le); optimize does"
+        )
 
 
 def pack_expressions(expressions: Sequence[Expression]) -> Expression:
@@ -122,7 +151,11 @@ def pack_variables(variables: Sequence[Expression], name: str, expressions: list
             raise ValueError(f"variable {var.name} appears twice")
     size = sum(var.size for var in variables)
     vector = variable(name, size)
-    pieces = unpack(vector, variables)
+    pieces = []
+    start = 0
+    for var in variables:
+        pieces.append(reshape(vector[start : start + var.size], var.shape))
+        start += var.size
     for k, expression in enumerate(expressions):
         for var, piece in zip(variables, pieces):
             expression = substitute(expression, var, piece)

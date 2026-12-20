@@ -36,8 +36,13 @@ class OptimizeOptions:
             the equalities satisfied and a small gradient (``muFactorAggressive``).
         mu_factor_conservative (float): factor of the barrier parameter after good progress with a
             large gradient (``muFactorConservative``).
-        skip_affine (bool): skip the affine search direction (``skipAffine``); only ``True`` is
-            implemented, as in ``ipmPD_CStimesLambda``.
+        skip_affine (bool): skip the affine search direction (``skipAffine``, default ``True``,
+            as ``ipmPD_CStimesLambda``). With ``False``, each iteration first takes a step along
+            the affine direction (the Newton direction with ``mu = 0``), sets ``mu`` to
+            ``sigma * gap / nF`` with ``sigma`` the gap it would reach relative to the current one,
+            raised to ``delta``, and takes the step along the direction with Mehrotra's
+            correction, as ``ipmPD_CS.m``; the update of ``lambda`` stays multiplicative. Not on
+            the JAX backend.
         delta (int): exponent of the barrier update after an affine step, 2 or 3 (``delta``);
             unused when ``skip_affine``.
         alpha_min (float): smallest step of the line search (``alphaMin``).
@@ -73,6 +78,10 @@ class OptimizeOptions:
             faster with ``-O1``.
         c_max_operands_for_o1 (int): C backend only: computations with more operands are
             compiled with ``-O0`` instead of ``-O1`` (faster to build, slower to run).
+        c_flags (tuple[str, ...] | None): C backends only: the compiler's optimization flags,
+            such as ``("-O3",)`` or ``("-Os",)`` (TensCalc's ``compilerOptimization``); default
+            ``None``: ``-O1`` (with ``-funroll-loops`` on ``c-blocks``), or ``-O0`` above
+            ``c_max_operands_for_o1`` operands.
         c_min_instructions_for_loop (int): C backend only: runs of at least this number of
             similar instructions, at constant steps in memory, are written as loops (TensCalc's
             ``minInstructions4loop``), and so are as many terms of a long instruction or
@@ -109,12 +118,11 @@ class OptimizeOptions:
     verbose_level: int = 2
     c_max_operands_per_function: int = MAX_OPERANDS_PER_FUNCTION
     c_max_operands_for_o1: int = MAX_OPERANDS_FOR_O1
+    c_flags: tuple[str, ...] | None = None
     c_min_instructions_for_loop: int = MIN_INSTRUCTIONS_FOR_LOOP
     c_ldl_ordering: str = "stages"
 
     def __post_init__(self) -> None:
-        if not self.skip_affine:
-            raise NotImplementedError("skip_affine=False is not implemented (ipmPD_CS.m)")
         if self.smaller_newton_matrix:
             raise NotImplementedError("smaller_newton_matrix=True is not implemented (ipmPD_CS.m)")
         if not self.use_ldl:
@@ -179,8 +187,6 @@ class EquilibriumOptions(OptimizeOptions):
         return not self.use_ldl and self.lu_refinement_steps > 0
 
     def __post_init__(self) -> None:
-        if not self.skip_affine:
-            raise NotImplementedError("skip_affine=False is not implemented (ipmPDeqlat_CS.m)")
         if self.smaller_newton_matrix:
             raise NotImplementedError(
                 "smaller_newton_matrix=True is not implemented (ipmPDeqlat_CS.m)"

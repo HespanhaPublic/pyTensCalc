@@ -201,8 +201,6 @@ class BlockProgram:
             their target (:func:`_compute_in_place`).
         dead_fills (int): ``load`` steps removed because their entries were all overwritten
             before being read (:func:`_remove_dead_fills`).
-        merged_componentwise (int): ``componentwise`` steps merged into another one over the
-            union of their operand runs (:func:`_merge_componentwise`).
     """
 
     graph: Graph
@@ -221,7 +219,6 @@ class BlockProgram:
     uniform_blocks: int = 0
     in_place_copies: int = 0
     dead_fills: int = 0
-    merged_componentwise: int = 0
 
     def counts(self) -> dict[str, int]:
         """Number of instructions of each type, the ``scalar`` ones excluded.
@@ -1527,7 +1524,6 @@ def block_instructions(code: CSparse | Graph, blocks: BlockResult | None = None)
         builder.node(k, node)
     _compute_in_place(builder.program)
     _remove_dead_fills(builder.program)
-    _merge_componentwise(builder.program)
     return builder.program
 
 
@@ -1569,154 +1565,6 @@ def _remove_dead_fills(program: BlockProgram) -> None:
             break
     program.instructions = [i for j, i in enumerate(instructions) if j not in dead]
     program.dead_fills = len(dead)
-
-
-def _run(instruction: BlockInstruction, storages: list[Storage]) -> tuple[int, int, int] | None:
-    """The operand run of a ``componentwise`` step that :func:`_merge_componentwise` can merge.
-
-    The step must read one operand along a single loop coordinate with a positive stride, and
-    write every entry of its own storage once, in order.
-
-    Returns:
-        tuple[int, int, int] | None: ``(first, stride, count)`` of the operand's positions, or
-        None when the step does not qualify.
-    """
-    if (
-        instruction.type != "componentwise"
-        or instruction.accumulate
-        or instruction.triangle is not None
-        or len(instruction.operands) != 1
-        or instruction.target is None
-    ):
-        return None
-    moving = [a for a, n in enumerate(instruction.counts) if n > 1]
-    if len(moving) != 1:
-        return None
-    axis = moving[0]
-    count = instruction.counts[axis]
-    target = instruction.target
-    operand = instruction.operands[0]
-    if (
-        target.offset != 0
-        or target.strides[axis] != 1
-        or storages[target.storage].size != count
-        or operand.strides[axis] <= 0
-    ):
-        return None
-    return operand.offset, operand.strides[axis], count
-
-
-def _merge_componentwise(program: BlockProgram) -> None:
-    """Merge the ``componentwise`` steps of one function whose operand runs overlap or touch
-    (in place in ``program``).
-
-    Shifted slices of one tensor, such as ``sin(x[2, 1:])`` and ``sin(x[2, :-1])``, read runs of
-    one storage that share all but one entry; computed apart, each shared entry is evaluated
-    twice. Two steps of the same function and parameters, reading one storage with the same
-    stride, whose runs overlap or are adjacent, become one step over the union of the runs, at
-    the place of the earlier step. It writes the earlier step's storage, which grows to the
-    union's size; every access to either step's storage (instructions and views) moves to its
-    entries in the union, and the later step's storage keeps no memory (its size becomes 0).
-    The merge requires that no instruction between the two steps writes the operand's storage,
-    and that no other instruction writes either step's storage. Repeated until no pair merges.
-
-    Args:
-        program (BlockProgram): the program.
-    """
-    instructions = program.instructions
-    storages = program.storages
-    scalar_storages = {
-        storage for i in instructions if i.type == "scalar" for storage in i.parameters[1]
-    }
-    writers = Counter(i.target.storage for i in instructions if i.target is not None)
-    merged = 0
-    changed = True
-    while changed:
-        changed = False
-        candidates = [
-            (index, run)
-            for index, instruction in enumerate(instructions)
-            if (run := _run(instruction, storages)) is not None
-            and writers[instruction.target.storage] == 1
-            and instruction.target.storage not in scalar_storages
-        ]
-        for (first, run_a), (second, run_b) in itertools.combinations(candidates, 2):
-            a = instructions[first]
-            b = instructions[second]
-            source = a.operands[0].storage
-            if (
-                a.parameters != b.parameters
-                or b.operands[0].storage != source
-                or run_a[1] != run_b[1]
-                or (run_b[0] - run_a[0]) % run_a[1] != 0
-            ):
-                continue
-            stride = run_a[1]
-            start_a, start_b = run_a[0], run_b[0]
-            end_a = start_a + stride * run_a[2]  # one stride past the last position
-            end_b = start_b + stride * run_b[2]
-            if max(start_a, start_b) > min(end_a, end_b):  # neither overlap nor touch
-                continue
-            low = min(start_a, start_b)
-            end = max(end_a, end_b)
-            count = (end - low) // stride
-            if any(
-                i.target is not None
-                and i.target.storage == source
-                and _overlaps(i.target, i.counts, low, end - low)
-                for i in instructions[first + 1 : second]
-            ):
-                continue
-            kept = a.target.storage
-            dropped = b.target.storage
-            shift_a = (start_a - low) // stride
-            shift_b = (start_b - low) // stride
-
-            def rename(
-                access: Access,
-                kept: int = kept,
-                dropped: int = dropped,
-                shift_a: int = shift_a,
-                shift_b: int = shift_b,
-            ) -> Access:
-                if access.storage == kept:
-                    return Access(kept, access.offset + shift_a, access.strides)
-                if access.storage == dropped:
-                    return Access(kept, access.offset + shift_b, access.strides)
-                return access
-
-            axis = next(i for i, n in enumerate(a.counts) if n > 1)
-            counts = tuple(count if i == axis else n for i, n in enumerate(a.counts))
-            operand = a.operands[0]
-            union = replace(
-                a,
-                counts=counts,
-                target=a.target,
-                operands=(Access(source, low, operand.strides),),
-            )
-            rest = []
-            for j, i in enumerate(instructions):
-                if j == second:
-                    continue
-                if j == first:
-                    rest.append(union)
-                    continue
-                new_target = None if i.target is None else rename(i.target)
-                new_operands = tuple(rename(x) for x in i.operands)
-                if new_target != i.target or new_operands != i.operands:
-                    i = replace(i, target=new_target, operands=new_operands)
-                rest.append(i)
-            instructions[:] = rest
-            program.views = [[rename(x) for x in views] for views in program.views]
-            old_kept = storages[kept]
-            storages[kept] = Storage(old_kept.node, old_kept.block, count)
-            old_dropped = storages[dropped]
-            storages[dropped] = Storage(old_dropped.node, old_dropped.block, 0)
-            writers[dropped] = 0
-            merged += 1
-            changed = True
-            break
-    program.merged_componentwise = merged
 
 
 def _compute_in_place(program: BlockProgram) -> None:

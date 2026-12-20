@@ -1140,7 +1140,7 @@ def _stage_blocks(
             if node.kind == "lu":
                 runs = row_matching(n, blocks)
                 blocks = permuted_blocks(blocks, runs)
-            result.stage_factors[k] = stage_factor(n, blocks)
+            result.stage_factors[k] = stage_factor(n, blocks, ldl=node.kind == "ldl")
         except NoStages as reason:
             result.reasons[f"{node.kind}: no stages ({reason})"] += 1
             return None

@@ -64,7 +64,7 @@ not with the number of scalar operations.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -434,7 +434,10 @@ class Scalarization:
 
 
 def scalarize(
-    code: CSparse | Graph, patterns_only: bool = False, ldl_ordering: str = "minimum_degree"
+    code: CSparse | Graph,
+    patterns_only: bool = False,
+    ldl_ordering: str = "minimum_degree",
+    typical_inputs: Mapping[str, Any] | None = None,
 ) -> Scalarization:
     """Compute the sparsity and the scalar instructions of every node.
 
@@ -445,6 +448,10 @@ def scalarize(
             instructions (see the module's docstring); the instructions cannot then be run.
         ldl_ordering (str): the ordering of the ``ldl`` nodes (``"minimum_degree"`` or
             ``"grouped"``, see :mod:`~pytenscalc.codegen.core.factorizations`).
+        typical_inputs (Mapping[str, Any] | None): values of the input variables at a typical
+            instance: the pivot order of each ``lu`` node comes from its matrix there, instead of
+            random values (an ``lu`` whose matrix needs a variable without a value keeps the
+            random values).
 
     Returns:
         Scalarization: the instructions and the sparsity of each node.
@@ -457,7 +464,7 @@ def scalarize(
             _pattern_node(node, operands, result.table, ldl_ordering) if patterns_only else None
         )
         if sparsity is None:
-            sparsity = _scalarize_node(node, operands, result.table, ldl_ordering)
+            sparsity = _scalarize_node(node, operands, result.table, ldl_ordering, typical_inputs)
         if sparsity.shape != node.shape:
             raise RuntimeError(f"internal error: sparsity of {node.kind} has the wrong shape")
         result.sparsities.append(sparsity)
@@ -526,6 +533,7 @@ def _scalarize_node(
     args: list[Sparsity],
     table: InstructionTable,
     ldl_ordering: str = "minimum_degree",
+    typical_inputs: Mapping[str, Any] | None = None,
 ) -> Sparsity:
     """Sparsity and instructions of one node, given those of its operands.
 
@@ -534,6 +542,8 @@ def _scalarize_node(
         args (list[Sparsity]): sparsity of each operand.
         table (InstructionTable): table where instructions are added.
         ldl_ordering (str): the ordering of an ``ldl`` node.
+        typical_inputs (Mapping[str, Any] | None): values of the input variables, for the pivot
+            order of an ``lu`` node (:func:`scalarize`).
 
     Returns:
         Sparsity: the sparsity of the node.
@@ -595,7 +605,7 @@ def _scalarize_node(
     if kind == "clp":
         return _clp(node, args, table)
     if kind in _FACTORIZATION_KINDS:
-        return _factorization(node, args, table, ldl_ordering)
+        return _factorization(node, args, table, ldl_ordering, typical_inputs)
     raise NotImplementedError(f"scalar instructions for {kind} are not implemented")
 
 
@@ -604,6 +614,7 @@ def _factorization(
     args: list[Sparsity],
     table: InstructionTable,
     ldl_ordering: str = "minimum_degree",
+    typical_inputs: Mapping[str, Any] | None = None,
 ) -> Sparsity:
     """Factorizations, the solves and functions that use them
     (:mod:`pytenscalc.codegen.core.factorizations`).
@@ -619,7 +630,17 @@ def _factorization(
         raise NotImplementedError("scalar instructions for chol are not implemented (as TensCalc)")
     if kind in ("ldl", "lu", "lu_sym"):
         threshold = lu_thresholds(node)[0] if kind == "lu" else 0.0
-        return factorizations.factorize(kind, args[0], table, threshold, ldl_ordering=ldl_ordering)
+        typical = None
+        if kind == "lu" and typical_inputs is not None:
+            from .interpreter import run_needed
+
+            try:
+                typical = run_needed(table, args[0].instructions, typical_inputs)
+            except KeyError:  # a variable without a value: random values
+                typical = None
+        return factorizations.factorize(
+            kind, args[0], table, threshold, ldl_ordering=ldl_ordering, typical_values=typical
+        )
     if kind in ("mldivide", "mrdivide"):
         if kind == "mldivide":
             a, b = args

@@ -3,7 +3,7 @@ Installation
 
 pyTensCalc needs Python 3.12 or later. It is not on PyPI yet: it is installed from its repository,
 `<https://github.com/HespanhaPublic/pyTensCalc>`_. Its dependencies are numpy, SciPy, ``qdldl`` (the
-QDLDL sparse LDL factorization, for the ``"python-sparse"`` and ``"python-scipy"`` backends) and
+QDLDL sparse LDL factorization of symmetric matrices, used to solve the linear systems, for the ``"python-sparse"`` and ``"python-scipy"`` backends) and
 ``pedigrees``, a small package of the same repository (in ``packages/pedigrees``) that keeps the
 cache of generated solvers. Unlike TensCalc, which needs the MATLAB toolboxes FunParTools and
 CmexTools, pyTensCalc needs no other toolbox. The backend ``"jax"`` needs JAX, installed with the

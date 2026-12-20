@@ -14,7 +14,9 @@ signature, hence be in one group.
 from __future__ import annotations
 
 import heapq
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -56,18 +58,24 @@ class ScalarGroups:
         return self.scalarization.sparsity_of(expression)
 
 
-def scalar_groups(code: CSparse, ldl_ordering: str = "minimum_degree") -> ScalarGroups:
+def scalar_groups(
+    code: CSparse,
+    ldl_ordering: str = "minimum_degree",
+    typical_inputs: Mapping[str, Any] | None = None,
+) -> ScalarGroups:
     """Scalarize a computation and group its instructions.
 
     Args:
         code (CSparse): the declarations.
         ldl_ordering (str): the ordering of the ``ldl`` nodes (see
             :func:`~pytenscalc.codegen.core.scalarize.scalarize`).
+        typical_inputs (Mapping[str, Any] | None): values of the input variables, for the pivot
+            orders of the ``lu`` nodes (see :func:`~pytenscalc.codegen.core.scalarize.scalarize`).
 
     Returns:
         ScalarGroups: the instructions and their groups.
     """
-    result = scalarize(code, ldl_ordering=ldl_ordering)
+    result = scalarize(code, ldl_ordering=ldl_ordering, typical_inputs=typical_inputs)
     table = result.table
     count = len(table)
     variables = code.input_variables()  # set or copied into

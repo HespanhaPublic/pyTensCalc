@@ -43,6 +43,7 @@ EXPRESSIONS = [
     tc.logdet(tc.lu(SPD)),
     tc.inv(tc.ldl(SPD)),
     tc.gradient(tc.logdet(tc.ldl(SPD)), S),
+    tc.hessian(tc.logdet(tc.ldl(SPD + 0.5 * S)), S),  # nonsymmetric: derivatives of the lower part
     tc.clp(x * x + 1, -x),
     tc.constant([[1.0, 2.0], [3.0, 4.0]]) @ x[:2],
 ]

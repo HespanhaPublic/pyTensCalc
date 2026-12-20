@@ -62,6 +62,37 @@ def test_minmax_test_cases(backend, case, tmp_path):
     assert outputs["J"] == pytest.approx(value, abs=1e-5)
 
 
+@pytest.mark.parametrize("case", ["3.5", "4", "5.5"])
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_minmax_affine_step(backend, case, tmp_path):
+    """The cases of ``minmaxTest.m`` with inequalities, with the affine step (not in TensCalc's
+    min-max solver)."""
+    if backend == "jax":
+        pytest.skip("the JAX loop has no affine step")
+    objective, min_constraints, max_constraints, with_x, (u_star, d_star), value = CASES[case]
+    solver_class = tc.minmax(
+        objective, [u], [d, x] if with_x else [d], min_constraints, max_constraints,
+        parameters=[a], outputs={"u": u, "d": d, "J": objective},
+        options=tc.MinmaxOptions(
+            verbose_level=0, adjust_add_eye_to_hessian=True, scale_inequalities=False,
+            skip_affine=False,
+        ),
+        backend=backend, classname=f"minmax_affine_{case.replace('.', '_')}",
+        folder=tmp_path if backend.startswith("c") else None,
+    )  # fmt: skip
+    solver = solver_class()
+    solver.set_a(3.0)
+    solver.set_u(0.1)
+    solver.set_d(0.1)
+    if with_x:
+        solver.set_x(0.1)
+    assert solver.solve(mu0=1.0, max_iter=30).status == 0
+    outputs = solver.get_outputs()
+    assert outputs["u"] == pytest.approx(u_star, abs=1e-5)
+    assert outputs["d"] == pytest.approx(d_star, abs=1e-5)
+    assert outputs["J"] == pytest.approx(value, abs=1e-5)
+
+
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_minmax_with_equalities_on_both_sides(backend, tmp_path):
     """``min_u max_d |u - c|^2 + u'B d - |d|^2`` with ``sum(u) = 1`` and ``sum(d) = 0``: the saddle
@@ -198,3 +229,43 @@ def test_scaling_is_transparent(backend, tmp_path):
     for values in results[1:]:
         for key in outputs:
             np.testing.assert_allclose(values[key], results[0][key], atol=1e-6, err_msg=key)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_bilinear_game_without_add_eye(backend, tmp_path):
+    """A zero-sum matrix game (bilinear cost: the Newton matrix has zero diagonal blocks) without
+    the multiples of the identity: the LDL must postpone the zero pivots (QDLDL, which orders on
+    its own, fails on python-scipy, which then takes the C backend's ordering), and on c-blocks
+    the stage factorization must see that the rows coupled to the border change along the chain
+    of the inequality duals (it failed to generate the code)."""
+    if backend == "jax":
+        pytest.skip("the JAX loop pivots at run time")
+    rows, columns = 12, 6
+    A0 = np.random.default_rng(0).random((rows, columns))
+    A1 = tc.variable("A1", rows, columns)
+    u = tc.variable("u", rows)
+    d = tc.variable("d", columns)
+    J1 = u @ A1 @ d
+    solver = tc.minmax(
+        objective=J1,
+        min_variables=[u],
+        max_variables=[d],
+        min_constraints=[tc.sum(u) == 1, u >= 0],
+        max_constraints=[tc.sum(d) == 1, d >= 0],
+        parameters=[A1],
+        outputs={"J": J1, "u": u, "d": d},
+        options=tc.MinmaxOptions(
+            verbose_level=0, add_eye_to_hessian=False, adjust_add_eye_to_hessian=False
+        ),
+        backend=backend,
+        classname="bilinear_game",
+        folder=tmp_path if backend.startswith("c") else None,
+    )()
+    solver.set_A1(A0)
+    solver.set_u(np.full(rows, 1 / rows))
+    solver.set_d(np.full(columns, 1 / columns))
+    assert solver.solve(mu0=1.0, max_iter=30).status == 0
+    outputs = solver.get_outputs()
+    # neither player gains by deviating
+    assert np.max(A0.T @ outputs["u"]) == pytest.approx(outputs["J"], abs=1e-5)
+    assert np.min(A0 @ outputs["d"]) == pytest.approx(outputs["J"], abs=1e-5)

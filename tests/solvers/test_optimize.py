@@ -99,15 +99,20 @@ def test_sls_slack_variable(backend, tmp_path):
     np.testing.assert_allclose(solver.get_outputs()["x"], _least_squares(), atol=1e-5)
 
 
+@pytest.mark.parametrize("skip_affine", [True, False])
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_sls_box_constraints(backend, tmp_path):
+def test_sls_box_constraints(backend, skip_affine, tmp_path):
+    if backend == "jax" and not skip_affine:
+        pytest.skip("the JAX loop has no affine step")
     lambda1 = tc.variable("lambda1_", n)
     lambda2 = tc.variable("lambda2_", n)
     solver = _solver(
         backend, tmp_path, "sls_c", objective=J, variables=[x], constraints=[x >= 0, x <= 0.05],
         parameters=[A, b], outputs={"J": J, "x": x, "lambda1": lambda1, "lambda2": lambda2,
         "gradient": tc.gradient(J, x)},
-        options=tc.OptimizeOptions(verbose_level=0, scale_inequalities=False),
+        options=tc.OptimizeOptions(
+            verbose_level=0, scale_inequalities=False, skip_affine=skip_affine
+        ),
     )  # fmt: skip
     solver.set_A(A0)
     solver.set_b(b0)
@@ -194,14 +199,18 @@ def test_check_inertia(backend, case, tmp_path):
     assert solver.solve(max_iter=100).status == status
 
 
+@pytest.mark.parametrize("skip_affine", [True, False])
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_simplex_projection(backend, tmp_path):
+def test_simplex_projection(backend, skip_affine, tmp_path):
     """Equalities and inequalities: Euclidean projection onto the probability simplex."""
+    if backend == "jax" and not skip_affine:
+        pytest.skip("the JAX loop has no affine step")
     c = tc.variable("c", n)
     c0 = np.array([0.9, -0.3, 0.4, 0.1, 1.2, -1.0, 0.0, 0.3])
     solver = _solver(
         backend, tmp_path, "simplex", objective=tc.norm2(x - c), variables=[x],
         constraints=[tc.sum(x) == 1, x >= 0], parameters=[c], outputs={"x": x},
+        options=tc.OptimizeOptions(verbose_level=0, skip_affine=skip_affine),
     )  # fmt: skip
     solver.set_c(c0)
     solver.set_x(np.full(n, 1 / n))
@@ -290,7 +299,7 @@ def test_optimize_errors():
     with pytest.raises(ValueError, match="shape"):
         tc.optimize(J, [x], parameters=[A, b], outputs={"H": tc.variable("Hess_", 2, 2)})
     with pytest.raises(NotImplementedError):
-        tc.OptimizeOptions(skip_affine=False)
+        tc.OptimizeOptions(smaller_newton_matrix=True)
 
 
 @pytest.mark.parametrize("use_inertia", [False, True])

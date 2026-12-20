@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -248,6 +249,9 @@ class SparseFactor:
         matrix (Any): the stored matrix (``scipy.sparse.csc_matrix``; the upper triangle for
             ``ldl``).
         solver (Any): ``qdldl.Solver`` (method ``qdldl``) or ``scipy.sparse.linalg.SuperLU``.
+        method (str): the method used: the plan's, or ``fixed`` once QDLDL has failed (a zero
+            pivot: QDLDL orders on its own and may pivot on a zero diagonal entry before it is
+            filled, where the fixed ordering does not), for this and every later factorization.
         failed (bool): the last factorization failed (a zero pivot, or a singular matrix); solves
             then give NaN and the diagonal is zero.
     """
@@ -255,12 +259,14 @@ class SparseFactor:
     plan: FactorPlan
     matrix: Any
     solver: Any
+    method: str
     failed: bool
 
     def __init__(self, plan: FactorPlan) -> None:
         self.plan = plan
         self.matrix = None
         self.solver = None
+        self.method = plan.method
         self.failed = True
 
     def full_matrix(self) -> Any:
@@ -286,15 +292,21 @@ class SparseFactor:
         plan = self.plan
         data = np.append(values, 0.0)[plan.gather]  # shape: (stored,)
         self.matrix = sp.csc_matrix((data, plan.indices, plan.indptr), shape=(plan.n, plan.n))
-        try:
-            if plan.method == "qdldl":
-                import qdldl
+        if self.method == "qdldl":
+            import qdldl
 
+            try:
                 if self.solver is None:
                     self.solver = qdldl.Solver(self.matrix, upper=True)
                 else:
                     self.solver.update(self.matrix, upper=True)
-            elif plan.method == "fixed":
+                self.failed = False
+                return self
+            except RuntimeError:  # a zero pivot: "not quasi-definite"
+                self.method = "fixed"  # from now on
+                self.solver = None
+        try:
+            if self.method == "fixed":
                 p, q = plan.row_permutation, plan.column_permutation
                 permuted = self.full_matrix().tocsr()[p][:, q].tocsc()
                 self.solver = sla.splu(
@@ -322,10 +334,10 @@ class SparseFactor:
         if self.failed:
             return np.full(right.shape, np.nan)
         with np.errstate(all="ignore"):
-            if self.plan.method == "qdldl":
+            if self.method == "qdldl":
                 columns = [self.solver.solve(np.ascontiguousarray(c)) for c in right.T]
                 return np.array(columns).T.reshape(right.shape)
-            if self.plan.method == "fixed":
+            if self.method == "fixed":
                 p, q = self.plan.row_permutation, self.plan.column_permutation
                 solution = np.empty_like(right)  # shape: same as right.shape
                 solution[q] = self.solver.solve(np.ascontiguousarray(right[p]))
@@ -341,7 +353,7 @@ class SparseFactor:
         """
         if self.failed:
             return np.zeros(self.plan.n)
-        if self.plan.method == "qdldl":
+        if self.method == "qdldl":
             return np.asarray(self.solver.factors()[1], dtype=float)
         return np.asarray(self.solver.U.diagonal(), dtype=float)
 
@@ -685,10 +697,72 @@ def scipy_tprod(labels: tuple[tuple[int, ...], ...], shape: tuple[int, ...], *ar
     return np.asarray(value, dtype=float).reshape(shape)
 
 
+def symmetric_fixed_ordering(lower: Any) -> np.ndarray:
+    """The ordering of the C backend's LDL (minimum degree on the pattern, each structurally
+    zero diagonal entry pivoted only after it is filled, each pivot that vanishes for random
+    values moved later, with a warning) for a symmetric matrix given by its lower
+    triangle.
+
+    Args:
+        lower (Any): the lower triangle (``scipy.sparse`` array).
+
+    Returns:
+        np.ndarray: ``p``, so that ``A[p][:, p]`` has an LDL with no pivoting when the diagonal
+        entries that are not structurally zero are nonzero; shape: (n,).
+    """
+    import scipy.sparse as sp
+    import scipy.sparse.linalg as sla
+
+    from ...core.orderings import (
+        VanishingPivotWarning,
+        postpone_vanishing_pivots,
+        postpone_zero_pivots,
+    )
+
+    n = lower.shape[0]
+    pattern = sp.csr_array(lower, dtype=float, copy=True)
+    pattern.data[:] = 1.0
+    pattern = sp.csr_array(pattern + pattern.T)  # shape: (n, n)
+    rows = [
+        dict.fromkeys(pattern.indices[pattern.indptr[i] : pattern.indptr[i + 1]].tolist(), 1)
+        for i in range(n)
+    ]
+    off_diagonal = pattern - sp.diags_array(pattern.diagonal())
+    off_diagonal.data[:] = 1.0
+    # a dominant diagonal: SuperLU cannot fail, and MMD ignores the diagonal
+    dominant = off_diagonal + sp.diags_array(1.0 + np.asarray(off_diagonal.sum(axis=1)).ravel())
+    factor = sla.splu(
+        sp.csc_matrix(dominant),
+        permc_spec="MMD_AT_PLUS_A",
+        diag_pivot_thresh=0.0,
+        options={"SymmetricMode": True},
+    )
+    order = postpone_zero_pivots(rows, np.argsort(factor.perm_c))
+    # random values on the pattern, symmetric
+    rng = np.random.default_rng(0)
+    typical = sp.triu(pattern, format="coo")
+    typical.data = 1 + 0.5 * rng.random(typical.nnz)
+    typical = typical + sp.triu(typical, k=1, format="coo").T
+    order, moved = postpone_vanishing_pivots(typical, order)
+    if moved:
+        warnings.warn(
+            f"ldl: {moved} pivot(s) of the order fixed from the sparsity pattern vanish for random "
+            f"values of the entries (matrix of size {n}); they were moved later",
+            VanishingPivotWarning,
+            stacklevel=2,
+        )
+    return order
+
+
 class ScipyFactor:
     """Factorization of a matrix in the SciPy format: ``ldl`` by QDLDL (with explicit zeros on a
     structurally zero diagonal; its ordering and symbolic analysis are reused while the pattern
     of the matrix does not change), ``lu`` and ``lu_sym`` by SciPy's ``splu``.
+
+    QDLDL orders on its own and may pivot on a zero diagonal entry before it is filled (in games,
+    whose primal blocks can be zero). When it fails, ``ldl`` switches to the ordering of the C
+    backend (:func:`symmetric_fixed_ordering`), factored by ``splu`` with no pivoting, for this
+    and the later factorizations of the same pattern.
 
     Attributes:
         kind (str): ``ldl``, ``lu`` or ``lu_sym``.
@@ -699,6 +773,8 @@ class ScipyFactor:
         failed (bool): the last factorization failed (a zero pivot, or a singular matrix); solves
             then give NaN and the diagonal is zero.
         analyses (int): number of symbolic analyses done by QDLDL.
+        fixed_ordering (np.ndarray | None): with ``ldl``, the ordering used once QDLDL failed
+            (``None`` while QDLDL works); shape: (size,).
     """
 
     kind: str
@@ -707,6 +783,7 @@ class ScipyFactor:
     solver: Any
     failed: bool
     analyses: int
+    fixed_ordering: np.ndarray | None
     _matrix: Any
     _lower: Any
 
@@ -719,6 +796,7 @@ class ScipyFactor:
         self.solver = None
         self.failed = True
         self.analyses = 0
+        self.fixed_ordering = None
 
     def factor(self, value: Any) -> ScipyFactor:
         """Factor a matrix (sparse or dense); ``ldl`` and ``lu_sym`` read its lower triangle.
@@ -750,18 +828,35 @@ class ScipyFactor:
                     and np.array_equal(upper.indptr, self.upper.indptr)
                     and np.array_equal(upper.indices, self.upper.indices)
                 )
+                if self.fixed_ordering is not None and not same:
+                    self.fixed_ordering = None  # a new pattern: try QDLDL again
                 self.upper = upper
-                if same:
-                    self.solver.update(upper, upper=True)
-                else:
-                    self.solver = qdldl.Solver(upper, upper=True)
-                    self.analyses += 1
+                if self.fixed_ordering is None:
+                    try:
+                        if same and self.solver is not None:
+                            self.solver.update(upper, upper=True)
+                        else:
+                            self.solver = qdldl.Solver(upper, upper=True)
+                            self.analyses += 1
+                    except RuntimeError:  # a zero pivot: "not quasi-definite"
+                        self.fixed_ordering = symmetric_fixed_ordering(self._lower)
+                if self.fixed_ordering is not None:
+                    p = self.fixed_ordering
+                    self.solver = sla.splu(
+                        self.matrix[p][:, p].tocsc(),
+                        permc_spec="NATURAL",
+                        diag_pivot_thresh=0.0,
+                        options={"SymmetricMode": True},
+                    )
+                    if not np.array_equal(self.solver.perm_r, np.arange(self.size)):
+                        raise RuntimeError("splu pivoted")
             else:
                 self.solver = sla.splu(self.matrix)
             self.failed = False
         except RuntimeError:  # zero pivot or singular matrix
             self.failed = True
-            self.solver = None if self.kind != "ldl" else self.solver
+            fixed = self.fixed_ordering is not None
+            self.solver = None if self.kind != "ldl" or fixed else self.solver
         return self
 
     @property
@@ -785,19 +880,27 @@ class ScipyFactor:
         if self.failed:
             return np.full(right.shape, np.nan)
         with np.errstate(all="ignore"):
+            if self.kind == "ldl" and self.fixed_ordering is not None:
+                p = self.fixed_ordering
+                solution = np.empty_like(right)  # shape: same as right.shape
+                solution[p] = self.solver.solve(np.ascontiguousarray(right[p]))
+                return solution
             if self.kind == "ldl":
                 columns = [self.solver.solve(np.ascontiguousarray(c)) for c in right.T]
                 return np.array(columns).T.reshape(right.shape)
             return self.solver.solve(np.ascontiguousarray(right))
 
     def diagonal(self) -> np.ndarray:
-        """``D`` of the LDL factorization (QDLDL's, in its ordering), zeros if it failed.
+        """``D`` of the LDL factorization (in its ordering: QDLDL's, or the fixed one), zeros if
+        it failed.
 
         Returns:
             np.ndarray: shape: (n,).
         """
         if self.failed:
             return np.zeros(self.size)
+        if self.fixed_ordering is not None:
+            return np.asarray(self.solver.U.diagonal(), dtype=float)
         return np.asarray(self.solver.factors()[1], dtype=float)
 
     def lower(self) -> Any:
@@ -812,8 +915,12 @@ class ScipyFactor:
         n = self.size
         if self.failed:
             return np.full((n, n), np.nan)
-        lower, _, permutation = self.solver.factors()
-        unit = sp.csr_array(lower) + sp.eye_array(n, format="csr")  # P A P' = L D L'
+        if self.fixed_ordering is not None:
+            permutation = self.fixed_ordering
+            unit = sp.csr_array(self.solver.L)  # A[p][:, p] = L D L', unit diagonal stored
+        else:
+            lower, _, permutation = self.solver.factors()
+            unit = sp.csr_array(lower) + sp.eye_array(n, format="csr")  # P A P' = L D L'
         return _csr(unit[np.argsort(permutation)])
 
     def dense(self) -> Factorization:

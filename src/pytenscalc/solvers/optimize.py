@@ -33,6 +33,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pedigrees
 
 from ..codegen.backends.c import build_c, load_c
@@ -46,7 +47,14 @@ from .ipm_build import declare_ipm
 from .ipm_solver import ADD_EYE_DEFAULT, SolveResult, ipm_solve
 from .ipm_solver_c import generate_ipm_loop, make_c_solve, verbose_flags
 from .options import OptimizeOptions
-from .problem import pack_expressions, pack_variables, parse_constraints, unpack, variables_in
+from .problem import (
+    pack_expressions,
+    pack_variables,
+    parse_constraints,
+    unpack,
+    variables_in,
+)
+from .structure import Player, check_structure
 
 # the Python backend's value formats, the JAX backend (the Python backend's class with JAX arrays,
 # see the developer notes) and the C backends: scalar instructions (``c``) and loop nests
@@ -67,7 +75,10 @@ class OptimizerMixin:
     Attributes:
         options (OptimizeOptions): the options used to generate the class.
         sizes (tuple[int, int, int]): numbers of primal variables, equality constraints and
-            inequality constraints.
+            inequality constraints (an ``n`` by ``n`` matrix inequality counts as ``n``).
+        inertia_desired (tuple[int, int] | None): the numbers of positive and negative
+            eigenvalues of the Newton matrix at a local solution, when they are not
+            ``(sizes[0], sizes[1] + sizes[2])``; for a min-max, see its class.
         output_names (tuple[str, ...]): names of the outputs, in order.
         backend (str): a value format of the Python backend (``"python"``, ``"python-sparse"``,
             ``"python-scipy"``), ``"jax"``, ``"c"`` or ``"c-blocks"``.
@@ -85,6 +96,7 @@ class OptimizerMixin:
 
     options: OptimizeOptions
     sizes: tuple[int, int, int]
+    inertia_desired: tuple[int, int] | None = None
     output_names: tuple[str, ...]
     backend: str
     problem: dict[str, dict[str, list[int]]]
@@ -335,6 +347,7 @@ def write_solver(
     options: OptimizeOptions,
     info: dict[str, Any],
     compiler: str | None = None,
+    typical: dict[str, np.ndarray] | None = None,
 ) -> None:
     """Write the code of a solver into a folder (:func:`write_code`), with ``solver.json``,
     which holds what :func:`load_solver` needs besides the code.
@@ -350,13 +363,14 @@ def write_solver(
         info (dict[str, Any]): plain data: ``sizes`` (numbers of primal variables, equality
             constraints and inequality constraints), ``problem`` (shapes of the variables and
             parameters, by group and name), ``output_names``, ``doc`` (the class's docstring),
-            for a min-max ``inertia_desired``, and for a min-max or an equilibrium ``blocks``
+            for a min-max or an optimization with matrix inequalities ``inertia_desired``, and for a min-max or an equilibrium ``blocks``
             (the sizes of the blocks of the Newton matrix).
         compiler (str | None): the C compiler, for the C backend; default ``"cc"``.
+        typical (dict[str, np.ndarray] | None): see :func:`write_code`.
     """
     write_code(
         code, backend, classname, folder, variant, options, info["sizes"],
-        info.get("inertia_desired"), compiler,
+        info.get("inertia_desired"), compiler, typical,
     )  # fmt: skip
     (folder / SOLVER_FILE).write_text(json.dumps(info, indent=1) + "\n")
 
@@ -429,7 +443,8 @@ def optimize(
     Output expressions may use, besides the variables and parameters, these variables, which the
     solver replaces by its own values at the last iterate (create them with ``tc.variable`` and the
     right shape): ``lambda1_``, ``lambda2_``, ... (duals of the inequality constraints, in order,
-    with their shapes), ``nu1_``, ``nu2_``, ... (duals of the equalities), ``u_`` (all primal
+    with their shapes), ``nu1_``, ``nu2_``, ... (duals of the equalities), ``Lambda1_``,
+    ``Lambda2_``, ... (dual matrices of the matrix inequalities), ``u_`` (all primal
     variables, packed), ``F_``, ``G_``, ``lambda_``, ``nu_`` (all inequalities, equalities and
     their duals, packed), ``mu_`` (barrier parameter), ``Hess_`` (Newton matrix), ``dHess_`` and
     ``lHess_`` (its LDL factors), ``Lf_u_`` and ``Lf_uu_`` (gradient and Hessian of the Lagrangian),
@@ -439,7 +454,9 @@ def optimize(
     Args:
         objective (Any): scalar expression to minimize.
         variables (Sequence[Expression]): the optimization variables.
-        constraints (Sequence[Expression]): constraints built with ``==``, ``>=`` and ``<=``.
+        constraints (Sequence[Expression]): constraints built with ``==``, ``>=`` and ``<=``,
+            and matrix inequalities built with ``matrix_ge`` and ``matrix_le`` (symmetric
+            matrices; a log-det barrier, not in TensCalc's solvers, needs ``skip_affine=True``).
         parameters (Sequence[Expression]): variables whose values are given before solving.
         outputs (Mapping[str, Any] | None): output expressions, by name.
         options (OptimizeOptions): solver options.
@@ -472,13 +489,18 @@ def optimize(
     output_expressions = list(outputs.values())
 
     parsed = parse_constraints(constraints)
+    check_structure(
+        {"variables": variables},
+        {"constraints": list(constraints)},
+        [Player(objective, ["variables"], ["constraints"])],
+    )
     G = pack_expressions(parsed.equalities)
     F = pack_expressions(parsed.inequalities)
 
     # pack the primal variables
-    expressions: list[Any] = [objective, G, F, output_expressions]
+    expressions: list[Any] = [objective, G, F, parsed.matrix_inequalities, output_expressions]
     u = pack_variables(variables, "u__", expressions)
-    objective, G, F, output_expressions = expressions
+    objective, G, F, matrix_inequalities, output_expressions = expressions
     code.declare_set(u, "_set_u")
     code.declare_copy(u, pack_expressions(variables), "_init_primal")
 
@@ -488,25 +510,32 @@ def optimize(
         "lambda__", parsed.inequalities, parsed.lambda_placeholders, code, output_expressions
     )
 
-    special = declare_ipm(code, u, objective, G, F, nu, lambda_, options)
+    special = declare_ipm(code, u, objective, G, F, nu, lambda_, options, matrix_inequalities)
     output_expressions = unscale_duals(
         output_expressions, [nu, lambda_], special["duals"], ["nu", "lambda"]
     )
     output_expressions = replace_placeholders(output_expressions, special)
     if output_expressions:
         code.declare_get(output_expressions, "_get_outputs")
+    nU, nG, nF, nM = (int(special[n]) for n in ("nU", "nG", "nF", "nM"))
     info = {
-        "sizes": [int(special["nU"]), int(special["nG"]), int(special["nF"])],
+        # the solver loop counts an n by n matrix inequality as n inequalities
+        "sizes": [nU, nG, nF + nM],
         "problem": describe(variables=variables, parameters=parameters),
         "output_names": list(outputs),
         "doc": (
             f"Solver generated by pytenscalc.optimize ({backend} backend): "
             f"{special['nU']} primal variables, {special['nG']} equality constraints, "
-            f"{special['nF']} inequality constraints. Parameters: "
+            f"{special['nF']} inequality constraints"
+            + (f", matrix inequalities of total size {nM}" if nM else "")
+            + ". Parameters: "
             f"{', '.join(p.name for p in parameters) or 'none'}; variables: "
             f"{', '.join(v.name for v in variables)}; outputs: {', '.join(outputs)}."
         ),
     }
+    if nM > 0:
+        # the inertia of the Newton matrix, which does not count the matrix inequalities
+        info["inertia_desired"] = [nU, nF + nG]
     write_solver(code, backend, classname, Path(folder), "optimize", options, info, compiler)
 
 
@@ -650,6 +679,65 @@ def replace_placeholders(outputs: list[Expression], special: dict[str, Any]) -> 
     return outputs
 
 
+def typical_inputs(
+    code: CSparse,
+    instance: Mapping[str, Any],
+    options: OptimizeOptions,
+    mu0: float = 1.0,
+    add_eye_to_hessian: float = ADD_EYE_DEFAULT,
+) -> dict[str, np.ndarray]:
+    """The values of the input variables of a solver's computations at the start of a solve from
+    a typical instance: the solver loop's initialization (:func:`~pytenscalc.solvers.ipm_solver.
+    ipm_solve`: the primal variables, the scaling, the barrier parameter, the duals and the
+    multiples of the identity), done with :func:`~pytenscalc.symbolic.evaluate.evaluate` on the
+    sources of its copies.
+
+    Args:
+        code (CSparse): the declarations of the solver.
+        instance (Mapping[str, Any]): values of the parameters and of the variables (the start),
+            by name.
+        options (OptimizeOptions): the options.
+        mu0 (float): the initial barrier parameter.
+        add_eye_to_hessian (float): the initial multiples of the identity.
+
+    Returns:
+        dict[str, np.ndarray]: the values, by the name of the variable.
+
+    Raises:
+        ValueError: when the instance lacks a value that the initialization needs.
+    """
+    from ..symbolic.evaluate import evaluate
+
+    values = {name: np.asarray(v, dtype=float) for name, v in instance.items()}
+    copies = {c.name: c for c in code.copies}
+    sets = {d.name: d.variable for d in code.sets}
+
+    def copy(name: str) -> None:
+        if name not in copies:
+            return
+        declaration = copies[name]
+        try:
+            results = evaluate(declaration.sources, values)
+        except KeyError as error:
+            raise ValueError(f"the typical instance has no value for {error}") from None
+        for destination, result in zip(declaration.destinations, results):
+            values[destination.name] = np.asarray(result, dtype=float).reshape(destination.shape)
+
+    copy("_init_primal")
+    if options.scale_cost:
+        copy("_scale_cost")
+    if "_set_mu" in sets:
+        values[sets["_set_mu"].name] = np.asarray(mu0)
+    if options.scale_inequalities:
+        copy("_scale_inequalities")
+    copy("_init_dual_inequalities")
+    copy("_init_dual_equalities")
+    for name in ("_set_add_eye_u", "_set_add_eye_d", "_set_add_eye_eq"):
+        if name in sets:
+            values[sets[name].name] = np.asarray(add_eye_to_hessian)
+    return values
+
+
 def write_code(
     code: CSparse,
     backend: str,
@@ -660,6 +748,7 @@ def write_code(
     sizes: tuple[int, int, int] | list[int],
     inertia_desired: tuple[int, int] | list[int] | None = None,
     compiler: str | None = None,
+    typical: dict[str, np.ndarray] | None = None,
 ) -> None:
     """Generate the code of the computations into a folder, without loading it; on the C
     backend, with the solver loop in C (:mod:`pytenscalc.solvers.ipm_solver_c`), compiled.
@@ -674,8 +763,12 @@ def write_code(
         options (OptimizeOptions): the options.
         sizes (tuple[int, int, int] | list[int]): numbers of primal variables, equality
             constraints and inequality constraints.
-        inertia_desired (tuple[int, int] | list[int] | None): for a min-max, the desired inertia.
+        inertia_desired (tuple[int, int] | list[int] | None): for a min-max, or an optimization
+            with matrix inequalities, the desired inertia.
         compiler (str | None): the C compiler, for the C backend; default ``"cc"``.
+        typical (dict[str, np.ndarray] | None): on the backend ``c``, the values of the input
+            variables at a typical instance (:func:`typical_inputs`), from which the pivot orders
+            of the LU factorizations come; default random values.
     """
     folder.mkdir(parents=True, exist_ok=True)
     if backend in VALUE_FORMATS or backend == "jax":
@@ -689,6 +782,7 @@ def write_code(
         classname,
         folder,
         compiler or C_COMPILER,
+        flags=None if options.c_flags is None else tuple(options.c_flags),
         extra_source=loop,
         extra_header=prototype,
         extra_flags=verbose_flags(classname, options),
@@ -697,6 +791,7 @@ def write_code(
         min_instructions_for_loop=options.c_min_instructions_for_loop,
         blocks=backend == "c-blocks",
         ldl_ordering=options.c_ldl_ordering,
+        typical_inputs=typical,
     )
 
 

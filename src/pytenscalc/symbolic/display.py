@@ -23,7 +23,9 @@ def to_string(expression: Expression, max_depth: int = 5) -> str:
     kind = expression.kind
     shape = _shape_string(expression.shape)
     if kind == "variable":
-        return f"{expression.parameters}{shape}"
+        return f"{expression.name}{shape}" + (
+            "" if expression.structure is None else f" (structure {expression.structure.shape})"
+        )
     if kind in ("zeros", "ones", "eye"):
         return f"{kind}({shape})"
     if kind == "constant":

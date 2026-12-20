@@ -1,0 +1,43 @@
+# Builds pedigrees and pytenscalc and uploads them to PyPI by trusted publishing (no token: PyPI
+# trusts this workflow of HespanhaPublic/pyTensCalc, in the environment "pypi"). Started by pushing
+# a tag v<version>, e.g. git tag v0.0.1 && git push origin v0.0.1, or by hand:
+# gh workflow run publish.yml. A version already on PyPI is skipped, so a release that changes only
+# one of the two packages uploads only that one.
+name: publish
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+      - name: Build
+        run: |
+          uv build --package pedigrees -o dist
+          uv build --package pytenscalc -o dist
+      - name: Check
+        run: uvx twine check dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true

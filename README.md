@@ -27,8 +27,7 @@ ms (a quadcopter MPC over 500 steps) on the minimizations, 19 ms with `"c-blocks
 Three kinds of problems are supported:
 
 - **minimization** with equality and inequality constraints (`optimize`);
-- **Nash equilibria** of games between several players, each minimizing its own cost
-  (`equilibrium`);
+- **Nash equilibria** of games between two players, each minimizing its own cost (`equilibrium`);
 - **min-max problems** (`minmax`), including nonconvex-nonconcave ones.
 
 ```python
@@ -73,7 +72,7 @@ loads it without generating or compiling it again; `cache=False` turns this off.
 | Backend           | What it generates                                                                                                                                                                                                                                            | Use it for                                                |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
 | `"c"`             | scalarized C: one instruction per structural nonzero, the sparse LDL and LU factorizations unrolled, runs of similar instructions written as loops, the solver loop in C too (a solve is one call); no library dependencies, compiled with the system's `cc` | repeated solves: the fastest solves, builds in seconds    |
-| `"c-blocks"`      | experimental: C with one loop nest per block of each sparse tensor, so the code does not grow with the sizes (outside the factorizations)                                                                                                                    | problems whose scalarized C would be too large to compile |
+| `"c-blocks"`      | C with one loop nest per block of each sparse tensor, so the code does not grow with the sizes (outside the factorizations)                                                                                                                                  | problems whose scalarized C would be too large to compile |
 | `"python-sparse"` | numpy on the vectors of structural nonzeros, LDL by QDLDL                                                                                                                                                                                                    | sparse problems without a C compiler                      |
 | `"python-scipy"`  | SciPy sparse matrices, whole-matrix operations, no scalarization                                                                                                                                                                                             | quick builds, and problems too large to scalarize         |
 | `"python"`        | dense numpy                                                                                                                                                                                                                                                  | small dense problems, debugging                           |
@@ -89,9 +88,11 @@ longer than CVXPY's and than CasADi's interpreted solver's (details in
 ## Installation
 
 pyTensCalc needs Python 3.12 or later, and a C compiler (`cc`) for the C backends. With
-[uv](https://docs.astral.sh/uv/), from the repository's root:
+[uv](https://docs.astral.sh/uv/), after cloning the repository:
 
 ```sh
+git clone https://github.com/HespanhaPublic/pyTensCalc.git
+cd pyTensCalc
 uv sync
 uv run python -m pytest
 ```
@@ -119,20 +120,22 @@ What differs:
   numpy has the concept (TensCalc's names are kept for its own, such as `tprod` and `ldl`).
 - **No global table.** Expressions are immutable nodes compared by a structural hash, instead of
   TensCalc's global table of `Tcalculus` objects.
-- **New backends.** `python-sparse`, `python-scipy`, `jax` (with batches of problems) and the
-  experimental `c-blocks` have no counterpart in TensCalc, whose code generators write MATLAB code
-  (`class2optimizeCS`) or scalarized C (`cmex2optimizeCS`).
+- **New backends.** `python-sparse`, `python-scipy`, `jax` (with batches of problems) and `c-blocks`
+  have no counterpart in TensCalc, whose code generators write MATLAB code (`class2optimizeCS`) or
+  scalarized C (`cmex2optimizeCS`).
 - **The C solver.** The whole solver loop is generated in C and called through ctypes, with no MEX
-  gateway; it solves 1.5 to 3.1 times faster than TensCalc's C solver on the benchmark problems, and
-  builds 4.4 to 39 times faster.
+  gateway; it solves 1.5 to 2.7 times faster than TensCalc's C solver on three benchmark problems,
+  about as fast on the dense one, and builds 4.8 to 39 times faster.
 - **A cache of solvers by default**, keyed by the problem's structure (package
   `packages/pedigrees`), instead of FunParTools' pedigrees, which TensCalc uses only on request.
+- **Matrix inequalities.** `tc.optimize` accepts `matrix_ge` and `matrix_le` (semidefinite
+  constraints), through a log-det barrier in primal-dual form; TensCalc's solvers refuse them.
 - **Fixes.** Errors found in TensCalc are fixed in pyTensCalc and listed in the guide for TensCalc
   users ([docs/tenscalc-users.rst](docs/tenscalc-users.rst)); for example, the C backend's LU
   perturbs tiny pivots, where TensCalc's equilibrium solver could stop on a singular Newton matrix.
-- **Not ported:** TensCalc's applications (`Tmpc`, `Tmpcmhe`, the `ts*` time-series tools), the
-  solver `ipmPD_CS` (small Newton matrix, Mehrotra steps, sensitivities), MEX and Simulink gateways,
-  and UMFPACK factorizations.
+- **Not ported:** TensCalc's applications (`Tmpc`, `Tmpcmhe`, the `ts*` time-series tools), the rest
+  of the solver `ipmPD_CS` (small Newton matrix, sensitivities; its affine step is ported), MEX and
+  Simulink gateways, and UMFPACK factorizations.
 
 The documentation has a guide for TensCalc users
 ([docs/tenscalc-users.rst](docs/tenscalc-users.rst)) and the differences from the published

@@ -92,6 +92,14 @@ def generate_python_with_data(
         lines = [
             f"    def {declaration.name}(self, value: Any) -> None:",
             f'        """Set {variable.name}, shape {variable.shape}."""',
+        ]
+        if variable.structure is not None:
+            # the free entries, given as themselves or as the structured matrix
+            lines.append(
+                f"        value = structured_value({variable.name!r}, value, "
+                f"Structure({variable.structure.shape!r}, {variable.structure.pattern!r}))"
+            )
+        lines += [
             f"        value = {writer.convert('value')}",
             f"        if value.shape != {variable.shape!r}:",
             (
@@ -142,6 +150,8 @@ def generate_python_with_data(
         "import numpy as np",
         "",
         "from pytenscalc.codegen.backends.python import runtime",
+        "from pytenscalc.symbolic.node import Structure",
+        "from pytenscalc.symbolic.structured import structured_value",
         "from pytenscalc.symbolic.affine import AffineBlock  # in the parameters of runtime.Node",
         *writer.imports,
         "",

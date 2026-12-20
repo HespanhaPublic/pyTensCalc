@@ -1,5 +1,5 @@
 """Symbolic part of the interior-point method for Nash equilibria with latent variables (port of
-``ipmPDeqlat_CS.m``, path ``smallerNewtonMatrix=false``, ``skipAffine=true``).
+``ipmPDeqlat_CS.m``, path ``smallerNewtonMatrix=false``).
 
 Player 1 minimizes ``f(u, d, x)`` over ``u`` and ``x``, subject to ``Gu = 0``, ``Fu >= 0`` and
 ``H = 0``; player 2 minimizes ``g(u, d, x)`` over ``d`` and ``x``, subject to ``Gd = 0``,
@@ -26,7 +26,13 @@ and the direction refined (``lu_pivot_threshold``, ``lu_refinement_steps``,
 loop computes it (``_compute_direction``) and, while its residual relative to the right-hand side
 (``_get_relative_direction_error``) is above ``lu_refinement_tolerance``, refines it
 (``_refine_direction``), at most ``lu_refinement_steps`` times. The update of ``lambda`` is
-additive.
+additive. With ``skip_affine=False``, an affine direction (the same system with ``mu = 0``) comes
+first: the solver loop sets ``mu`` from the gap it would reach, and the last block of the
+right-hand side of the combined direction subtracts Mehrotra's correction
+``(F_z dz_a) dlambda_a / lambda``.
+
+A zero-sum game (``g = -f``) is solved faster by :func:`~pytenscalc.solvers.minmax.minmax`, whose
+Newton matrix is symmetric; :func:`~pytenscalc.solvers.equilibrium.equilibrium` warns for one.
 """
 
 from __future__ import annotations
@@ -42,6 +48,7 @@ from ..symbolic.linalg import ldl, lu, mldivide
 from ..symbolic.node import Expression
 from ..symbolic.shaping import concatenate, diag, repmat, reshape
 from ..symbolic.substitute import substitute_all
+from .ipm_build import declare_affine_gets
 from .options import EquilibriumOptions
 
 
@@ -100,7 +107,6 @@ def declare_equilibrium(
     nFu, nFd = Fu.size, Fd.size
     nG, nF = nGu + nGd + nH, nFu + nFd
     out: dict[str, Any] = {}
-
     if nF > 0:
         # read before the scaling and the dual start, which divide by the inequalities
         code.declare_get(tensor_min(_stack([Fu, Fd])), "_get_min_inequality_unscaled")
@@ -272,13 +278,39 @@ def declare_equilibrium(
         pieces.append(-G)
     if nF > 0:
         pieces.append(-F + mu_ones / lambda_)
-    right = _stack(pieces)
+    jacobian = newton_matrix
+
+    def right_side(blocks: list[Expression]) -> Expression:
+        # the right-hand side of the system that is factored (of the normal equations with LDL)
+        stacked = _stack(blocks)
+        return jacobian.T @ stacked if options.use_ldl else stacked
+
     if options.use_ldl:
-        right = newton_matrix.T @ right
-        newton_matrix = newton_matrix.T @ newton_matrix
+        newton_matrix = jacobian.T @ jacobian
         factor = ldl(newton_matrix)
     else:
         factor = lu(newton_matrix, options.lu_pivot_threshold, options.stage_lu_pivot_threshold)
+    if nF > 0 and not options.skip_affine:
+        # affine direction: the Newton direction with mu = 0 (ipmPDeqlat_CS.m)
+        dx_affine = mldivide(factor, right_side(pieces[:-1] + [-F]))
+        dz_affine = dx_affine[:nZ]
+        dlambda_affine = dx_affine[nZ + nNu :]
+        replacements = [
+            (u, u + alpha_primal * dz_affine[:nU]),
+            (d, d + alpha_primal * dz_affine[nU : nU + nD]),
+        ]
+        if nX > 0:
+            replacements.append((x, x + alpha_primal * dz_affine[nU + nD :]))
+        declare_affine_gets(
+            code,
+            [clp(F, F_z @ dz_affine), clp(lambda_, dlambda_affine)],
+            substitute_all(F, replacements),
+            lambda_ + alpha_dual_ineq * dlambda_affine,
+            gap,
+        )
+        # Mehrotra's correction: the product of the affine changes of F and lambda
+        pieces[-1] = pieces[-1] - (F_z @ dz_affine) * dlambda_affine / lambda_
+    right = right_side(pieces)
     # the direction is a variable, so that the solver's loop decides when to refine it
     dx = variable("dx__", newton_matrix.shape[0])
     code.declare_copy(dx, mldivide(factor, right), "_compute_direction")

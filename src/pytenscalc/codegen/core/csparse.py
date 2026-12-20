@@ -24,6 +24,7 @@ from typing import Any
 
 from ...symbolic.constructors import as_expression
 from ...symbolic.node import Expression, ExpressionKey
+from ...symbolic.slices import sink_slices
 
 
 @dataclass
@@ -100,16 +101,21 @@ class CSparse:
         sets (list[SetDeclaration]): declared sets.
         gets (list[GetDeclaration]): declared gets.
         copies (list[CopyDeclaration]): declared copies.
+        sink_slices (bool): rewrite entry-by-entry functions of overlapping slices of one tensor
+            as slices of one function (:func:`~pytenscalc.symbolic.slices.sink_slices`) when the
+            graph is built.
     """
 
     sets: list[SetDeclaration]
     gets: list[GetDeclaration]
     copies: list[CopyDeclaration]
+    sink_slices: bool
 
     def __init__(self) -> None:
         self.sets = []
         self.gets = []
         self.copies = []
+        self.sink_slices = True
 
     def _check_name(self, name: str) -> None:
         if not name.isidentifier():
@@ -191,6 +197,8 @@ class CSparse:
         candidates += [v for d in self.copies for v in d.destinations]
         for variable in candidates:
             previous = variables.setdefault(variable.name, variable)
+            if previous.structure != variable.structure:
+                raise ValueError(f"variable {variable.name} is declared with two structures")
             if previous.shape != variable.shape:
                 raise ValueError(
                     f"variable {variable.name} is set or copied with shapes "
@@ -208,8 +216,9 @@ class CSparse:
         Returns:
             Graph: the graph.
         """
-        roots = [e for d in self.gets for e in d.expressions]
-        roots += [e for d in self.copies for e in d.sources]
+        declared = [e for d in self.gets for e in d.expressions]
+        declared += [e for d in self.copies for e in d.sources]
+        roots = sink_slices(declared)[0] if self.sink_slices else declared
         nodes: list[Expression] = []
         index: dict[ExpressionKey, int] = {}
         operands: list[list[int]] = []
@@ -227,6 +236,9 @@ class CSparse:
                 else:
                     stack.append((node, True))
                     stack.extend((op, False) for op in reversed(node.operands))
+        # the declared expressions find the nodes that replace them
+        for expression, root in zip(declared, roots):
+            index.setdefault(expression.key, index[root.key])
 
         input_names = {v.name: v for v in self.input_variables()}
         inputs: list[frozenset[str]] = []
@@ -237,6 +249,10 @@ class CSparse:
                     raise ValueError(f"variable {node.name} is used but never set or copied into")
                 if declared.shape != node.shape:
                     raise ValueError(f"variable {node.name} is set or copied with another shape")
+                if declared.structure != node.structure:
+                    raise ValueError(
+                        f"variable {node.name} is used and set with different structures"
+                    )
                 inputs.append(frozenset({node.name}))
             else:
                 inputs.append(frozenset().union(*(inputs[i] for i in operands[k])))

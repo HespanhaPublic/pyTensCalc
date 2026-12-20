@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from helpers import check_gradient
 
 import pytenscalc as tc
-from helpers import check_gradient
 
 rng = np.random.default_rng(1)
 VA = rng.normal(size=(4, 3))

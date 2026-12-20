@@ -39,7 +39,13 @@ from .optimize import (
     write_solver,
 )
 from .options import MinmaxOptions
-from .problem import pack_expressions, pack_variables, parse_constraints
+from .problem import (
+    pack_expressions,
+    pack_variables,
+    parse_constraints,
+    refuse_matrix_inequalities,
+)
+from .structure import Player, check_structure
 
 
 class MinmaxMixin(OptimizerMixin):
@@ -122,6 +128,12 @@ def minmax(
 
     parsed_min = parse_constraints(min_constraints, prefix="minimizer")
     parsed_max = parse_constraints(max_constraints, prefix="maximizer")
+    refuse_matrix_inequalities(parsed_min, parsed_max, solver="minmax")
+    check_structure(
+        {"min_variables": min_variables, "max_variables": max_variables},
+        {"min_constraints": list(min_constraints), "max_constraints": list(max_constraints)},
+        [Player(f, ["min_variables", "max_variables"], ["min_constraints", "max_constraints"])],
+    )
     Gu = pack_expressions(parsed_min.equalities)
     Fu = pack_expressions(parsed_min.inequalities)
     Gd = pack_expressions(parsed_max.equalities)

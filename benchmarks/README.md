@@ -115,6 +115,33 @@ problems: IPOPT matches `c`'s cost on `mpc_unicycle_200` (29 times `c`'s solve) 
 another local minimum; Uno is not run on the quadcopter problems (182 s per solve at its iteration
 limit in an earlier run).
 
+### How large can `c-blocks` go?
+
+`limits_c_blocks.py` (December 19, 2026) ran the MPC problems at 10 and 100 times the examples'
+horizons and `l1l2` at N = 10000 and 100000 on `c-blocks`, and on `c` at 10 times, each within 30
+minutes. `c-blocks` built every size and solved all but `mpcmhe_unicycle` (below); no limit of the
+backend was reached. Unknowns / equalities / inequalities, build, solve and time per Newton step:
+
+| Problem                     |                 Sizes |    Steps | Build `c-blocks` / `c` | Solve `c-blocks` / `c` (ms) | Per step `c-blocks` (ms) |
+| --------------------------- | --------------------: | -------: | ---------------------: | --------------------------: | -----------------------: |
+| `l1l2_10000`                |     49996 / 0 / 39996 |       38 |        12.9 s / 1130 s |                   125 / 270 |                     3.28 |
+| `l1l2_100000`               |   499996 / 0 / 399996 |       17 |              133 s / - |                     738 / - |                     43.4 |
+| `mpc_dcmotor_300`           |      899 / 600 / 1794 |       15 |          2.1 s / 5.2 s |                 1.40 / 1.52 |                    0.093 |
+| `mpc_dcmotor_3000`          |   8999 / 6000 / 17994 |       16 |              4.0 s / - |                    11.1 / - |                    0.694 |
+| `mpc_quadcopter_1000`       |    7000 / 4006 / 3000 | 102 / 76 |         8.8 s / 42.6 s |                  49.0 / 228 |                    0.480 |
+| `mpc_quadcopter_10000`      | 70000 / 40006 / 30000 |      103 |             39.1 s / - |                     939 / - |                     9.11 |
+| `mpcmhe_dcmotor_600_400`    |    3602 / 2000 / 3200 |       11 |         4.1 s / 33.2 s |                 4.39 / 3.53 |                    0.399 |
+| `mpcmhe_dcmotor_6000_4000`  | 36002 / 20000 / 32000 |        9 |             17.7 s / - |                    50.9 / - |                     5.65 |
+| `mpcmhe_unicycle_800_300`   |    8505 / 5500 / 1900 |     500* |             23.4 s / - |                     802 / - |                     1.61 |
+| `mpcmhe_unicycle_8000_3000` | 85005 / 55000 / 19000 |     500* |              137 s / - |                   13908 / - |                     27.8 |
+
+The steps of `mpc_quadcopter_1000` are those of `c-blocks` / `c` (other paths, from rounding).
+`mpcmhe_unicycle` (\*) stops at the limit of 500 Newton steps at these horizons, as it already does
+at five times the example's (T = 400, L = 150), a property of the problem, not of the backend; its
+times per Newton step still hold. The build of `c-blocks` grows from seconds to about 2 minutes and
+its peak memory to 3.9 GB (`l1l2_100000`); `c`'s build of `l1l2_10000` took 19 minutes and 18 GB,
+which makes it the limit of `c`, not of `c-blocks`.
+
 ## Files
 
 - `bench_pytenscalc.py`: builds and times each problem on pytenscalc's backends (`python`,
@@ -191,6 +218,14 @@ limit in an earlier run).
 
   ```sh
   uv run python benchmarks/census_patterns.py OUTPUT_FOLDER [--quick]
+  ```
+
+- `limits_c_blocks.py`: how large a problem `c-blocks` can solve (the MPC problems at 10 and 100
+  times the examples' horizons, `l1l2` at N = 10000 and 100000), each size in a process of its own
+  with a time limit:
+
+  ```sh
+  uv run python benchmarks/limits_c_blocks.py [--limit SECONDS] [--only NAME ...]
   ```
 
 - `compare_c_blocks.py`: the backends `c` and `c-blocks` (loop nests over blocks) on the benchmarks:

@@ -99,6 +99,25 @@ def test_gradient_linear_algebra(factorize, build) -> None:
     check_gradient(build(factorize(SPD)), S, VALUES, tolerance=1e-5)
 
 
+# nonsymmetric: ldl and lu_sym factor tril(A) + tril(A, -1)', which their derivatives must follow
+NONSYMMETRIC = SPD + 0.5 * S
+
+
+@pytest.mark.parametrize("factorize", [tc.ldl, tc.lu_sym])
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda F: tc.logdet(F),
+        lambda F: tc.det(F),
+        lambda F: tc.traceinv(F),
+        lambda F: tc.inv(F),
+        lambda F: tc.mldivide(F, x),
+    ],
+)
+def test_gradient_lower_triangle_factorizations(factorize, build) -> None:
+    check_gradient(build(factorize(NONSYMMETRIC)), S, VALUES, tolerance=1e-5)
+
+
 def test_gradient_mldivide_matrix_rhs() -> None:
     M = SPD + tc.tprod(x, (1,), x, (2,))
     check_gradient(tc.mldivide(tc.lu(M), tc.tprod(x, (1,), x, (2,))), x, VALUES, tolerance=1e-5)

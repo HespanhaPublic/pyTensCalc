@@ -67,6 +67,14 @@ OPTIMIZE_CASES = {
         "constraints": [x >= 0],
         "options": tc.OptimizeOptions(verbose_level=0, add_eye_to_hessian=False),
     },
+    "box_affine": {
+        "constraints": [x >= 0, x <= 0.05],
+        "options": tc.OptimizeOptions(verbose_level=0, skip_affine=False),
+    },
+    "equalities_and_box_affine": {
+        "constraints": [C @ x == 0.05, x >= 0],
+        "options": tc.OptimizeOptions(verbose_level=0, skip_affine=False, delta=2),
+    },
 }
 
 
@@ -95,8 +103,9 @@ def test_optimize_nonconvex_loops_agree(use_inertia, tmp_path):
     _compare(solver_class, {"z": [-1.2, 1.0]}, max_iter=200, add_eye=(1e-3, 1e-6))
 
 
+@pytest.mark.parametrize("skip_affine", [True, False])
 @pytest.mark.parametrize("adjust", [False, True])
-def test_equilibrium_loops_agree(adjust, tmp_path):
+def test_equilibrium_loops_agree(adjust, skip_affine, tmp_path):
     rows, columns = 8, 5
     M0 = RNG.random((rows, columns))
     M = tc.variable("M", rows, columns)
@@ -104,8 +113,9 @@ def test_equilibrium_loops_agree(adjust, tmp_path):
     d = tc.variable("d", columns)
     cost = u @ M @ d
     options = tc.EquilibriumOptions(
-        verbose_level=0, add_eye_to_hessian=adjust, adjust_add_eye_to_hessian=adjust
-    )
+        verbose_level=0, add_eye_to_hessian=adjust, adjust_add_eye_to_hessian=adjust,
+        skip_affine=skip_affine,
+    )  # fmt: skip
     solver_class = tc.equilibrium(
         objective1=cost, objective2=-cost, variables1=[u], variables2=[d],
         constraints1=[tc.sum(u) == 1, u >= 0], constraints2=[tc.sum(d) == 1, d >= 0],
@@ -117,7 +127,8 @@ def test_equilibrium_loops_agree(adjust, tmp_path):
     _compare(solver_class, data, max_iter=4)
 
 
-def test_minmax_loops_agree(tmp_path):
+@pytest.mark.parametrize("skip_affine", [True, False])
+def test_minmax_loops_agree(skip_affine, tmp_path):
     u = tc.variable("u")
     d = tc.variable("d")
     w = tc.variable("w")
@@ -126,7 +137,8 @@ def test_minmax_loops_agree(tmp_path):
         objective, [u], [d, w], [u > -2, u < 2], [d > -1, d < 1, w == u + d],
         outputs={"u": u, "d": d, "J": objective},
         options=tc.MinmaxOptions(
-            verbose_level=0, adjust_add_eye_to_hessian=True, scale_inequalities=False
+            verbose_level=0, adjust_add_eye_to_hessian=True, scale_inequalities=False,
+            skip_affine=skip_affine,
         ),
         backend="c", classname="loop_minmax", folder=tmp_path,
     )  # fmt: skip
@@ -223,3 +235,66 @@ def test_loop_argument(tmp_path):
     )()
     with pytest.raises(ValueError, match="needs the C backend"):
         python_solver.solve(loop="c")
+
+
+@pytest.mark.parametrize("flags", [("-O0",), ("-O3",), ("-Os",)])
+def test_compiler_flags(flags, tmp_path):
+    """The option ``c_flags`` sets the compiler's optimization flags of the library (recorded in
+    ``<classname>.json``); the solution is the default build's."""
+    import json
+
+    solutions = []
+    for options_flags, folder in ((None, tmp_path / "default"), (flags, tmp_path / "flags")):
+        options = tc.OptimizeOptions(verbose_level=0, c_flags=options_flags)
+        Solver = tc.optimize(
+            objective=J,
+            variables=[x],
+            constraints=[x >= 0],
+            parameters=[A, b],
+            outputs={"x": x},
+            options=options,
+            backend="c",
+            classname="compiler_flags",
+            folder=folder,
+        )
+        recorded = json.loads((folder / "compiler_flags.json").read_text())["build"]["flags"]
+        assert recorded[: len(options_flags or ("-O1",))] == list(options_flags or ("-O1",))
+        solver = Solver()
+        solver.set(A=A0, b=b0, x=np.ones(n))
+        result = solver.solve(mu0=1.0, max_iter=50)
+        assert result.status == tc.Status.SUCCESS
+        solutions.append(np.asarray(solver.get_outputs()["x"]))
+    np.testing.assert_allclose(solutions[1], solutions[0], atol=1e-12)
+
+
+def test_iteration_times(tmp_path):
+    """Compiled with ``-D<PREFIX>_ITERATION_TIMES``, the C loop records the start, the start of
+    each iteration and the end of the last solve (``ipm_solver_c.iteration_times``); without it,
+    the library has no such function."""
+    from pytenscalc.solvers.ipm_solver_c import iteration_times
+
+    solvers = {}
+    for timed in (True, False):
+        flags = ("-O1", "-DITERATION_TIMED_ITERATION_TIMES") if timed else None
+        Solver = tc.optimize(
+            objective=J,
+            variables=[x],
+            constraints=[x >= 0],
+            parameters=[A, b],
+            outputs={"x": x},
+            options=tc.OptimizeOptions(verbose_level=0, c_flags=flags),
+            backend="c",
+            classname="iteration_timed",
+            folder=tmp_path / str(timed),
+        )
+        solvers[timed] = Solver()
+        solvers[timed].set(A=A0, b=b0, x=np.ones(n))
+    for _ in range(2):  # the times are those of the last solve
+        result = solvers[True].solve(mu0=1.0, max_iter=50)
+        times = iteration_times(solvers[True])
+        # the start, the start of each iteration (the last one tests the exit conditions), the end
+        assert len(times) == result.iterations + 3
+        assert all(np.diff(times) >= 0)
+        assert times[-1] - times[0] <= result.time
+    with pytest.raises(AttributeError):
+        iteration_times(solvers[False])

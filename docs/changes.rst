@@ -47,11 +47,10 @@ Solve speed
    takes 3.7 instead of 17.3 s and the C source is 0.62 instead of 3.11 MB (the same at every
    horizon), with the same Newton steps; the solves take 1.04 to 1.16 times as long. On ``c``, the
    option means minimum degree.
-3. **Compiled with** ``-O1``. The generated C code is compiled with ``-O1``, or ``-O0`` above a
-   million operands. TensCalc's default is ``-O0`` (option ``compilerOptimization``). ``-O1`` solves
-   1.6 to 1.8 times faster than ``-O0``, but builds take 5 to 9 times longer (152 against 28 s on
-   ``l1l2_1000``, before the loops in long instructions of item 1 under Build time). Option
-   ``c_max_operands_for_o1``.
+3. **Compiled with** ``-O1``. The generated C code is compiled with ``-O1``, or ``-O0`` above 3
+   million operands. TensCalc's default is ``-O0`` (option ``compilerOptimization``). Up to 2.8
+   million operands, ``-O1`` solves 1.6 to 3.8 times faster than ``-O0``, and builds take 1.2 to 2.6
+   times longer (129 s at most). Option ``c_max_operands_for_o1``.
 4. **Loops inside long instructions, and** ``memcpy`` **for copies.** The terms of a long sum and
    the entries of the sets, gets and copies are written as loops, or ``memcpy`` when contiguous.
    TensCalc writes one line per term, cut every 100 terms, and one line per entry. On
@@ -139,7 +138,8 @@ Robustness
    time so that the refinement costs nothing when no pivot was perturbed. On the closed loop of
    ``mpcmhe_dcmotor``: the same Newton steps as TensCalc in all 460 solves, median 0.155 ms against
    TensCalc's 0.35 ms (the whole solver, not this change alone). The default of the equilibrium
-   solver (options ``lu_pivot_threshold``, ``lu_refinement_steps``, ``lu_refinement_tolerance``).
+   solver (options ``lu_pivot_threshold``, ``lu_refinement_steps``, ``lu_refinement_tolerance``); on
+   ``c-blocks``, the guard of the stage LU (``stage_lu_pivot_threshold``) is off by default.
 2. **Inertia from the LDL's diagonal.** The min-max solver counts the signs of the LDL's pivots to
    check the inertia of the Newton matrix. TensCalc's MATLAB backend takes the diagonal of MATLAB's
    ``ldl``, ignoring its 2 by 2 blocks, so the counts are wrong: on case 5.5 of ``minmaxTest`` it
@@ -206,7 +206,6 @@ Where pyTensCalc is slower, larger or does less than TensCalc:
   its first solve compiles for 0.7 to 7.9 s. Not timed on a GPU, its target.
 - ``c-blocks``. Its state is 1.3 to 2.1 times larger than ``c``'s, and it solves ``sls_box_400_32``
   slightly slower than TensCalc's C code (0.66 against 0.62 ms).
-- **Not ported.** Mehrotra's correction (``skip_affine=False``), which may save Newton steps; the
-  smaller Newton matrix; the sensitivity outputs; UMFPACK's atomic factorizations; the typical values
-  that guide the orderings; the MATLAB, cmex and Simulink targets. The full list is in
+- **Not ported.** The smaller Newton matrix; the sensitivity outputs; UMFPACK's atomic factorizations; the typical values
+  that guide the orderings (``tc.equilibrium``'s ``typical_instance`` sets the pivot order of its LU on ``"c"`` instead); the MATLAB, cmex and Simulink targets. The full list is in
   :doc:`tenscalc-users`.

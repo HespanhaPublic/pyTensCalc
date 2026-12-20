@@ -37,7 +37,7 @@ import os
 import re
 import subprocess
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -45,6 +45,8 @@ from typing import Any
 import numpy as np
 
 from ....symbolic.componentwise import function
+from ....symbolic.node import Structure
+from ....symbolic.structured import structured_value
 from ...core.csparse import CSparse
 from ...core.factorizations import FactorSparsity
 from ...core.scalar_groups import ScalarGroups, memory_slots, scalar_groups
@@ -60,10 +62,11 @@ from ...core.scalarize import InstructionTable
 # 2000; solves 0-5% slower at -O0, the same at -O1)
 MAX_OPERANDS_PER_FUNCTION: int = 300
 
-# above this number of operands, compile with -O0, which builds 5-9 times faster; -O1 code runs
-# 1.6-1.8 times faster (with noinline parts of 300 operands, -O1 built l1l2_1000, 720,000 operands,
-# in 152 s, against 28 s with -O0)
-MAX_OPERANDS_FOR_O1: int = 1_000_000
+# above this number of operands, compile with -O0, which builds faster; up to 2.8 million operands,
+# -O1 built 1.2-2.6 times slower (129 s at most, on mpc_quadcopter_1000) and solved 1.6-3.8 times
+# faster (l1l2_1000 and 3000, mpc_quadcopter_1000, mpcmhe_dcmotor_600_400, the TensCalc paper's
+# MPC-MHE at N = 398 and 1000); l1l2_10000 (about 8 million) already takes 19 minutes with -O0
+MAX_OPERANDS_FOR_O1: int = 3_000_000
 
 # default of the argument min_instructions_for_loop of compile_c (and of the solvers' option
 # c_min_instructions_for_loop): runs of at least this number of consecutive instructions of a
@@ -762,6 +765,7 @@ def generate_c(
     max_operands_per_function: int = MAX_OPERANDS_PER_FUNCTION,
     min_instructions_for_loop: int = MIN_INSTRUCTIONS_FOR_LOOP,
     ldl_ordering: str = "minimum_degree",
+    typical_inputs: Mapping[str, Any] | None = None,
 ) -> CCode:
     """C source and header of a computation.
 
@@ -788,13 +792,16 @@ def generate_c(
             (SuperLU's), ``"grouped"`` (:func:`~pytenscalc.codegen.core.orderings.
             grouped_ordering`, whose factors repeat stage by stage) or ``"stages"`` (on this
             backend, the same as ``"minimum_degree"``; ``c-blocks`` factors on stages).
+        typical_inputs (Mapping[str, Any] | None): values of the input variables at a typical
+            instance, from which the pivot orders of the LU factorizations come
+            (:func:`~pytenscalc.codegen.core.scalarize.scalarize`); default random values.
 
     Returns:
         CCode: the source, the header, and the instructions and groups.
     """
     if not prefix.isidentifier() or not prefix.isascii():
         raise ValueError(f"the prefix must be a C identifier (not {prefix!r})")
-    groups = scalar_groups(code, ldl_ordering)
+    groups = scalar_groups(code, ldl_ordering, typical_inputs)
     slot, count = memory_slots(groups)
     group_count = len(groups.groups)
     state = f"{prefix}_state"
@@ -999,6 +1006,7 @@ def build_c(
     min_instructions_for_loop: int = MIN_INSTRUCTIONS_FOR_LOOP,
     blocks: bool = False,
     ldl_ordering: str = "stages",
+    typical_inputs: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate the C code of a computation and compile it, without loading it.
 
@@ -1024,6 +1032,8 @@ def build_c(
         blocks (bool): see :func:`compile_c`.
         ldl_ordering (str): see :func:`generate_c` and
             :func:`~pytenscalc.codegen.backends.c.c_blocks.generate_c_blocks`.
+        typical_inputs (Mapping[str, Any] | None): see :func:`generate_c` (ignored with
+            ``blocks``, whose LU on stages pivots by its own thresholds).
 
     Returns:
         dict[str, Any]: the contents of ``<classname>.json``.
@@ -1042,6 +1052,7 @@ def build_c(
         max_operands_per_function,
         min_instructions_for_loop,
         ldl_ordering,
+        **({} if blocks else {"typical_inputs": typical_inputs}),
     )
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
@@ -1087,7 +1098,13 @@ def build_c(
     interface = {
         "library": library_file.name,
         "sets": [
-            {"name": d.name, "variable": d.variable.name, "shape": list(d.variable.shape)}
+            {
+                "name": d.name,
+                "variable": d.variable.name,
+                "shape": list(d.variable.shape),
+                # the structured matrix whose free entries the variable holds
+                "structure": (None if d.variable.structure is None else list(d.variable.structure)),
+            }
             for d in code.sets
         ],
         "gets": [
@@ -1217,6 +1234,12 @@ def _make_class(
         c_function.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
         shape = tuple(declaration["shape"])
         argument_shapes[name] = [shape]
+        structure_list = declaration.get("structure")
+        structure = (
+            None
+            if structure_list is None
+            else Structure(tuple(structure_list[0]), tuple(structure_list[1]))
+        )
 
         def set_value(
             self: CComputation,
@@ -1225,7 +1248,10 @@ def _make_class(
             shape=shape,
             name=name,
             variable=variable,
+            structure=structure,
         ) -> None:
+            if structure is not None:
+                value = structured_value(variable, value, structure)
             value = np.asarray(value, dtype=float)
             if value.shape != shape:
                 raise ValueError(f"{variable} must have shape {shape}, not {value.shape}")

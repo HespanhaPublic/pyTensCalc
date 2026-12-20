@@ -290,6 +290,9 @@ class SparseFormat(ValueFormat):
     - ``ldl`` is factored by QDLDL (``qdldl``, with its own ordering; refactoring keeps its
       ordering and symbolic analysis), unless ``ldl_l`` of the same factorization is computed: then
       by SuperLU without pivoting, with scalarization's ordering, so that ``L`` has its pattern.
+      QDLDL may pivot on a zero diagonal entry before it is filled: once it fails, the
+      factorization moves to SuperLU with scalarization's ordering, which pivots such an entry
+      only after it is filled.
       ``lu`` and ``lu_sym`` use SciPy's ``splu`` (with pivoting), and the same ``ldl_l`` rule
       applies to ``lu_l`` and ``lu_u``. ``ldl_d`` is the ``D`` of the factorization used, so its
       entries depend on the ordering (its inertia does not).

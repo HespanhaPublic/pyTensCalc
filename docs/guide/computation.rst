@@ -1,5 +1,5 @@
-Code generation for computations
-================================
+Numerical computations
+======================
 
 A *computation* is a set of expressions that are evaluated many times, for different values of
 the variables they use. pyTensCalc organizes it as a dependency graph: its roots are the input
@@ -196,7 +196,8 @@ Three other functions cover the other cases:
 The generated source is plain Python, one method per declaration and one method ``_group<g>`` per
 dependency group, which makes it a good place to see what a computation does. For example, the
 method of ``set_x`` marks as invalid the groups 0, 1, 2, 4 and 7, but not 5 and 6, which hold the
-Hessian and its factorization:
+Hessian and its factorization (groups 2, 6 and 7 are not among those ``get_gH`` needs, so the
+listing above does not show them):
 
 .. code-block:: python
 
@@ -278,7 +279,7 @@ Other functions split this work:
 The class attribute ``build`` records how the library was built: the compiler, its flags, and the
 size of the code. The arguments ``compiler``, ``flags`` and ``extra_flags`` of
 :func:`~pytenscalc.codegen.backends.c.c_backend.compile_c` change the first two; by default,
-computations with more than a million operands compile with ``-O0`` rather than ``-O1``, since
+computations with more than 3 million operands compile with ``-O0`` rather than ``-O1``, since
 ``-O1`` is slow to compile them.
 
 A get of the C backend cannot return a factorization (such as ``tc.ldl(H)`` itself), only values

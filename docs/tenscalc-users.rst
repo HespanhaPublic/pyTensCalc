@@ -57,7 +57,8 @@ available as ``tc.<name>`` after ``import pytenscalc as tc``, except where a mod
    * - ``X==Y``, ``X>=Y``, ``X<=Y``
      - ``X == Y``, ``X >= Y``, ``X <= Y`` (constraints, as in TensCalc)
    * - ``mge``, ``mle``
-     - ``tc.matrix_ge``, ``tc.matrix_le``
+     - ``tc.matrix_ge``, ``tc.matrix_le`` (which ``tc.optimize`` accepts, unlike TensCalc's
+       solvers)
    * - ``tprod``, ``vec2tensor``, ``norm``, ``norm1``, ``norm2``, ``norminf``, ``clp``, ``full``,
        ``diag``, ``trace``, ``reshape``
      - the same names; ``tc.einsum`` is offered besides ``tc.tprod``
@@ -184,6 +185,11 @@ into ``[n]``; pyTensCalc does not: ``tc.variable("x", 3, 1)`` is a 3 by 1 matrix
 ``tc.variable("x", 3)`` is a vector. Values given to a generated class must have the shape of the
 variable.
 
+Structured matrices (symmetric, diagonal, Toeplitz, Hankel, or any pattern) are built from a
+variable of their free entries (``s, S = tc.symmetric("S", n)``), which TensCalc cannot do: only
+the free entries are stored and counted as unknowns by the solvers, and derivatives are taken with
+respect to them (see :ref:`basics-variables`).
+
 Expressions are immutable values
 --------------------------------
 
@@ -267,6 +273,10 @@ loads the class without generating or compiling the code again. The cache is a f
 ``PYTENSCALC_CACHE``); the arguments ``cache=False`` and ``folder=...`` turn it off. TensCalc's
 generators use FunParTools' pedigrees for this only when asked.
 
+The generators also warn, at build time, about problems whose structure makes the Newton matrix
+singular or hard to order, and about entries decoupled from the rest of the problem; TensCalc does
+not check (:ref:`optimization-structure-warnings`).
+
 Computations
 ------------
 
@@ -283,10 +293,11 @@ What is not ported
 ------------------
 
 - **Sensitivity variables** (``sensitivityVariables``, ``Tvars2optimizeCS``) and the rest of
-  ``ipmPD_CS.m``: the affine step (``skipAffine=false``) and the smaller Newton matrix
-  (``smallerNewtonMatrix=true``). The options ``skip_affine``, ``smaller_newton_matrix`` and
-  ``use_ldl`` exist with TensCalc's defaults (``True``, ``False`` and ``True``), and other values
-  raise ``NotImplementedError``; ``delta`` is therefore unused.
+  ``ipmPD_CS.m``: the smaller Newton matrix (``smallerNewtonMatrix=true``). The options
+  ``smaller_newton_matrix`` and ``use_ldl`` exist with TensCalc's defaults (``False`` and
+  ``True``), and other values raise ``NotImplementedError``. The affine step of ``ipmPD_CS.m``
+  (``skip_affine=False``, with ``delta``) is ported, on top of the multiplicative update of
+  :math:`\lambda`, for every solver, but not in the JAX loop.
 - **Options that concern MATLAB** (Simulink libraries, the path of the dynamic library) have no
   counterpart.
 - **The applications**: ``Tmpc``, ``Tmpcmhe``, ``TvariablesMPC``, the time-series functions
@@ -297,7 +308,7 @@ What is not ported
 - **Symbolic functions**: ``compose``, ``interpolate``, ``Ginterpolate``, ``Hinterpolate`` and
   ``pptrs``, and the gradient of ``interpolate``.
 - **Code generation**: ``declareAlias``, ``declareFunction`` and ``declareSave`` of ``csparse``;
-  the typical values that guide the LU ordering (``typical_subscripts``, ``typical_values``);
+  the typical values that guide the LU ordering (``typical_subscripts``, ``typical_values``) (``tc.equilibrium``'s ``typical_instance`` sets the pivot order of its LU on ``"c"`` instead);
   UMFPACK's atomic factorizations; the options for profiling, saving iterations and debugging the
   convergence.
 
@@ -320,7 +331,10 @@ are compared:
   :func:`~pytenscalc.symbolic.evaluate.evaluate`.
 - **Order of the nonzeros.** Sparsity patterns are kept in row-major order (TensCalc sorts them in
   column-major order).
-- **Symmetric factorizations** (``ldl``, ``lu_sym``) read only the lower triangle of the matrix.
+- **Symmetric factorizations** (``ldl``, ``lu_sym``) read only the lower triangle of the matrix,
+  and so do their derivatives. TensCalc's derivatives use the whole matrix, which gives wrong
+  derivatives for a matrix that is not symmetric (such as a full matrix variable); they agree for a
+  symmetric one.
 - **Diagonal of an LU factorization.** The function ``lu_d`` returns the diagonal of ``U``, with no
   change of sign (TensCalc's scalarized code negates it when the permutations are odd, its MATLAB
   code does not).
@@ -337,7 +351,8 @@ are compared:
   templates; it prints only when compiled with a verbose flag (the option ``verbose_level``).
 - **LU in the equilibrium solver.** The C backend's LU uses pivots fixed when the code is
   generated, as TensCalc's, and near a solution one of them can cancel to 0, which stops the solver
-  with a singular Newton matrix. By default, the C code replaces each pivot smaller than ``1e-8``
+  with a singular Newton matrix. By default, the code of ``"c"`` (and of ``"c-blocks"`` only with
+  ``stage_lu_pivot_threshold`` set, 0 by default) replaces each pivot smaller than ``1e-8``
   times the largest entry of its column by that value, keeping its sign, and refines the Newton
   direction, at most twice, while its residual relative to the right-hand side is above ``1e-8``,
   which happens only when a pivot was perturbed (the options ``lu_pivot_threshold``,

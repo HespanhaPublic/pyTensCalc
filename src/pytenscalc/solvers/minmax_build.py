@@ -14,7 +14,11 @@ The problem is ``min_u max_d f(u, d)``, with the minimizer's constraints ``Gu(u)
 
 with ``G = (Gu, Gd)``, factored with LDL. ``aU``, ``aD`` and ``aE`` are the multiples of
 ``add_eye_to_hessian``; the solver can adjust them from the inertia of this matrix and of the
-maximizer's block. The update of the inequality duals is additive.
+maximizer's block. The update of the inequality duals is additive. With ``skip_affine=False``, an
+affine direction (the same system with ``mu = 0``) comes first: the solver loop sets ``mu`` from
+the gap it would reach, and the last blocks of the right-hand side of the combined direction add
+Mehrotra's correction ``(F_z dz_a) dlambda_a / lambda`` with the sign of each block (not in
+TensCalc, whose ``ipmPDminmax_CS.m`` has no affine step).
 """
 
 from __future__ import annotations
@@ -32,7 +36,7 @@ from ..symbolic.node import Expression
 from ..symbolic.shaping import diag, repmat, reshape
 from ..symbolic.substitute import substitute_all
 from .equilibrium_build import _jacobian, _stack
-from .ipm_build import wrong_inertia
+from .ipm_build import declare_affine_gets, wrong_inertia
 from .options import MinmaxOptions
 
 
@@ -226,8 +230,38 @@ def declare_minmax(
         pieces.append(Fu - repmat(reshape(mu, (1,)), (nFu,)) / lambdaU)
     if nFd > 0:
         pieces.append(-Fd + repmat(reshape(mu, (1,)), (nFd,)) / lambdaD)
-    right = _stack(pieces)
     factor = ldl(newton_matrix)
+    F_z = _jacobian(F, [u, d]) if nF > 0 else None
+    if nF > 0 and not options.skip_affine:
+        # affine direction: the Newton direction with mu = 0 (not in TensCalc, whose
+        # ipmPDminmax_CS.m has no affine step although its C loop has one)
+        affine_pieces = pieces[: len(pieces) - (nFu > 0) - (nFd > 0)]
+        if nFu > 0:
+            affine_pieces.append(Fu)
+        if nFd > 0:
+            affine_pieces.append(-Fd)
+        dx_affine = mldivide(factor, _stack(affine_pieces))
+        dz_affine = dx_affine[:nZ]
+        dlambda_affine = dx_affine[nZ + nG :]
+        new_F_affine = substitute_all(
+            F, [(u, u + alpha_primal * dz_affine[:nU]), (d, d + alpha_primal * dz_affine[nU:])]
+        )
+        declare_affine_gets(
+            code,
+            [clp(F, F_z @ dz_affine), clp(lambda_, dlambda_affine)],
+            new_F_affine,
+            lambda_ + alpha_dual_ineq * dlambda_affine,
+            gap,
+        )
+        # Mehrotra's correction, with the sign of each block of the right-hand side: the rows of
+        # Fu are those of Fd times -1
+        mehrotra = (F_z @ dz_affine) * dlambda_affine / lambda_
+        if nFd > 0:
+            pieces[-1] = pieces[-1] - mehrotra[nFu:]
+        if nFu > 0:
+            index = len(pieces) - 1 - (nFd > 0)
+            pieces[index] = pieces[index] + mehrotra[:nFu]
+    right = _stack(pieces)
 
     # maximizer's block, for its inertia
     row = [hessian_dd]
@@ -288,7 +322,6 @@ def declare_minmax(
         if nFd > 0:
             destinations.append(lambdaD)
             sources.append(new_lambda[nFu:])
-        F_z = _jacobian(F, [u, d])
         code.declare_get([clp(F, F_z @ dz), clp(lambda_, dlambda)], "_get_max_alphas")
         # at once: new_u and new_d depend on u and d through the Newton direction
         code.declare_get(

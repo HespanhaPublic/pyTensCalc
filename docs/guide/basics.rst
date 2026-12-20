@@ -1,5 +1,5 @@
-Basics
-======
+Tensors and symbolic expressions
+================================
 
 Computations and optimizations in pyTensCalc are defined with symbolic expressions: objects of the
 class :class:`~pytenscalc.symbolic.node.Expression`, each of which stands for a tensor whose value
@@ -116,6 +116,8 @@ To use expressions as keys of a dictionary, use their attribute
 :attr:`~pytenscalc.symbolic.node.Expression.key`, under which structurally identical expressions
 coincide.
 
+.. _basics-variables:
+
 Symbolic variables
 ~~~~~~~~~~~~~~~~~~
 
@@ -144,6 +146,66 @@ variables with the same name and shape are the same variable:
 
 Unlike TensCalc's ``Tvariable a [3,4]``, the function does not create a Python variable in the
 caller's namespace; its result must be assigned.
+
+A structured matrix (symmetric, diagonal, Toeplitz, Hankel, ...) is built from a vector variable
+that holds its free entries. :func:`tc.symmetric <pytenscalc.symbolic.structured.symmetric>`
+returns both: the variable, of the :math:`n(n+1)/2` entries of the lower triangle in row-major
+order, and the symmetric matrix, an expression of it, in which entry ``(i, j)`` above the diagonal
+is entry ``(j, i)``. The matrix is the one to use in the cost and the constraints; the variable is
+the one to pass to the solvers (as a variable to optimize or as a parameter) and to differentiate
+with respect to. A value of the variable is either its free entries or the full matrix: a matrix
+must have the structure (here, differ from its transpose by no more than rounding), and its free
+entries are then read from its lower triangle:
+
+.. code-block:: python
+
+   s, S = tc.symmetric("S", 3)
+   print(s, S.shape)  # S[6] (structure (3, 3)) (3, 3)
+   S0 = np.array([[2.0, 1.0, 0.0], [1.0, 3.0, 1.0], [0.0, 1.0, 4.0]])
+   print(tc.evaluate(tc.trace(S @ S), {"S": S0}))  # 33.0
+   print(tc.evaluate(tc.trace(S @ S), {"S": [2.0, 1.0, 3.0, 0.0, 1.0, 4.0]}))  # 33.0
+
+The functions :func:`tc.diagonal <pytenscalc.symbolic.structured.diagonal>`,
+:func:`tc.toeplitz <pytenscalc.symbolic.structured.toeplitz>` and
+:func:`tc.hankel <pytenscalc.symbolic.structured.hankel>` build the other usual structures, and
+:func:`tc.structured <pytenscalc.symbolic.structured.structured>` any other from a pattern: an
+integer matrix that gives, for each entry, the number of the free entry it holds, or -1 for a
+structural zero (kept sparse in the generated code):
+
+.. code-block:: python
+
+   diagonals, T = tc.toeplitz("T", 3)  # free entry k is the diagonal i - j = k - 2
+   print(tc.evaluate(T, {"T": [1.0, 2.0, 3.0, 4.0, 5.0]}))
+   # [[3. 2. 1.]
+   #  [4. 3. 2.]
+   #  [5. 4. 3.]]
+   b, Band = tc.structured("Band", [[0, 1, -1], [1, 2, 3], [-1, 3, 4]])  # symmetric tridiagonal
+   print(tc.evaluate(Band, {"Band": np.arange(1.0, 6.0)}))
+   # [[1. 2. 0.]
+   #  [2. 3. 4.]
+   #  [0. 4. 5.]]
+
+The variable of a structured matrix carries its structure, under the matrix's name: the solvers'
+messages name its entries as entries of the matrix (``S[2, 1]``), and a variable with the same name
+and another structure is a different expression, which cannot be used with it in one problem or
+one derivative.
+
+A structured matrix can also be built from given pieces, each a variable, a parameter, a constant
+or any expression: :func:`tc.symmetric_from <pytenscalc.symbolic.structured.symmetric_from>` takes
+the diagonal and the entries below it, and
+:func:`tc.structured_from <pytenscalc.symbolic.structured.structured_from>` any pattern, whose
+numbers index the entries of the pieces joined in order. A constant piece removes unknowns and
+constraints, for example a unit diagonal:
+
+.. code-block:: python
+
+   o = tc.variable("o", 3)  # the entries below the diagonal
+   C = tc.symmetric_from(tc.ones(3), o)  # a 3 x 3 symmetric matrix with unit diagonal
+   diagonals = tc.variable("diagonals", 2)  # the entries above and below the diagonal
+   T = tc.structured_from([[0, 1, -1], [2, 0, 1], [-1, 2, 0]], [tc.ones(1), diagonals])  # tridiagonal Toeplitz
+
+The pieces are plain expressions: they are set and passed to the solvers as any other, and the
+solvers' messages name their own entries, not the matrix's.
 
 Using numpy arrays in expressions
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -205,96 +267,6 @@ Every expression has the following attributes, with the same meaning as for nump
 Expressions have no length: ``len(x)`` raises an error; use ``x.shape[0]`` instead. A loop
 ``for row in a:`` still works, as in numpy: it goes over the subtensors ``a[0]``, ``a[1]``, ...
 
-Indexing and reshaping
-----------------------
-
-Expressions are indexed as numpy arrays, with 0-based indices:
-
-- An integer selects one entry of a dimension and drops the dimension: ``a[0]`` is the first row of
-  ``a``, a 4-vector.
-- A slice ``start:stop:step`` keeps the dimension: ``a[0:2]`` is a 2-by-4 matrix. Negative indices
-  count from the end, as in numpy, so ``a[:, -1]`` is the last column.
-- A list or 1-D array of integers, or a boolean mask, selects several entries and keeps the
-  dimension. Unlike numpy, each dimension is indexed separately: ``a[[0, 2], [1, 3]]`` is the
-  2-by-2 matrix of the entries of rows 0 and 2 in columns 1 and 3 (numpy's ``np.ix_``), not two
-  entries.
-- Missing trailing indices select whole dimensions, and ``...`` stands for as many whole dimensions
-  as needed.
-
-.. code-block:: python
-
-   print(a[0].shape, a[0:2].shape, a[:, -1].shape)  # (4,) (2, 4) (3,)
-   print(a[[0, 2], [1, 3]].shape)  # (2, 2)
-
-   values = {"a": np.arange(12).reshape(3, 4)}
-   print(tc.evaluate(a[[0, 2], [1, 3]], values))
-   # [[ 1.  3.]
-   #  [ 9. 11.]]
-
-The following functions and methods change the shape of a tensor or combine tensors:
-
-.. list-table::
-   :header-rows: 1
-   :widths: 2 5
-
-   * - usage
-     - description
-   * - ``x.reshape(n1, ..., nd)``, ``tc.reshape(x, shape)``
-     - Reshape, keeping the number of entries. The entries are taken in row-major (C) order, as in
-       numpy (TensCalc and MATLAB use column-major order); ``-1`` is not accepted as a dimension.
-   * - ``x.T``, ``tc.transpose(x, axes)``
-     - Transpose of a matrix (no effect on scalars and vectors), or permutation of the dimensions
-       as numpy's ``transpose``.
-   * - ``tc.repmat(x, repetitions)``
-     - Copies of ``x`` along each dimension, with one count per dimension of ``x`` (TensCalc's
-       ``repmat``). As an exception, a vector with two counts is taken as a column:
-       ``tc.repmat(x, (1, 2))`` for a 3-vector ``x`` is a 3-by-2 matrix with ``x`` in each column.
-   * - ``tc.tile(x, repetitions)``
-     - Copies of ``x`` as numpy's ``tile``: the shorter of the shape and the counts gets leading
-       1s, so ``tc.tile(x, (2, 1))`` for a 3-vector ``x`` is a 2-by-3 matrix with ``x`` in each
-       row.
-   * - ``tc.concatenate(tensors, axis=0)`` (alias ``tc.cat``)
-     - Concatenation along a dimension. Tensors with fewer dimensions get trailing dimensions of
-       length 1 first, so scalars and vectors can be concatenated into matrices.
-   * - ``tc.vstack(tensors)``, ``tc.hstack(tensors)``
-     - Stacking as numpy's: ``vstack`` takes scalars and vectors as matrices with one row;
-       ``hstack`` joins vectors into a longer vector, and other tensors along dimension 1.
-   * - ``tc.subsasgn(x, index, value)``
-     - A new tensor equal to ``x`` except for the entries ``x[index]``, which take ``value``.
-   * - ``tc.vec2tensor(x, shape, subscripts, axis=0)``
-     - Sparse tensor of the given shape with the entries of the vector ``x`` at the given subscripts
-       (a matrix with one row of 0-based subscripts per entry of ``x``, or
-       :class:`~pytenscalc.symbolic.affine.AffineBlock` objects) and zeros elsewhere. For a
-       tensor ``x``, the dimension ``axis`` is expanded this way.
-
-The order of the entries matters when a reshape is combined with values: in pyTensCalc, a 2-by-3
-matrix reshaped to a 6-vector lists its first row, then its second row:
-
-.. code-block:: python
-
-   M = tc.variable("M", 2, 3)
-   print(tc.evaluate(M.reshape(6), {"M": [[1, 2, 3], [4, 5, 6]]}))  # [1. 2. 3. 4. 5. 6.]
-
-When concatenating, the dimensions added to make the shapes agree let scalars and vectors be
-stacked into matrices, as in TensCalc; ``hstack`` and ``vstack`` follow numpy instead:
-
-.. code-block:: python
-
-   row = tc.concatenate([t, t, t], axis=1)  # the scalars become 1-by-1 matrices
-   print(row.shape)  # (1, 3)
-   print(tc.concatenate([x, x], axis=1).shape)  # (3, 2): the 3-vectors become 3-by-1 matrices
-   print(tc.concatenate([x, x]).shape)  # (6,)
-   print(tc.hstack([x, x]).shape)  # (6,), as numpy
-   print(tc.vstack([x, x]).shape)  # (2, 3), as numpy
-
-Since expressions are immutable, an assignment such as ``x[1] = 5`` is not possible. The function
-:func:`~pytenscalc.symbolic.shaping.subsasgn` builds the modified tensor instead:
-
-.. code-block:: python
-
-   x5 = tc.subsasgn(x, 1, 5.0)
-   print(tc.evaluate(x5, {"x": [1, 2, 3]}))  # [1. 5. 3.]
-
 Creating structured matrices
 ----------------------------
 
@@ -353,7 +325,8 @@ structure: the solver only works with the entries of ``v``.
      #  [ 4.  5.  6.  0.]
      #  [ 7.  8.  9. 10.]]
 
-- Symmetric matrix, from the same entries of the lower triangle, copied above the diagonal:
+- Symmetric matrix, from the same entries of the lower triangle, copied above the diagonal (a
+  symmetric matrix built by ``tc.symmetric("S", N)`` is simpler, see :ref:`basics-variables`):
 
   .. code-block:: python
 

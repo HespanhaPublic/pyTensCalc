@@ -144,14 +144,19 @@ def _evaluate_node(node: Expression, args: list[Any], values: dict[str, np.ndarr
     kind = node.kind
     shape = node.shape
     if kind == "variable":
-        if node.parameters not in values:
-            raise KeyError(f"no value for variable {node.parameters}")
-        value = values[node.parameters]
+        name = node.name
+        if name not in values:
+            raise KeyError(f"no value for variable {name}")
+        value = values[name]
+        if node.structure is not None:
+            from .structured import structured_value
+
+            return structured_value(name, value, node.structure)
         if value.shape != shape:
             if value.size == int(np.prod(shape, dtype=int)) and value.ndim <= 1 and len(shape) <= 1:
                 value = value.reshape(shape)
             else:
-                raise ValueError(f"value of {node.parameters} has shape {value.shape}, not {shape}")
+                raise ValueError(f"value of {name} has shape {value.shape}, not {shape}")
         return value
     if kind == "constant":
         return constant_array(node)  # type: ignore[arg-type]

@@ -131,8 +131,10 @@ not depend on the sizes of the blocks (patterned sparsification). It goes throug
    few disjoint affine blocks, found by rules on the blocks of its operands, never on its entries.
    A node with no rule falls back to its entries (counted by kind).
 3. **Block instructions** (``codegen/core/block_instructions.py``): the computation of each node
-   as loop nests over its blocks, then passes over the program that merge sums, remove dead fills,
-   merge componentwise functions of overlapping slices and compute copied values in place. Nodes
+   as loop nests over its blocks, then passes over the program that merge sums, remove dead fills
+   and compute copied values in place. (Entry-by-entry functions of overlapping slices of one
+   tensor are already one function of their union, for every backend:
+   ``symbolic/slices.py``, applied when the graph is built.) Nodes
    with no rule (factorizations aside) become scalar instructions, as on ``c``, with a
    :class:`~pytenscalc.codegen.core.block_instructions.ScalarNodesWarning`.
 4. **C code** (``codegen/backends/c/c_blocks.py``): each loop nest is a C loop nest; the state,

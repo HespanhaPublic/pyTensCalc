@@ -189,7 +189,7 @@ def factors(problem: Any, seed: int = 0) -> None:
             pattern[np.unravel_index(sparsity.indices(), sparsity.shape)] = True
             print(f"{variant} node {k} ({node.kind}): {structure(pattern)}", flush=True)
             try:
-                factor = stage_factor(n, list(sparsity.blocks))
+                factor = stage_factor(n, list(sparsity.blocks), ldl=node.kind == "ldl")
             except NoStages as reason:
                 print(f"    no stages ({reason}): minimum degree")
                 rows = [

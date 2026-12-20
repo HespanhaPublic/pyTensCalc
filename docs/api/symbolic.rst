@@ -14,6 +14,11 @@ Constructors
 
 .. automodule:: pytenscalc.symbolic.constructors
 
+Structured matrices
+-------------------
+
+.. automodule:: pytenscalc.symbolic.structured
+
 Arithmetic, reductions and norms
 --------------------------------
 
@@ -63,6 +68,11 @@ Substitution
 ------------
 
 .. automodule:: pytenscalc.symbolic.substitute
+
+Functions of overlapping slices
+-------------------------------
+
+.. automodule:: pytenscalc.symbolic.slices
 
 Numeric evaluation
 ------------------

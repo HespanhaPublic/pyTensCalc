@@ -33,6 +33,155 @@ Rows = list[dict[int, int]]
 LDL_ORDERINGS = ("minimum_degree", "grouped", "stages")
 
 
+# a pivot of the LDL on typical values below this times the largest entry vanishes
+VANISHING_PIVOT_TOLERANCE = 1e-9
+
+
+class VanishingPivotWarning(UserWarning):
+    """The LDL's pivot order, fixed from the sparsity pattern, met pivots that vanish for random
+    values of the entries; they were moved later (:func:`postpone_vanishing_pivots`)."""
+
+
+def postpone_vanishing_pivots(matrix: Any, permutation: np.ndarray) -> tuple[np.ndarray, int]:
+    """An LDL ordering changed so that no pivot vanishes for typical values of the entries.
+
+    A diagonal entry filled by the elimination can still be zero in value: ``k`` eliminated
+    neighbours fill at most ``k`` independent directions, so a row filled only through one
+    neighbour that also fills another row is zero after both (a rank-1 fill). The LDL with no
+    pivoting is simulated on the values given (random, equal for equal instructions): a pivot
+    whose magnitude is at most ``VANISHING_PIVOT_TOLERANCE`` times the largest entry waits, and is
+    tried again after each later elimination of one of its neighbours. Rows still waiting at the
+    end go last. A first factorization by SuperLU, in C, skips the simulation (in Python, which
+    takes time proportional to the multiplications of the factorization) when no pivot vanishes.
+
+    Args:
+        matrix (Any): the symmetric matrix with typical values (``scipy.sparse``).
+        permutation (np.ndarray): the ordering; shape: (n,).
+
+    Returns:
+        tuple[np.ndarray, int]: the changed ordering, shape: (n,), and the number of rows moved
+        later (0 when the ordering is returned unchanged).
+    """
+    import scipy.sparse
+    import scipy.sparse.linalg
+
+    matrix = scipy.sparse.csr_matrix(matrix)
+    n = matrix.shape[0]
+    permutation = np.asarray(permutation)
+    if n == 0:
+        return permutation, 0
+    tolerance = VANISHING_PIVOT_TOLERANCE * max(abs(matrix).max(), 1e-300)
+    permuted = matrix[permutation][:, permutation].tocsc()
+    try:
+        factor = scipy.sparse.linalg.splu(
+            permuted, permc_spec="NATURAL", diag_pivot_thresh=0.0, options={"SymmetricMode": True}
+        )
+        diagonal_pivots = np.array_equal(factor.perm_r, factor.perm_c)
+        if diagonal_pivots and np.abs(factor.U.diagonal()).min() > tolerance:
+            return permutation, 0
+    except RuntimeError:  # an exactly zero pivot
+        pass
+
+    # right-looking elimination on the values, rows as dicts
+    coo = matrix.tocoo()
+    rows: list[dict[int, float]] = [{} for _ in range(n)]
+    for i, j, v in zip(coo.row.tolist(), coo.col.tolist(), coo.data.tolist()):
+        rows[i][j] = v
+    eliminated = np.zeros(n, dtype=bool)
+    order: list[int] = []
+    waiting: set[int] = set()
+    postponed: set[int] = set()
+
+    def eliminate(k: int) -> list[int] | None:
+        """Eliminate row k, or return None when its pivot vanishes; else its neighbours."""
+        pivot = rows[k].get(k, 0.0)
+        if abs(pivot) <= tolerance:
+            return None
+        neighbours = [(j, v) for j, v in rows[k].items() if j != k and not eliminated[j]]
+        for i, vi in neighbours:
+            row_i = rows[i]
+            factor_i = vi / pivot
+            for j, vj in neighbours:
+                row_i[j] = row_i.get(j, 0.0) - factor_i * vj
+        eliminated[k] = True
+        order.append(k)
+        return [j for j, _ in neighbours]
+
+    for start in (int(r) for r in permutation):
+        if eliminated[start] or start in waiting:
+            continue
+        queue = [start]
+        while queue:
+            k = queue.pop(0)
+            neighbours = eliminate(k)
+            if neighbours is None:
+                waiting.add(k)
+                postponed.add(k)
+                continue
+            # the pivots of the waiting neighbours changed: try them again
+            for j in neighbours:
+                if j in waiting:
+                    waiting.discard(j)
+                    queue.append(j)
+    order.extend(int(r) for r in permutation if int(r) in waiting)
+    if not postponed:
+        return permutation, 0
+    return np.array(order, dtype=permutation.dtype), len(postponed)
+
+
+def postpone_zero_pivots(rows: Rows, permutation: np.ndarray) -> np.ndarray:
+    """An LDL ordering changed so that no structurally zero diagonal entry is a pivot before it is
+    filled (the LDL with no pivoting would divide by it).
+
+    A zero diagonal entry ``(j, j)`` of a symmetric pattern is filled once one of the neighbours
+    of ``j`` (the columns of row ``j``) is eliminated before it. Each such row met before any of
+    its neighbours waits, and goes right after the first neighbour eliminated (and so may release
+    others). An ordering with no such row is returned unchanged; rows whose neighbours never come
+    go last (the factorization then fails as before).
+
+    Args:
+        rows (Rows): the matrix, with a symmetric pattern.
+        permutation (np.ndarray): the ordering; shape: (n,).
+
+    Returns:
+        np.ndarray: the changed ordering; shape: (n,).
+    """
+    n = len(rows)
+    zero = {i for i in range(n) if i not in rows[i]}
+    if not zero:
+        return permutation
+    eliminated = np.zeros(n, dtype=bool)
+    order: list[int] = []
+    pending: set[int] = set()
+    waiting: dict[int, list[int]] = defaultdict(list)  # neighbour -> rows waiting for it
+
+    def eliminate(row: int) -> None:
+        queue = [row]
+        while queue:
+            current = queue.pop(0)
+            order.append(current)
+            eliminated[current] = True
+            for released in waiting.pop(current, []):
+                if released in pending:
+                    pending.discard(released)
+                    queue.append(released)
+
+    for row in (int(r) for r in permutation):
+        if eliminated[row] or row in pending:
+            continue
+        neighbours = [k for k in rows[row] if k != row]
+        if row in zero and not any(eliminated[k] for k in neighbours):
+            pending.add(row)
+            for k in neighbours:
+                waiting[k].append(row)
+        else:
+            eliminate(row)
+    if len(order) == n and order == [int(r) for r in permutation]:
+        return permutation
+    order.extend(int(r) for r in permutation if int(r) in pending)
+    return np.array(order, dtype=np.asarray(permutation).dtype)
+
+
 def symmetric_pattern(rows: Rows) -> list[set[int]]:
     """Adjacency of the pattern of ``A + A'``, without the diagonal.
 

@@ -431,6 +431,16 @@ def find_stages(rows: Rows) -> Stages:
                 (end, (piece.b, piece.pb + (piece.count - 1) * piece.db)),
             ):
                 if (x, i) in border or (y, j) in border:
+                    # the coupling with a border row starts or ends at the other end's stage
+                    # (the elimination must not repeat the previous stages' pattern past it)
+                    irregular.update(
+                        s
+                        for s in (
+                            None if (x, i) in border else stages.stage(x, i),
+                            None if (y, j) in border else stages.stage(y, j),
+                        )
+                        if s is not None
+                    )
                     continue
                 s, u = stages.stage(x, i), stages.stage(y, j)
                 assert s is not None and u is not None
@@ -926,14 +936,17 @@ OPTIONS = ((1, True), (1, False), (0, True), (0, False))  # (lookahead, sweeps) 
 
 
 def stage_factor(
-    n: int, blocks: list[AffineBlock], options=OPTIONS, folds: bool = True
+    n: int, blocks: list[AffineBlock], options=OPTIONS, folds: bool = True, ldl: bool = False
 ) -> StageFactor:
     """The ordering and the factor's pattern of a symmetric matrix from its blocks: of the
     eliminations with each (lookahead, sweeps) of ``options``, those whose estimated time,
     ``max(operations / 2, critical path)`` in cycles (the numeric LDL along the stages is a
     recurrence, often bound by its latency), is within ``TIME_TOLERANCE`` of the least, and of
     these the one of fewest operations. With ``folds``, the eliminations of the folded matrix
-    (:class:`Fold`, from both ends) are candidates too."""
+    (:class:`Fold`, from both ends) are candidates too. With ``ldl`` (the ordering of an LDL, whose
+    diagonal may have structural zeros, where the LU's rows are matched to put a nonzero on every
+    diagonal entry), an elimination that pivots a structurally zero diagonal entry before it is
+    filled (:func:`zero_pivot_before_fill`) is no candidate."""
     stages = find_stages(Rows(n, blocks))
     variants: list[tuple[Stages, Fold | None]] = [(stages, None)]
     fold = fold_of(stages) if folds else None
@@ -953,6 +966,8 @@ def stage_factor(
                 factor = eliminate_by_stages(variant_stages, lookahead, sweeps)
             except NoStages:
                 continue
+            if ldl and zero_pivot_before_fill(factor) is not None:
+                continue  # the LDL, with no pivoting, would divide by 0
             factor.options = (lookahead, sweeps)
             factor.fold = variant_fold
             operations_count = factor_operations(factor)
@@ -1122,6 +1137,55 @@ def pivot_items(factor: StageFactor) -> list[tuple]:
             ]
     items.append(("pivots", factor.border))
     return items
+
+
+def zero_pivot_before_fill(factor: StageFactor) -> int | None:
+    """The first pivot of an elimination whose diagonal entry is structurally zero and not yet
+    filled, or None.
+
+    A pivot's diagonal entry is filled once an earlier pivot's column of ``L`` holds its row. The
+    loops are followed iteration by iteration, as the numeric factorization runs them.
+
+    Args:
+        factor (StageFactor): the elimination.
+
+    Returns:
+        int | None: the row of that pivot (of the folded matrix when ``factor.fold`` is set).
+    """
+    stages = factor.stages
+    rows = stages.rows
+    with_diagonal: set[int] = set()
+    for run in rows.diagonal:
+        with_diagonal.update(range(run.start, run.start + run.step * run.count, run.step))
+    if len(with_diagonal) == sum(atom.count for atom in rows.atoms):
+        return None  # no zero diagonal entry
+
+    def moved(row: int, shift: int) -> int:
+        return rows.row(*_shifted(stages, rows.locate(row), shift))
+
+    filled: set[int] = set()
+
+    def first_unfilled(pivots: Pivots) -> int | None:
+        for pivot, column in pivots:
+            if pivot not in filled and pivot not in with_diagonal:
+                return pivot
+            filled.update(column)
+        return None
+
+    for item in pivot_items(factor):
+        if item[0] == "pivots":
+            found = first_unfilled(item[1])
+            if found is not None:
+                return found
+            continue
+        _, count, template, shift = item
+        for k in range(1, count + 1):
+            found = first_unfilled(
+                [(moved(p, k * shift), [moved(r, k * shift) for r in c]) for p, c in template]
+            )
+            if found is not None:
+                return found
+    return None
 
 
 def _program(slots: Slots, items: list[tuple], operations_of, reverse: bool = False) -> list[tuple]:

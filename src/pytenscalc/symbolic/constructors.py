@@ -15,7 +15,9 @@ from .node import Expression, _as_shape, is_sparse
 def variable(name: str, *shape: Any) -> Expression:
     """Symbolic variable (TensCalc's ``Tvariable``).
 
-    Two variables with the same name and shape are the same variable.
+    Two variables with the same name and shape are the same variable. A structured matrix
+    (symmetric, diagonal, Toeplitz, ...) is built from a variable of its free entries by
+    :func:`~pytenscalc.symbolic.structured.structured` and its wrappers.
 
     Args:
         name (str): a valid Python identifier.
@@ -24,6 +26,9 @@ def variable(name: str, *shape: Any) -> Expression:
 
     Returns:
         Expression: the variable.
+
+    Raises:
+        ValueError: if the name is not an identifier.
     """
     if not isinstance(name, str) or not name.isidentifier():
         raise ValueError(f"variable name must be a valid identifier (not {name!r})")

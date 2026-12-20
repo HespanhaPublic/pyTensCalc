@@ -73,8 +73,12 @@ The arguments of :func:`~pytenscalc.solvers.optimize.optimize` are:
    A list of constraints, built with ``==``, ``>=`` and ``<=`` between expressions of the same
    shape (or an expression and a scalar); each holds entry by entry. The strict operators ``>`` and
    ``<`` give the same constraints as ``>=`` and ``<=``. Matrix inequalities
-   (:func:`tc.matrix_ge <pytenscalc.symbolic.constraints.matrix_ge>` and ``tc.matrix_le``) exist as
-   expressions, but the solvers do not accept them: they raise ``NotImplementedError``.
+   (:func:`tc.matrix_ge <pytenscalc.symbolic.constraints.matrix_ge>` and ``tc.matrix_le``) require
+   a square matrix to be positive definite (its symmetric part, if it is not symmetric); the start
+   must satisfy them strictly. For example, the largest eigenvalue of a
+   symmetric matrix ``A`` is the smallest ``t`` with
+   ``constraints=[tc.matrix_ge(t * tc.eye(n, n), A)]``. The equilibrium and min-max solvers do not
+   accept matrix inequalities. More in :ref:`optimization-semidefinite`.
 
 ``parameters``
    A list of variables whose values are given to the solver before solving, and not optimized.
@@ -129,7 +133,8 @@ methods (from :class:`~pytenscalc.solvers.optimize.OptimizerMixin` and the gener
    ``solver.set_x(x0)``.
 
 ``solve(mu0=1.0, max_iter=200, add_eye_to_hessian=1e-9, loop=None)``
-   Solves from the values set, starting with the barrier parameter ``mu0`` (see `The method`_),
+   Solves from the values set, starting with the barrier parameter ``mu0`` (the weight of the
+   penalty that keeps the iterates strictly inside the inequalities; see `The method`_),
    for at most ``max_iter`` Newton steps. A smaller ``mu0`` suits a start close to the solution
    (see `Repeated solves`_). The argument ``add_eye_to_hessian`` gives the initial multiples of
    the identity added to the Hessian and to the block of the equalities (one number for both, or a
@@ -162,7 +167,7 @@ property ``message``, and the method ``as_dict``. The status is a
 above its tolerance: the gradient (``LARGE_GRADIENT``), the equalities (``LARGE_EQUALITIES``), the
 duality gap (``LARGE_GAP``), the barrier parameter (``LARGE_BARRIER``), the last steps
 (``STEP_BELOW_MIN``, ``STEP_BELOW_TENTH``, ``STEP_BELOW_HALF``) and the multiple of the identity
-added to the Hessian (``LARGE_ADD_EYE``):
+added to the Hessian (``LARGE_ADD_EYE``); `The method`_ defines these quantities:
 
 .. code-block:: python
 
@@ -303,7 +308,8 @@ finds a point where the gradient of the Lagrangian
 vanishes, with :math:`G(u) = 0`, :math:`F(u) \ge 0`, :math:`\lambda \ge 0` and
 :math:`\lambda_i F_i(u) = \mu` for every :math:`i` (these are the first-order optimality
 conditions, the constrained counterpart of :math:`f'(x) = 0`, with :math:`\mu = 0` at the exact
-solution). Each iteration takes a Newton step on these equations, with a *line search* that takes
+solution; the points that satisfy them for each :math:`\mu > 0` form the *central path*, which the
+iterates follow as :math:`\mu` decreases). Each iteration takes a Newton step on these equations, with a *line search* that takes
 a fraction of the step, short enough to keep :math:`F(u) > 0` and :math:`\lambda > 0`, and then
 decreases the barrier parameter :math:`\mu`. The solver stops when the gradient of the Lagrangian,
 the equalities and the *duality gap* (:math:`\lambda' F(u)`, a measure of how far the iterate still
@@ -325,6 +331,8 @@ of the TensCalc paper, with the changes listed in :doc:`../differences`.
    ``WRONG_INERTIA`` (see `Second-order conditions`_). A local minimum need not be the global one:
    it is up to the user to start the search in a region where the desired optimum is. On a convex
    problem (a convex cost, linear equalities and concave :math:`F`), every local minimum is global.
+
+.. _optimization-options:
 
 Options
 ~~~~~~~
@@ -381,6 +389,12 @@ per iteration, useful when a solve fails) and the tolerances (``grad_tolerance``
    * - ``coupled_alphas``
      - ``True``
      - Take the same step for the primal and the dual variables.
+   * - ``skip_affine``
+     - ``True``
+     - When ``False``, each iteration first takes the *affine step*, along the Newton direction
+       with :math:`\mu = 0`, sets :math:`\mu` from the duality gap it would reach, and then steps
+       along a corrected direction (Mehrotra's predictor-corrector method): often fewer Newton
+       steps, but not with matrix inequalities.
    * - ``add_eye_to_hessian``
      - ``True``
      - Add small multiples of the identity to the Newton matrix (their initial values are an
@@ -403,12 +417,16 @@ per iteration, useful when a solve fails) and the tolerances (``grad_tolerance``
      - see the class
      - C backends only: how the C code is split into functions, which functions are compiled with
        ``-O1`` rather than ``-O0``, and how long a run of similar instructions must be to become a
-       loop (TensCalc's ``maxInstructionsPerFunction``, ``compilerOptimization`` and
-       ``minInstructions4loop``).
+       loop (TensCalc's ``maxInstructionsPerFunction`` and ``minInstructions4loop``).
+   * - ``c_flags``
+     - ``None``
+     - C backends only: the compiler's optimization flags, such as ``("-O3",)`` or ``("-Os",)``
+       (TensCalc's ``compilerOptimization``); ``None`` gives ``-O1``, or ``-O0`` above
+       ``c_max_operands_for_o1`` operands.
    * - ``c_ldl_ordering``
      - ``"stages"``
      - C backends only: the ordering of the LDL factorization of the Newton matrix. ``"stages"``
-       orders and factors it stage by stage on ``"c-blocks"`` when the matrix has stages (and so
+       orders and factors it stage by stage on ``"c-blocks"`` when the matrix has stages (the repeated blocks, one per time step, of MPC and MHE problems; and so
        the LU of the equilibrium solver), and by minimum degree elsewhere and on ``"c"``;
        ``"minimum_degree"`` (SuperLU's) and ``"grouped"`` (a minimum degree on groups of rows that
        repeats stage by stage) choose an ordering for every case.
@@ -417,8 +435,8 @@ By default (``scale_inequalities=True``), the solver multiplies each inequality 
 that it starts at :math:`1 \ge 0`, and with ``scale_cost`` it multiplies the cost by a constant
 too. The scaling does not change the outputs: the dual variables, ``mu_`` and the derivatives of the
 Lagrangian are those of the problem as written, whose dual variables satisfy
-:math:`\nabla f + \nabla G' \nu - \nabla F' \lambda = 0`. Only the Newton system (``Hess_``,
-``dHess_``, ``lHess_``, ``b_``, ``dx_``) is that of the scaled problem the solver works on.
+:math:`\nabla f + \nabla G' \nu - \nabla F' \lambda = 0`. Only the Newton system (the special variables ``Hess_``,
+``dHess_``, ``lHess_``, ``b_``, ``dx_`` of the next section) is that of the scaled problem the solver works on.
 
 TensCalc's options that are not listed here are in :doc:`../tenscalc-users`.
 
@@ -435,6 +453,10 @@ the ones most users need; the others serve to inspect the method.
 
 ``nu1_``, ``nu2_``, ...
    Dual variables of the equality constraints, in the same way.
+
+``Lambda1_``, ``Lambda2_``, ...
+   Dual matrices of the matrix inequalities, in the same way, with the shapes of the matrices
+   (symmetric, positive definite, :math:`\mu M^{-1}` on the central path).
 
 ``u_``, ``F_``, ``G_``, ``lambda_``, ``nu_``
    The vectors with all the primal variables, all the inequalities, all the equalities, and their
@@ -482,6 +504,8 @@ The solver recognizes a special variable by its name, so it is created like any 
 
 Only the inequality :math:`x_3 \ge 0`, which is active at the solution (it holds with equality),
 has a nonzero dual variable.
+
+.. _optimization-second-order:
 
 Second-order conditions
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -642,6 +666,183 @@ and the infinity norm of a vector :math:`z`:
    cost_inf = w  # in place of tc.norminf(z)
    constraints_inf = [z <= w, -w <= z]
 
+.. _optimization-structure-warnings:
+
+Warnings about the structure of a problem
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When it generates a solver, :func:`~pytenscalc.solvers.optimize.optimize` (as
+:func:`~pytenscalc.solvers.equilibrium.equilibrium` and :func:`~pytenscalc.solvers.minmax.minmax`)
+looks at which entries of the variables each cost term and each constraint involves, and warns
+about two kinds of structure, naming the entries of the variables and of the constraints as you
+wrote them (``x1[1, 29]``, ``the equality latent_constraints[0] at [1, 29]``):
+
+- :class:`~pytenscalc.solvers.structure.StructureWarning`: the solve may fail. An entry that
+  appears in neither the cost nor any constraint, an equality that depends on no variable,
+  equalities that are linearly dependent, or more generally a Newton matrix singular for every
+  value: the Newton matrix is then singular. An entry that appears only in the one equality that
+  defines it, which nothing else needs, is *removable*: the problem is well posed, but a pivot
+  order (the order in which the factorization eliminates the rows, see
+  :ref:`operations-linear-systems`) fixed from the sparsity pattern (the C backends' LDL) may meet a zero pivot. The checks
+  then go on without the removable entries and their equalities: an entry used only by those
+  equalities is not determined by the problem. When the pivot order of the LDL, fixed from the
+  sparsity pattern, does meet a pivot that vanishes for random values of the entries, the build
+  moves it later and warns with :class:`~pytenscalc.codegen.core.orderings.VanishingPivotWarning`.
+- :class:`~pytenscalc.solvers.structure.DecoupledWarning`: harmless to the solver, but often a
+  modelling slip. Every cost term and constraint of the entry involves no other entry, so its
+  value is set by its own terms and affects nothing else: a control at the end of a horizon whose
+  effect no cost sees, for example. A problem whose entries are all decoupled (a separable
+  problem) gets no warning.
+
+A removable entry often marks a horizon one step too long. In the DC motor's MPC-MHE
+(``examples/mpcmhe_dcmotor.py``), the cost uses only the angle, so the velocity at the end of the
+horizon appears only in its own dynamics equality (removable); the last control and the last
+disturbance then act only on that velocity, and are decoupled. Such a problem still solves with
+the default options; removing the entry and its equality avoids the pivot trouble.
+
+The checks run when the code is generated, not when a solver is loaded from the cache. They are
+Python warnings, which ``warnings.filterwarnings`` can silence or turn into errors:
+
+.. code-block:: python
+
+   import warnings
+
+   warnings.filterwarnings("error", category=tc.StructureWarning)  # stop the build
+   warnings.filterwarnings("ignore", category=tc.DecoupledWarning)
+
+.. _optimization-semidefinite:
+
+Semidefinite constraints
+------------------------
+
+A constraint can also require a square matrix to be positive definite:
+:func:`tc.matrix_ge(X, Y) <pytenscalc.symbolic.constraints.matrix_ge>` requires :math:`X - Y \succ
+0`, and :func:`tc.matrix_le(X, Y) <pytenscalc.symbolic.constraints.matrix_le>` requires :math:`Y -
+X \succ 0`. Both sides are expressions of the same square shape, which may depend on the variables
+in any way (affinely in a semidefinite program, but not only). Problems with such constraints are
+semidefinite programs when everything else is linear, and they appear in control (Lyapunov and
+bounded-real inequalities), in relaxations of combinatorial problems and in statistics. Only
+:func:`tc.optimize <pytenscalc.solvers.optimize.optimize>` accepts them.
+
+An example
+~~~~~~~~~~
+
+The largest eigenvalue of a symmetric matrix :math:`A` is the smallest :math:`t` with
+:math:`tI - A \succeq 0`:
+
+.. math::
+
+   \min_t \; t \quad \text{subject to} \quad tI - A \succ 0.
+
+The constraint is written with ``tc.matrix_ge``, and the output ``Lambda1_`` (see `Special variables
+in the outputs`_) returns the dual matrix of the constraint, which at the solution is
+:math:`vv'` for a unit eigenvector :math:`v` of the largest eigenvalue:
+
+.. code-block:: python
+
+   import numpy as np
+   import pytenscalc as tc
+
+   n = 6
+   a, A = tc.symmetric("A", n)  # a symmetric parameter: its free entries and the matrix
+   t = tc.variable("t")
+   Lambda1 = tc.variable("Lambda1_", n, n)
+   LargestEigenvalue = tc.optimize(
+       objective=t,
+       variables=[t],
+       constraints=[tc.matrix_ge(t * tc.eye(n, n), A)],
+       parameters=[a],
+       outputs={"t": t, "Lambda": Lambda1},
+       options=tc.OptimizeOptions(verbose_level=0),
+   )
+   rng = np.random.default_rng(0)
+   A0 = rng.standard_normal((n, n))
+   A0 = (A0 + A0.T) / 2
+   solver = LargestEigenvalue()
+   solver.set(A=A0, t=np.abs(A0).sum() + 1)  # t above every eigenvalue: strictly feasible
+   result = solver.solve()
+   outputs = solver.get_outputs()
+   values, vectors = np.linalg.eigh(A0)
+   print(result.iterations, outputs["t"] - values[-1])
+   print(np.abs(outputs["Lambda"] - np.outer(vectors[:, -1], vectors[:, -1])).max())
+
+The solver takes 10 Newton steps; the error of the eigenvalue is about 1e-6 and that of the dual
+matrix 3e-6, of the order of the solver's tolerances.
+
+How the solver handles them
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Each matrix inequality :math:`M(u) \succ 0` adds the barrier :math:`-\mu \log\det M(u)` to the
+cost, which grows without bound as :math:`M` approaches a singular matrix. As for the other
+inequalities, the solver works in primal-dual form: the constraint has a dual matrix
+:math:`\Lambda`, symmetric and positive definite, which equals :math:`\mu M^{-1}` on the central
+path (the counterpart of :math:`\lambda_i F_i(u) = \mu`), and :math:`\mathrm{tr}(\Lambda M)` adds to
+:math:`\lambda' F(u)` in the duality gap.
+
+The step of :math:`\Lambda` is eliminated from the Newton system, as in the HKM direction
+(Helmberg, Kojima and Monteiro), a standard choice of Newton direction for semidefinite programs.
+This adds :math:`\mathrm{tr}(M_i M^{-1} M_j \Lambda)` to the entry :math:`(i, j)` of the Hessian,
+for the derivatives :math:`M_i` and :math:`M_j` of :math:`M` with respect to two entries of the
+variables, so that block is dense in the variables that :math:`M` involves.
+
+The line search shortens the step until :math:`M` and :math:`\Lambda` stay positive definite.
+
+Writing problems with matrix inequalities
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Symmetric part
+   The constraint reads only the symmetric part :math:`(M + M')/2` of a matrix that is not
+   symmetric, as for the quadratic form :math:`v'Mv`.
+
+Symmetric matrix variables
+   Build a symmetric matrix unknown with ``x, X = tc.symmetric("X", n)`` (see
+   :ref:`basics-variables`) and pass ``x`` to the solver: it then has the :math:`n(n+1)/2` free
+   entries as unknowns, its start value is the free entries or the full symmetric matrix, and the
+   output ``X`` is the full matrix. A plain matrix variable has :math:`n^2` independent entries; when it enters the problem only through
+   symmetric parts (a matrix inequality, a trace with a symmetric matrix), its antisymmetric part
+   affects nothing and the Newton matrix is singular, unless the cost sets that part, for example
+   with :math:`\|X - X'\|^2` (``tc.norm2(X - X.T)``). The symmetric matrix is better: the Newton block
+   of a matrix inequality, dense in the entries of :math:`X`, has about a quarter of the entries.
+
+A strictly feasible start
+   The start must satisfy every matrix inequality strictly, as for the other inequalities, since
+   the barrier is infinite on the boundary; equalities need not hold at the start. A start is often
+   easy to build from the problem's structure: :math:`X = I` with :math:`\mathrm{diag}(X) = 1`, a
+   variable bound :math:`t` above a bound on the eigenvalues, or the solution of a Lyapunov
+   equation.
+
+Options
+   Matrix inequalities need the default options ``skip_affine=True`` (no affine step, see
+   :ref:`optimization-options`) and ``coupled_alphas=True`` (one step size for all the variables and duals):
+   ``tc.optimize`` raises an error with others.
+
+Log-determinants
+   A cost or constraint with ``tc.logdet(tc.ldl(X))`` (such as the volume of an ellipsoid) is a
+   barrier of its own, since :math:`-\log\det X` grows without bound as :math:`X` approaches a
+   singular matrix, and needs no matrix inequality to keep :math:`X` positive definite.
+   ``tc.ldl`` reads only the lower triangle of its argument, and so do the derivatives: declare
+   :math:`X` symmetric, or, for a full :math:`X`, pass ``(X + X.T) / 2`` to use its symmetric
+   part. Without a matrix inequality, the affine step (``skip_affine=False``) is allowed, and much
+   faster on such problems.
+
+Accuracy
+   The solver stops at a duality gap of ``desired_duality_gap`` (default 1e-5). The errors of the
+   examples below range from about 1e-8 to 1e-4, the larger ones when the solution has low rank
+   (a correlation matrix with several zero eigenvalues), since the matrix's smallest eigenvalues
+   are then of the order of the duality gap; lower ``desired_duality_gap`` for more digits.
+
+Examples
+~~~~~~~~
+
+The folder ``examples/semidefinite`` has seven problems with matrix inequalities or log-determinants,
+each checked against an independent solution: the largest eigenvalue above, a Lyapunov
+certificate, the H-infinity norm of a linear system by the bounded-real lemma, a stabilizing state
+feedback, the semidefinite relaxation of max-cut, the nearest correlation matrix and the
+minimum-volume ellipsoid around points. Each is described, with its results, in
+:ref:`examples-semidefinite`.
+
+.. _optimization-types-of-code:
+
 Types of code
 -------------
 
@@ -798,7 +999,8 @@ On the ``"jax"`` backend, ``solve_batch`` solves many problems of the same class
 the values of some parameters and variables (initial values) with a leading batch dimension; the
 others keep the values set in the solver, the same for every problem. The problems run together
 under ``jax.vmap``, each with its own steps, status and number of iterations, until the last one
-stops. The solver's own values do not change::
+stops. The solver's own values do not change; for a ``"jax"`` build of a least-squares solver with
+parameters ``A`` (``N``-by-``n``) and ``b``::
 
    result = solver.solve_batch({"A": As, "b": bs}, max_iter=50)  # As: (100, N, n), bs: (100, N)
    result["status"]  # one per problem
@@ -886,6 +1088,8 @@ list and remove them (they take the same argument ``cache``):
 The cache is managed by the package ``pedigrees``, which is part of the repository
 (``packages/pedigrees``) and can cache the outputs of any function (:doc:`../pedigrees/guide`).
 
+.. _optimization-equilibrium:
+
 Nash equilibria
 ---------------
 
@@ -943,6 +1147,10 @@ column with probabilities :math:`d`, and player 1 pays :math:`u' A d` to player 
    print(np.round(outputs["u"], 4), np.round(outputs["d"], 4))  # [0.4 0.6] [0.4 0.6]
    print(round(float(outputs["value"]), 4))  # 0.2
 
+This game is zero-sum (``objective2`` is ``-objective1``), so the call warns with
+:class:`~pytenscalc.solvers.equilibrium.ZeroSumWarning` that :func:`~pytenscalc.solvers.minmax.minmax`
+solves it faster (see `Min-max problems`_).
+
 A game with latent variables :math:`z = u + d`, where player 1 minimizes
 :math:`\|z - 1\|^2 + \|u\|^2` and player 2 minimizes :math:`\|z + 1\|^2 + \|d\|^2`; the
 equilibrium is :math:`u = 1`, :math:`d = -1`, :math:`z = 0`:
@@ -990,6 +1198,38 @@ sign, so that a pivot that cancels near the solution does not stop the solver (o
 whose stage LU orders its pivots by the stages, the separate option ``stage_lu_pivot_threshold``
 applies, default 0: off); ``lu_refinement_steps`` (default 2) then refines the Newton direction
 with the same factors, to recover the accuracy lost. 0 turns either off.
+
+On ``"c"``, the LU's pivot order comes from random values of the entries of :math:`W`, chosen when
+the code is generated. On some problems, every such order grows the entries of the factors by many
+orders of magnitude on the real matrices, and the solves fail. The argument ``typical_instance`` of
+:func:`~pytenscalc.solvers.equilibrium.equilibrium`, the values of the parameters and of a start
+by name, as given to the ``set_<name>`` methods, makes the generator compute :math:`W` at the start
+of a solve from that instance and order the LU from its values instead. On the min-max MPC-MHE of
+the TensCalc paper (``examples/tenscalc_paper/mpcmhe_arx.py``), the random order fails 18 solves of
+100 at a horizon of 158 and every solve at 1000; the order from one typical instance fails none of
+100, 200 and 30 at horizons 158, 398 and 1000, in about 5 Newton steps.
+
+.. code-block:: python
+   :class: no-test
+
+   Solver = tc.equilibrium(
+       ...,  # the problem, as above
+       backend="c",
+       typical_instance={"A": A0, "u": u_start, "d": d_start},
+   )
+
+A zero-sum game, whose ``objective2`` is ``-objective1``, is solved faster by
+:func:`~pytenscalc.solvers.minmax.minmax`, whose Newton matrix is symmetric and factored with LDL,
+with no typical instance to choose. For such a game,
+:func:`~pytenscalc.solvers.equilibrium.equilibrium` builds the solver as written but issues a
+:class:`~pytenscalc.solvers.equilibrium.ZeroSumWarning`, which gives the call of
+:func:`~pytenscalc.solvers.minmax.minmax` that solves the same game. With latent variables, they
+and their equalities go to one player, among that player's variables and constraints; a game
+qualifies when that player's constraints do not depend on the other player's variables, directly
+or through the latent equalities (:func:`~pytenscalc.solvers.equilibrium.is_zero_sum`). On the
+min-max MPC-MHE of the TensCalc paper, on ``"c"``, the min-max version takes 87, 270 and 992
+microseconds per Newton step at horizons of 158, 398 and 1000, against 140, 607 and 2,041 for LU
+with a typical instance; ``use_ldl`` took 1,664 at 158.
 
 Min-max problems
 ----------------

@@ -9,6 +9,13 @@ The arithmetic is the Python loop's, operation by operation (``tc_min``/``tc_max
 
 The loop prints nothing unless compiled with ``-D<PREFIX>_VERBOSE=<level>`` (the levels of
 ``verbose_level``); :func:`make_c_solve` compiles the library with the options' level.
+
+Compiled with ``-D<PREFIX>_ITERATION_TIMES`` (for example through the option ``c_flags``), the loop
+also records the time at its start, at the start of each iteration and at its end, and the library
+exports ``int <prefix>_iteration_times(double *times, int size)``, which copies at most ``size`` of
+the times of the last solve (seconds, from an arbitrary origin) and returns their number: a
+diagnostic of the time of each Newton step (:func:`iteration_times`), shared by the instances of
+the library.
 """
 
 from __future__ import annotations
@@ -71,7 +78,10 @@ def generate_ipm_loop(
         sizes (tuple[int, int, int]): numbers of primal variables, equality constraints and
             inequality constraints (``nU``, ``nG``, ``nF``).
         inertia_desired (tuple[int, int] | None): for a min-max, the numbers of positive
-            eigenvalues of the Newton matrix and of negative ones of the maximizer's block.
+            eigenvalues of the Newton matrix and of negative ones of the maximizer's block; for an
+            optimization with matrix inequalities (which ``nF`` counts, ``n`` for an ``n`` by
+            ``n`` matrix, but the Newton matrix does not), those of the Newton matrix; ``None``
+            for ``(nU, nF + nG)``.
 
     Returns:
         tuple[str, str]: the source of the loop (for ``generate_c``'s ``extra_source``) and its
@@ -86,9 +96,10 @@ def generate_ipm_loop(
     adjust_add_eye = set_add_eye and options.adjust_add_eye_to_hessian
     use_inertia = options.use_inertia
     tolerance_d = getattr(options, "add_eye_to_hessian_d_tolerance", float("inf"))
-    positive_desired, negative_desired = (nU, nF + nG) if not minmax else inertia_desired
+    positive_desired, negative_desired = inertia_desired or (nU, nF + nG)
     P = prefix
     V = f"{prefix.upper()}_VERBOSE"
+    T = f"{prefix.upper()}_ITERATION_TIMES"
     n = _number
     alpha_min = n(options.alpha_min)
     alpha_max = n(options.alpha_max)
@@ -116,6 +127,37 @@ def generate_ipm_loop(
         "#define PRINT3(...) printf(__VA_ARGS__)",
         "#else",
         "#define PRINT3(...) ((void)0)",
+        "#endif",
+        f"#ifdef {T}",
+        "#include <time.h>",
+        "#define TC_STAMPS_MAX 1024",
+        f"static double {P}_stamps[TC_STAMPS_MAX];",
+        f"static int {P}_stamp_count=0;",
+        "static void tc_stamp(void)",
+        "{",
+        "#if defined(__APPLE__)",  # CLOCK_MONOTONIC counts whole microseconds on macOS
+        "  double now = 1e-9 * (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);",
+        "#else",
+        "  struct timespec t;",
+        "#if defined(_WIN32)",
+        "  timespec_get(&t, TIME_UTC);",
+        "#else",
+        "  clock_gettime(CLOCK_MONOTONIC, &t);",
+        "#endif",
+        "  double now = (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;",
+        "#endif",
+        f"  if ({P}_stamp_count < TC_STAMPS_MAX) {P}_stamps[{P}_stamp_count++] = now;",
+        "}",
+        f"TC_EXPORT int {P}_iteration_times(double *times, int size)",
+        "{",
+        f"  for (int k=0; k<size && k<{P}_stamp_count; k++) times[k]={P}_stamps[k];",
+        f"  return {P}_stamp_count;",
+        "}",
+        "#define STAMP() tc_stamp()",
+        f"#define RESET_STAMPS() ({P}_stamp_count=0)",
+        "#else",
+        "#define STAMP() ((void)0)",
+        "#define RESET_STAMPS() ((void)0)",
         "#endif",
         "",
         "/* min and max as Python's: the first argument unless the second is smaller (larger) */",
@@ -149,6 +191,8 @@ def generate_ipm_loop(
         "  (void)curvature; (void)first; (void)second; (void)factor_u; (void)factor_eq;",
         "  (void)tries; (void)change; (void)positive; (void)negative; (void)small_grad;",
         "  (void)small_eq; (void)tc_min; (void)tc_max; (void)set_scalar;",
+        "  RESET_STAMPS();",
+        "  STAMP();",
         "",
     ]
     if equilibrium:
@@ -226,6 +270,7 @@ def generate_ipm_loop(
     w("iteration=1;")
     w("} else for (;;) {")
     w("iteration++;")
+    w("STAMP();")
     w('PRINT3("%4d:", iteration);')
     w("/* exit conditions */")
     w("if (iteration > max_iter) {")
@@ -411,7 +456,8 @@ def generate_ipm_loop(
     elif set_add_eye:
         w('PRINT3("%6.1f%6.1f", log10(add_eye_u), log10(add_eye_eq));')
 
-    if equilibrium and not adjust_add_eye:
+    affine = nF > 0 and not options.skip_affine
+    if equilibrium and not adjust_add_eye and not affine:
         w("compute_direction(s);")
     if nF == 0:
         w(set_("_set_alpha_primal", alpha_max))
@@ -420,8 +466,63 @@ def generate_ipm_loop(
         w(f'PRINT3("%8.1e", {alpha_max});')
         w(call("_update_primal_dual"))
     else:
-        w("/* line search */")
         set_alpha = set_("_set_alpha_primal", "alpha_primal")
+        if affine:
+            w("/* line search along the affine direction */")
+            min_affine = f"{get('_get_min_inequality_affine')};"
+            w(call("_get_max_alphas_affine", "&alpha_primal", "&alpha_dual_ineq"))
+            w(f"alpha_largest=tc_min(tc_min({alpha_max}, alpha_primal), alpha_dual_ineq);")
+            w(f"if (alpha_largest >= {alpha_min}) {{")
+            w("alpha_primal=alpha_largest;")
+            w(set_alpha)
+            w(f"ineq={min_affine}")
+            w("if (ineq < 0) {")
+            w(f"alpha_primal={alpha_min};")
+            w(set_alpha)
+            w(f"ineq={min_affine}")
+            w("if (ineq > 0) {")
+            w("alpha_primal=alpha_largest*0.95;")
+            w(f"while (alpha_primal >= {alpha_min}) {{")
+            w(set_alpha)
+            w(f"ineq={min_affine}")
+            w("if (ineq >= 0) break;")
+            w("alpha_primal=alpha_primal/2;")
+            w("}")
+            w(f"if (alpha_primal < {alpha_min}) {{")
+            w("alpha_primal=0.0;")
+            w(set_alpha)
+            w("}")
+            w("} else {")
+            w("alpha_primal=0.0;")
+            w(set_alpha)
+            w("}")
+            w("}")
+            w("} else {")
+            w("alpha_primal=0.0;")
+            w(set_alpha)
+            w("}")
+            w(set_("_set_alpha_dual_inequalities", "alpha_primal"))
+            w('PRINT3("%8.1e", alpha_primal);')
+            w("/* barrier parameter from the gap after the affine step */")
+            if nG > 0:
+                w(
+                    f"small_eq=norminf_eq <= 1e-3 || "
+                    f"norminf_eq <= {n(1e2 * options.equal_tolerance)};"
+                )
+            else:
+                w("small_eq=1;")
+            w(f"if (alpha_primal > {n(options.alpha_max / 2)} && small_eq) {{")
+            w(f"first=tc_min(tc_max({get('_get_rho')}, 0.0), 1.0);")
+            w("first=" + "*".join(["first"] * options.delta) + ";")
+            w('PRINT3("%8.1e", first);')
+            w(f"mu=tc_max(first*gap/{nF}.0, mu_min);")
+            w(set_("_set_mu", "mu"))
+            w("} else {")
+            w('PRINT3(" -sigm- ");')
+            w("}")
+            if equilibrium:
+                w("compute_direction(s);")
+        w("/* line search */")
         min_inequality = f"{get('_get_min_inequality')};"
         w(call("_get_max_alphas", "&alpha_primal", "&alpha_dual_ineq"))
         if options.coupled_alphas:
@@ -483,32 +584,34 @@ def generate_ipm_loop(
         w(call("_update_primal_dual"))
         w('PRINT3("%8.1e%8.1e%8.1e", alpha_primal, alpha_dual_ineq, alpha_dual_eq);')
 
-        w("/* update of the barrier parameter (skipAffine) */")
-        small_grad = max(1e-4 if variant == "optimize" else 1e-3, options.grad_tolerance)
-        w(f"small_grad=norminf_grad <= {n(small_grad)};")
-        if nG > 0:
-            w(f"small_eq=norminf_eq <= {n(max(1e-5, options.equal_tolerance))};")
-        else:
-            w("small_eq=1;")
-        w(f"if (alpha_primal > {n(options.alpha_max / 2)} && small_grad && small_eq) {{")
-        w(f"mu=tc_max(mu_min, tc_min({n(options.mu_factor_aggressive)}*mu, pow(mu, 1.5)));")
-        w(set_("_set_mu", "mu"))
-        w('PRINT3(" * ");')
-        w("} else {")
-        w("if (alpha_primal < 0.1) {")
-        w("mu=tc_min(mu0, 1.1*mu);")
-        w(set_("_set_mu", "mu"))
-        w(call("_init_dual_inequalities"))
-        w('PRINT3("^");')
-        w("} else if (" + ("1" if equilibrium else "alpha_primal > 0.99 && small_eq") + ") {")
-        w(f"mu=tc_max(mu*{n(options.mu_factor_conservative)}, mu_min);")
-        w(set_("_set_mu", "mu"))
-        w('PRINT3("v");')
-        w("} else {")
-        w('PRINT3("=");')
-        w("}")
-        w("PRINT3(\"%c%c\", small_grad ? 'g' : ' ', small_eq ? 'e' : ' ');")
-        w("}")
+        if not affine:
+            # with the affine step, mu was set from sigma before the line search
+            small_grad = max(1e-4 if variant == "optimize" else 1e-3, options.grad_tolerance)
+            w("/* update of the barrier parameter (skipAffine) */")
+            w(f"small_grad=norminf_grad <= {n(small_grad)};")
+            if nG > 0:
+                w(f"small_eq=norminf_eq <= {n(max(1e-5, options.equal_tolerance))};")
+            else:
+                w("small_eq=1;")
+            w(f"if (alpha_primal > {n(options.alpha_max / 2)} && small_grad && small_eq) {{")
+            w(f"mu=tc_max(mu_min, tc_min({n(options.mu_factor_aggressive)}*mu, pow(mu, 1.5)));")
+            w(set_("_set_mu", "mu"))
+            w('PRINT3(" * ");')
+            w("} else {")
+            w("if (alpha_primal < 0.1) {")
+            w("mu=tc_min(mu0, 1.1*mu);")
+            w(set_("_set_mu", "mu"))
+            w(call("_init_dual_inequalities"))
+            w('PRINT3("^");')
+            w("} else if (" + ("1" if equilibrium else "alpha_primal > 0.99 && small_eq") + ") {")
+            w(f"mu=tc_max(mu*{n(options.mu_factor_conservative)}, mu_min);")
+            w(set_("_set_mu", "mu"))
+            w('PRINT3("v");')
+            w("} else {")
+            w('PRINT3("=");')
+            w("}")
+            w("PRINT3(\"%c%c\", small_grad ? 'g' : ' ', small_eq ? 'e' : ' ');")
+            w("}")
         w(
             f"if (alpha_primal < {alpha_min} && alpha_dual_ineq < {alpha_min} "
             f"&& alpha_dual_eq < {alpha_min}) {{"
@@ -560,6 +663,7 @@ def generate_ipm_loop(
     )
     w("fflush(stdout);")
     w("#endif")
+    w("STAMP();")
     w("*iterations=iteration-1;")
     w("return status;")
 
@@ -628,3 +732,26 @@ def make_c_solve(library: ctypes.CDLL, prefix: str, variant: str, options: Optim
 def verbose_flags(prefix: str, options: OptimizeOptions) -> tuple[str, ...]:
     """Compiler flags that make the library print at the options' verbose level."""
     return (f"-D{prefix.upper()}_VERBOSE={options.verbose_level}",)
+
+
+def iteration_times(solver: Any) -> list[float]:
+    """The times of the last solve of a C solver compiled with ``-D<PREFIX>_ITERATION_TIMES``
+    (through the option ``c_flags``): its start, the start of each iteration and its end.
+
+    Args:
+        solver (Any): an instance of a class generated for the C backend.
+
+    Returns:
+        list[float]: the times (seconds, from an arbitrary origin): the start, the start of each
+        iteration (the last one only tests the exit conditions) and the end; ``np.diff`` gives
+        the initialization, the time of each Newton step and the last test.
+
+    Raises:
+        AttributeError: when the library was compiled without the macro.
+    """
+    function = getattr(solver._library, f"{solver._prefix}_iteration_times")
+    function.restype = ctypes.c_int
+    count = function(None, ctypes.c_int(0))
+    times = (ctypes.c_double * count)()
+    function(times, ctypes.c_int(count))
+    return list(times)

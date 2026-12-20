@@ -28,6 +28,7 @@ Example (a zero-sum matrix game in mixed policies)::
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -46,11 +47,141 @@ from .optimize import (
     replace_placeholders,
     solver_generator,
     start_code,
+    typical_inputs,
     unscale_duals,
     write_solver,
 )
 from .options import EquilibriumOptions
-from .problem import pack_expressions, pack_variables, parse_constraints
+from .problem import (
+    ParsedConstraints,
+    pack_expressions,
+    pack_variables,
+    parse_constraints,
+    refuse_matrix_inequalities,
+    variables_in,
+)
+from .structure import Player, check_structure, reaches_latent
+
+
+def is_zero_sum(
+    objective1: Expression,
+    objective2: Expression,
+    parsed1: ParsedConstraints,
+    parsed2: ParsedConstraints,
+    variables1: Sequence[Expression],
+    variables2: Sequence[Expression],
+    latent_variables: Sequence[Expression],
+    latent_equalities: Sequence[Expression] = (),
+) -> int | None:
+    """Whether a game is zero-sum in a form that :func:`~pytenscalc.solvers.minmax.minmax` can
+    solve, and the player to which the latent variables are attached there.
+
+    Player 2's cost must be structurally minus player 1's (``objective2=-J`` with
+    ``objective1=J``, or the reverse), and the latent variables are attached to one player, ``p``:
+    the other player's constraints depend on neither player ``p``'s variables nor the latent
+    variables, and player ``p``'s constraints depend neither on the other player's variables nor
+    on the latent entries that those variables move through the latent equalities
+    (:func:`~pytenscalc.solvers.structure.reaches_latent`). The equilibrium is then the saddle
+    point of the min-max problem in which player ``p`` owns the latent variables and the latent
+    equalities: the other player's view of the latent variables, through the latent equalities,
+    differs from player ``p``'s only through player ``p``'s constraints, which those conditions
+    rule out (for an MPC-MHE, by causality: the past outputs that the maximizer's noise bounds use
+    do not depend on the future inputs). :func:`equilibrium` warns for such games, since the
+    min-max solver factors its symmetric Newton matrix with LDL and is faster.
+
+    Args:
+        objective1 (Expression): cost of player 1.
+        objective2 (Expression): cost of player 2.
+        parsed1 (ParsedConstraints): constraints of player 1.
+        parsed2 (ParsedConstraints): constraints of player 2.
+        variables1 (Sequence[Expression]): variables of player 1.
+        variables2 (Sequence[Expression]): variables of player 2.
+        latent_variables (Sequence[Expression]): latent variables.
+        latent_equalities (Sequence[Expression]): the expressions of the latent constraints,
+            which must be zero.
+
+    Returns:
+        int | None: the player to which the latent variables are attached, 1 or 2 (1 when either
+        would do, as when no constraint uses the latent variables), or None when the game does
+        not qualify.
+    """
+    if not objective2.same_as(-objective1):
+        return None
+    latent = {v.name for v in latent_variables}
+    players = [
+        (parsed1, list(variables1), list(variables2)),
+        (parsed2, list(variables2), list(variables1)),
+    ]
+    for p in (1, 2):
+        attached, own, others = players[p - 1]
+        other_parsed = players[2 - p][0]
+        other_used = variables_in(other_parsed.equalities + other_parsed.inequalities)
+        if other_used.keys() & ({v.name for v in own} | latent):
+            continue
+        constraints = attached.equalities + attached.inequalities
+        if variables_in(constraints).keys() & {v.name for v in others}:
+            continue
+        if variables_in(constraints).keys() & latent and reaches_latent(
+            latent_equalities, latent_variables, others, own, constraints
+        ):
+            continue
+        return p
+    return None
+
+
+class ZeroSumWarning(UserWarning):
+    """Warning of :func:`equilibrium` for a zero-sum game, which
+    :func:`~pytenscalc.solvers.minmax.minmax` solves faster."""
+
+
+def zero_sum_advice(
+    variables1: Sequence[Expression],
+    variables2: Sequence[Expression],
+    latent_variables: Sequence[Expression],
+    latent_player: int,
+) -> str:
+    """The message of :class:`ZeroSumWarning`: how to write a zero-sum game for
+    :func:`~pytenscalc.solvers.minmax.minmax`.
+
+    Args:
+        variables1 (Sequence[Expression]): variables of player 1.
+        variables2 (Sequence[Expression]): variables of player 2.
+        latent_variables (Sequence[Expression]): latent variables.
+        latent_player (int): the player to which the latent variables are attached
+            (:func:`is_zero_sum`).
+
+    Returns:
+        str: the message.
+    """
+
+    def names(variables: Sequence[Expression]) -> str:
+        return "[" + ", ".join(v.name for v in variables) + "]"
+
+    min_variables, max_variables = list(variables1), list(variables2)
+    min_constraints, max_constraints = "constraints1", "constraints2"
+    if latent_variables:
+        if latent_player == 1:
+            min_variables += latent_variables
+            min_constraints += " + latent_constraints"
+        else:
+            max_variables += latent_variables
+            max_constraints += " + latent_constraints"
+    return (
+        "the game is zero-sum (objective2 is minus objective1): tc.minmax solves it faster, "
+        "factoring its symmetric Newton matrix with LDL, with no typical instance to choose (on "
+        "the TensCalc paper's MPC-MHE, per Newton step: 1.6 to 2.2 times faster than LU, 19 "
+        "times faster than LDL on W'W at N = 158). Write it as "
+        f"tc.minmax(objective=objective1, min_variables={names(min_variables)}, "
+        f"max_variables={names(max_variables)}, min_constraints={min_constraints}, "
+        f"max_constraints={max_constraints}, ...)"
+        + (
+            f": the latent variables and their constraints go to player {latent_player}, "
+            "whose constraints do not see how the other player moves them"
+            if latent_variables
+            else ""
+        )
+        + "."
+    )
 
 
 class EquilibriumMixin(OptimizerMixin):
@@ -78,6 +209,7 @@ def equilibrium(
     compiler: str | None = None,
     folder: str | Path | None = None,
     cache: bool | str | Path = True,
+    typical_instance: Mapping[str, Any] | None = None,
 ) -> None:
     """Generate a solver class for a Nash equilibrium (``class2equilibriumLatentCS``), or load it
     from the cache when it was generated before.
@@ -89,6 +221,9 @@ def equilibrium(
 
     Instances of the class have ``set_<name>`` for each parameter and each variable (its initial
     value), ``solve`` and ``get_outputs``, as those of :func:`~pytenscalc.solvers.optimize`.
+    For a zero-sum game (:func:`is_zero_sum`), it warns (:class:`ZeroSumWarning`) and tells how to
+    write the game for :func:`~pytenscalc.solvers.minmax.minmax`, which is faster.
+
     Output expressions may use the placeholders ``P1lambda1_``, ``P1nu1_``, ``P2lambda1_``,
     ``P2nu1_``, ... (duals of the constraints of each player, in order), ``P1xnu1_``,
     ``P2xnu1_``, ... (duals of the latent constraints), ``mu_``, ``Hess_`` (Newton matrix),
@@ -118,6 +253,15 @@ def equilibrium(
         folder (str | Path | None): folder for the generated files, which are then neither looked
             up in the cache nor saved there; default an entry of the cache.
         cache (bool | str | Path): the cache folder, as in :func:`~pytenscalc.solvers.optimize`.
+        typical_instance (Mapping[str, Any] | None): on the backend ``"c"``, the values of the
+            parameters and of the variables (a start, latent variables included), by name, of a
+            typical instance: the pivot order of the LU of the Newton matrix comes from its value
+            at the start of a solve from there (:func:`~pytenscalc.solvers.optimize.
+            typical_inputs`, with ``mu0 = 1``), instead of random values, whose order can grow
+            the factors' entries by many orders of magnitude on the real matrices (not in
+            TensCalc, whose ``sparsity_lu.m`` can read a saved matrix). Ignored on the other
+            backends and with ``use_ldl``, which factors with LDL. Part of the key of the
+            cache.
 
     Returns:
         type: the class (this function's body writes its code into ``folder``; its decorator
@@ -141,8 +285,31 @@ def equilibrium(
     parsed2 = parse_constraints(constraints2, prefix="P2")
     parsed_latent1 = parse_constraints(latent_constraints, prefix="P1x")
     parsed_latent2 = parse_constraints(latent_constraints, prefix="P2x")
+    refuse_matrix_inequalities(parsed1, parsed2, parsed_latent1, solver="equilibrium")
     if parsed_latent1.inequalities:
         raise ValueError("latent constraints cannot be inequalities")
+    check_structure(
+        {"variables1": variables1, "latent_variables": latent_variables, "variables2": variables2},
+        {
+            "constraints1": list(constraints1),
+            "latent_constraints": latent_constraints,
+            "constraints2": list(constraints2),
+        },
+        [
+            Player(f, ["variables1", "latent_variables"], ["constraints1", "latent_constraints"]),
+            Player(g, ["latent_variables", "variables2"], ["constraints2", "latent_constraints"]),
+        ],
+    )
+    latent_player = is_zero_sum(
+        f, g, parsed1, parsed2, variables1, variables2, latent_variables,
+        parsed_latent1.equalities,
+    )  # fmt: skip
+    if latent_player is not None:
+        warnings.warn(
+            zero_sum_advice(variables1, variables2, latent_variables, latent_player),
+            ZeroSumWarning,
+            stacklevel=3,
+        )
     Gu = pack_expressions(parsed1.equalities)
     Fu = pack_expressions(parsed1.inequalities)
     Gd = pack_expressions(parsed2.equalities)
@@ -188,21 +355,16 @@ def equilibrium(
             code,
             output_expressions,
         ),
-        "P1xnu": dual_vector(
-            "P1xnu__",
-            parsed_latent1.equalities,
-            parsed_latent1.nu_placeholders,
-            code,
-            output_expressions,
-        ),
-        "P2xnu": dual_vector(
-            "P2xnu__",
-            parsed_latent2.equalities,
-            parsed_latent2.nu_placeholders,
-            code,
-            output_expressions,
-        ),
     }
+    for player, parsed_latent in ((1, parsed_latent1), (2, parsed_latent2)):
+        name = f"P{player}xnu"
+        duals[name] = dual_vector(
+            f"{name}__",
+            parsed_latent.equalities,
+            parsed_latent.nu_placeholders,
+            code,
+            output_expressions,
+        )
 
     special = declare_equilibrium(code, (f, g), (u, d, x), (Gu, Gd, H), (Fu, Fd), duals, options)
     output_expressions = unscale_duals(
@@ -235,4 +397,9 @@ def equilibrium(
             f"{special['nG']} equality constraints, {special['nF']} inequality constraints."
         ),
     }
-    write_solver(code, backend, classname, Path(folder), "equilibrium", options, info, compiler)
+    typical = None
+    if typical_instance is not None and backend == "c" and not options.use_ldl:
+        typical = typical_inputs(code, typical_instance, options)
+    write_solver(
+        code, backend, classname, Path(folder), "equilibrium", options, info, compiler, typical
+    )

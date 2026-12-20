@@ -33,8 +33,7 @@ Building expressions
   sorted, where [TC]_ (Section 8) lists only the removal of ``+0``, ``×0`` and ``×1``.
   *(TensCalc)* pyTensCalc also keeps a ``ones`` factor that TensCalc lost and removes unused
   summations. *(pyTensCalc)*
-- Constraints can be written with ``>=`` and ``<=``, besides ``==``, ``>`` and ``<``
-  (``matrix_ge`` and ``matrix_le`` exist as expressions, but the solvers do not accept them yet).
+- Constraints can be written with ``>=`` and ``<=``, besides ``==``, ``>`` and ``<``.
   *(pyTensCalc)*
 
 Symbolic processing of the solvers
@@ -44,10 +43,26 @@ Symbolic processing of the solvers
   of the inequality multipliers, which are then updated as :math:`\lambda (1 + \alpha
   \Delta\lambda/\lambda)`; [TC]_ (the linearization of the optimality conditions) solves for
   :math:`\Delta\lambda`. *(TensCalc)*
+- **Matrix inequalities.** :func:`tc.optimize <pytenscalc.solvers.optimize.optimize>` accepts ``matrix_ge`` and
+  ``matrix_le``, which TensCalc's solvers refuse, through the log-det barrier in primal-dual form
+  (the HKM direction of semidefinite programming): each matrix :math:`M(u)` (its symmetric part)
+  has a dual matrix :math:`\Lambda`, whose step :math:`\Delta\Lambda = \mu M^{-1} - \Lambda -
+  \mathrm{sym}(M^{-1}\,\Delta M\,\Lambda)` is eliminated from the Newton system; the Hessian block
+  gets :math:`\mathrm{tr}(M_i M^{-1} M_j \Lambda)`. With :math:`\Lambda = \mu M^{-1}` eliminated
+  instead (a primal barrier), each decrease of :math:`\mu` changes the gradient, which then never
+  gets small enough for the fast decrease of :math:`\mu`: 100 Newton steps did not reach the
+  tolerance on the largest eigenvalue of a 4 by 4 matrix, against 10. The line search halves the
+  step until :math:`M` and :math:`\Lambda` stay positive definite (the pivots of their LDL
+  factorizations); the affine step and uncoupled step sizes are not available with them. The
+  equilibrium and min-max solvers refuse matrix inequalities. *(pyTensCalc)*
 - **Equilibrium.** Only the full Newton matrix is built (``smaller_newton_matrix=False``), where
   [TC]_ eliminates :math:`\Delta\lambda`, and the multiples of the identity of
   ``add_eye_to_hessian`` are not added to it. The option ``use_ldl`` factors the normal equations
-  :math:`W'W` with LDL instead of factoring the Newton matrix :math:`W` with LU. *(TensCalc)*
+  :math:`W'W` with LDL instead of factoring the Newton matrix :math:`W` with LU. *(TensCalc)* A
+  zero-sum game issues a warning that advises the min-max solver, and the argument
+  ``typical_instance`` orders the LU of the C backend from the values of :math:`W` at
+  a given instance, where [TC]_ orders it from random values or from a saved matrix
+  (``typical_values`` of ``sparsity_lu.m``). *(pyTensCalc)*
 - **Latent variables.** Equilibria may have latent variables :math:`x`, with equalities
   :math:`H(u, d, x) = 0` and a multiplier per player, which [TC]_'s algorithm does not have.
   *(TensCalc)*
@@ -63,8 +78,8 @@ Code generation
 - The C solver loop is generated from pyTensCalc's Python solver loop, and gives the same iterates
   bit for bit; it is not TensCalc's template ``ipmPD_CSsolver.c``. *(pyTensCalc)*
 - The scalar instructions are split into ``noinline`` functions of at most 300 operands, compiled
-  with ``-O1`` (``-O0`` above a million operands); [TC]_ uses 100 instructions per function and
-  ``-Ofast``. *(pyTensCalc)*
+  with ``-O1`` (``-O0`` above 3 million operands); [TC]_ uses 100 instructions per function and
+  compiles with ``-O0`` by default (option ``compilerOptimization``). *(pyTensCalc)*
 - Runs of at least 8 similar instructions of any type become loops, as do the terms of long
   instructions and copies; [TC]_ (Remark 7.1) loops over runs of at least 50 instructions, and only
   for ``sum``, ``sumprod`` and ``div``. *(pyTensCalc)*
@@ -76,7 +91,7 @@ Code generation
   matrices and ``splu``). These are closer to TensCalc's option of factoring with UMFPACK than to
   permutations fixed when the code is generated. *(pyTensCalc)*
 - Not kept: the cmex and MATLAB class wrappers, UMFPACK's atomic factorizations, the typical values
-  that guide the orderings, and the assembly output. Added: the cache of generated solvers
+  that guide the orderings (``tc.equilibrium``'s ``typical_instance`` sets the pivot order of its LU on ``"c"`` instead), and the assembly output. Added: the cache of generated solvers
   (:doc:`the package pedigrees <pedigrees/guide>`). *(pyTensCalc)*
 
 The solver loop
@@ -107,7 +122,20 @@ These apply to minimization and equilibrium; the min-max solver has its own sect
   ``max_iter`` is 200 by default. *(TensCalc)* A starting point on or outside the boundary of the
   inequalities stops with the status ``VIOLATED_CONSTRAINTS`` instead of producing NaN.
   *(pyTensCalc)*
-- **Not ported:** Mehrotra's correction (``skip_affine=False``) and the sensitivity outputs.
+- **Affine step.** With ``skip_affine=False``, each iteration first takes a step along the
+  affine direction (the Newton direction with :math:`\mu = 0`), sets :math:`\mu` to
+  :math:`\sigma \lambda'F / n_F` with :math:`\sigma` the gap the step would reach relative to the
+  current one, raised to ``delta`` (2 or 3), and then steps along the direction with Mehrotra's
+  correction, as TensCalc's ``ipmPD_CS.m``. The default, ``skip_affine=True``, is that of TensCalc
+  since 2022 (``ipmPD_CStimesLambda.m``). In minimization, the update of :math:`\lambda` stays
+  multiplicative, as in ``ipmPD_CStimesLambda.m``, where ``ipmPD_CS.m``'s is additive.
+  *(pyTensCalc)* On the lasso and the soft-margin SVM of [TC]_ at N = 25, it takes 8.4 and 7.0
+  Newton steps per solve on average, against 15.6 and 18.1 without it and 9.4 and 8.1 in [TC]_'s
+  runs. It has no recovery from short steps (no raise of :math:`\mu` nor reset of the
+  multipliers): started from :math:`\mu_0 = 10^{-3}`, the square-root lasso of TensCalc's
+  ``robustRegressL1.m`` does not converge in 100 steps, while it converges in 8 from
+  :math:`\mu_0 = 1` (the script's value) and in 13 without the affine step. *(TensCalc)*
+- **Not ported:** the sensitivity outputs.
 
 The min-max solver
 ------------------
@@ -144,6 +172,9 @@ The min-max solver
   :math:`\|g\| \le \delta_s`. *(TensCalc)* Two errors of TensCalc are fixed: the update of the
   multiples compares their value, not a flag, with the maximum, and the equality constraints of
   both players are stacked, not put side by side. *(pyTensCalc)*
+- **Affine step.** ``skip_affine=False`` works as in the solver loop above, with Mehrotra's
+  correction signed as each block of the right-hand side. TensCalc's ``ipmPDminmax_CS.m`` has no
+  affine step, although its C loop does. *(pyTensCalc)*
 - Not checked: whether the schedule of the multiples meets [MM]_'s stability condition (46).
 
 Linear algebra
@@ -152,8 +183,13 @@ Linear algebra
 - **LDL.** The ordering is SuperLU's minimum degree on the structure of :math:`A + A'`
   (``MMD_AT_PLUS_A``), not SYMAMD as in [TC]_; on ``c-blocks``, the Newton matrix is ordered and
   factored on the stages of its blocks where it has them (``c_ldl_ordering="stages"``, the
-  default). *(pyTensCalc)* The factorization reads only the
-  lower triangle. *(pyTensCalc)* The inertia is taken from the signs of ``ldl_d``, which [TC]_
+  default). *(pyTensCalc)* Every ordering eliminates a structurally zero diagonal entry only after
+  it is filled: the scalar orderings postpone it until one of its neighbours is eliminated, the
+  stage orderings that do not are rejected (the matrix is then factored entry by entry), and
+  ``python-sparse`` moves from QDLDL to that fixed ordering once QDLDL meets a zero pivot. [TC]_
+  does nothing of the kind: its SYMAMD ordering avoided these pivots on the paper's soft-margin SVM
+  at N = 10, where SuperLU's minimum degree did not. *(pyTensCalc)* The factorization reads only
+  the lower triangle. *(pyTensCalc)* The inertia is taken from the signs of ``ldl_d``, which [TC]_
   leaves out. *(TensCalc)*
 - **LU.** The ordering is chosen with threshold pivoting 0.01 on random values in [1, 1.5]
   *(TensCalc)*, computed with SuperLU *(pyTensCalc)*; [TC]_ uses COLAMD on values in [0, 1].

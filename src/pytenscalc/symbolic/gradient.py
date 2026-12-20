@@ -13,13 +13,45 @@ from __future__ import annotations
 from .arithmetic import full
 from .componentwise import function
 from .constructors import as_expression, eye, zeros
-from .linalg import det, inv, mldivide, trace
+from .linalg import det, inv, mldivide
 from .node import FACTORIZATION_KINDS, Expression, ExpressionKey
 from .shaping import concatenate, reshape, subsref, vec2tensor
 from .tprod import tprod
 
 # kinds whose factorization operands are differentiated through the factorized matrix
 _USES_FACTORIZATION: frozenset[str] = frozenset({"det", "logdet", "traceinv", "inv", "mldivide"})
+
+# factorizations that read only the lower triangle of their matrix
+_LOWER_TRIANGLE_KINDS: frozenset[str] = frozenset({"ldl", "lu_sym"})
+
+
+def _lower_subscripts(n: int) -> list[int]:
+    """Row-major position of ``(max(i, j), min(i, j))`` for each ``(i, j)`` of an ``n x n``
+    matrix, in row-major order."""
+    return [max(i, j) * n + min(i, j) for i in range(n) for j in range(n)]
+
+
+def _mirror_lower(matrix_gradient: Expression) -> Expression:
+    """Derivative of ``tril(A) + tril(A, -1)'`` from the derivative of ``A``.
+
+    The factorizations in ``_LOWER_TRIANGLE_KINDS`` factor that matrix, whatever the upper triangle
+    of ``A`` holds. Its derivative takes entry ``(i, j)`` of the derivative of ``A`` from
+    ``(max(i, j), min(i, j))``: a permutation of subscripts, with no arithmetic, after which the
+    derivatives of the upper triangle of ``A`` are no longer used.
+
+    Args:
+        matrix_gradient (Expression): the derivative of ``A``, of shape ``(n, n) + x.shape``.
+
+    Returns:
+        Expression: the derivative of the factored matrix, of the same shape.
+    """
+    shape = matrix_gradient.shape
+    n = shape[0]
+    trailing = shape[2:]
+    rows = _lower_subscripts(n)
+    flat = reshape(matrix_gradient, (n * n,) + trailing)
+    mirrored = subsref(flat, (rows,) + tuple(range(m) for m in trailing))
+    return reshape(mirrored, shape)
 
 
 def gradient(f: object, x: Expression) -> Expression:
@@ -99,13 +131,18 @@ def _gradient_rule(
     if kind == "variable":
         if f.parameters == x.parameters and f.shape == x.shape:
             return eye(f_shape + x_shape)
+        if f.name == x.name:
+            raise ValueError(f"variable {x.name} appears with two shapes or structures")
         return zeros(f_shape + x_shape)
 
     operands = f.operands
 
     def grad(operand: Expression) -> Expression:
         if kind in _USES_FACTORIZATION and operand.kind in FACTORIZATION_KINDS:
-            return _gradient(operand.operands[0], x, memo)
+            matrix_gradient = _gradient(operand.operands[0], x, memo)
+            if operand.kind in _LOWER_TRIANGLE_KINDS:
+                return _mirror_lower(matrix_gradient)
+            return matrix_gradient
         return _gradient(operand, x, memo)
 
     if kind == "subsref":
@@ -156,13 +193,20 @@ def _gradient_rule(
         operand = operands[0]
         labels = tuple(range(1, operand.ndim + 1))
         return tprod(derivative(operand, *parameters), labels, grad(operand), labels + x_labels)
+    # d logdet(A) = trace(inv(A) dA) = sum_ij inv(A)[j, i] dA[i, j]: the inverse and a sparse
+    # contraction cost n^3 + n^2 nU, where solving with the whole dA (trace(mldivide(F, dA)),
+    # TensCalc's rule) costs n^3 nU (fewer operands and faster Newton steps on the ellipsoid)
     if kind == "logdet":
-        return trace(mldivide(operands[0], grad(operands[0])))
+        return tprod(inv(operands[0]), (-2, -1), grad(operands[0]), (-1, -2) + x_labels)
     if kind == "det":
-        return det(operands[0]) * trace(mldivide(operands[0], grad(operands[0])))
+        return det(operands[0]) * tprod(
+            inv(operands[0]), (-2, -1), grad(operands[0]), (-1, -2) + x_labels
+        )
     if kind == "traceinv":
-        factor = operands[0]
-        return -trace(mldivide(factor, mldivide(factor, grad(factor))))
+        # d trace(inv(A)) = -trace(inv(A) inv(A) dA)
+        inverse = inv(operands[0])
+        square = tprod(inverse, (1, -1), inverse, (-1, 2))
+        return -tprod(square, (-2, -1), grad(operands[0]), (-1, -2) + x_labels)
     if kind == "mldivide":
         a, b = operands
         sigma = len(f_shape)

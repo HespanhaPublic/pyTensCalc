@@ -29,6 +29,7 @@ in JAX or in C.
    guide/operations
    guide/computation
    guide/optimization
+   guide/examples
    guide/debugging
 
 .. toctree::

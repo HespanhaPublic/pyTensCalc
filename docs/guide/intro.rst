@@ -24,10 +24,13 @@ pyTensCalc is aimed at optimizations that must be solved many times, fast. With 
 problems with up to a few thousand variables and constraints, solved in a few milliseconds, or
 about a hundred for the largest MPC problems timed. With ``"c-blocks"``, whose code does not grow
 with the size of the problem, they can be larger when their structure repeats, as in MPC and MHE
-over long horizons; the largest timed so far have up to about 5000 variables and 4000 constraints,
-solved in 7 to 50 milliseconds. The variables to optimize can be tensors of any number of
-dimensions, and the cost function and constraints are written as formulas with Python operators on
-symbolic tensors.
+over long horizons: problems with about 5000 variables and 4000 constraints are solved in 7 to
+50 milliseconds, and no limit was reached up to the largest timed, MPC and MHE problems with 36000
+to 85000 unknowns (about 1 second per solve for the largest that converge) and a smoothing problem
+with 500000 unknowns and 400000 inequalities (0.74 seconds), built in at most about 2 minutes;
+``"c"`` took 19 minutes and 18 GB of memory to build a problem with 50000 unknowns. The variables
+to optimize can be tensors of any number of dimensions, and the cost function and constraints are
+written as formulas with Python operators on symbolic tensors.
 
 The solvers use primal-dual interior-point methods: algorithms that stay strictly inside the
 inequality constraints and approach their boundary only as they converge, updating the variables
@@ -211,7 +214,7 @@ number of blocks, so it is the backend for large problems: on these problems its
 to 1.1 times as long as those of ``"c"``, and it builds the largest of them in 2.2 seconds
 against 17. On
 the largest MPC problems of the benchmarks, it is much faster: on a quadcopter over 500 samples
-(about 3500 variables), each of its Newton steps takes 0.15 times as long as one of ``"c"`` (19
+(about 3500 variables), each of its Newton steps (the iterations of the solver) takes 0.15 times as long as one of ``"c"`` (19
 against 124 ms per solve), and on a combined MPC and MHE of a unicycle, 0.10 times (50 against 884
 ms per solve).
 
@@ -225,8 +228,9 @@ all the backends and CVXPYgen, are in the repository's
 Reading this guide
 ------------------
 
-To solve a first optimization, read :doc:`install` (with its check example); :doc:`basics`, up to
-"Symbolic variables"; and in :doc:`optimization`, "A first example", "The solver class", "When a
+To solve a first optimization, read :doc:`install` (with its check example); :doc:`basics`, through
+"Symbolic variables"; in :doc:`operations`, "Arithmetic operations" and "Comparisons and
+constraints"; and in :doc:`optimization`, "A first example", "The solver class", "When a
 solve fails", "Repeated solves" and "Writing problems for the solver". :doc:`debugging` helps when
 a solve fails. The rest can wait until it is needed: :doc:`computation` (code generation for
 computations other than the solvers), the tensor product and the linear algebra of

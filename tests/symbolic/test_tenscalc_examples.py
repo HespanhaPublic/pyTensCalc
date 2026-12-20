@@ -80,6 +80,15 @@ def _linear_algebra_values() -> dict[str, np.ndarray]:
     return {"A": a, "As": _symmetric(a), "B": rng.normal(size=(N, n))}
 
 
+def _lower(d: np.ndarray) -> np.ndarray:
+    """Derivative with respect to a full matrix ``A`` factored by ``ldl``, from the derivative
+    ``d`` with respect to the symmetric matrix ``tril(A) + tril(A, -1)'`` that ``ldl`` factors
+    (last two axes): ``d[i, j] + d[j, i]`` below the diagonal, ``d[i, i]`` on it, 0 above it."""
+    swapped = np.swapaxes(d, -1, -2)
+    lower = np.tril(np.ones(d.shape[-2:]), -1)
+    return (d + swapped) * lower + d * np.eye(d.shape[-1])
+
+
 def _d_inverse(a: np.ndarray) -> np.ndarray:
     """``d inv(A) / dA``: entry ``(:, :, i, j)`` is ``-inv(A) e_ij inv(A)``."""
     inverse = np.linalg.inv(a)
@@ -110,7 +119,8 @@ def _inverse_t(a):
 
 
 # name: (expression, numpy value, dy/dA, dy/dAs, comparison of the gradients with finite
-# differences: "close", "fixdiff" (ldl of a nonsymmetric A, see below) or None
+# differences: "close" or None; ldl reads the lower triangle of its matrix, and so do its
+# derivatives (``_lower``), which testLinearAlgebra.m's ``fixdiff`` works around for TensCalc
 LINEAR_ALGEBRA = {
     "mldivide_lu": (
         lambda A, As, B: tc.mldivide(tc.lu(A), B),
@@ -123,15 +133,15 @@ LINEAR_ALGEBRA = {
         lambda A, As, B: tc.mldivide(tc.ldl(As), B),
         lambda a, s, b: np.linalg.solve(s, b),
         _zero(N, n, N, N),
-        lambda a, s, b: np.einsum("akij,kb->abij", _d_inverse(s), b),
+        lambda a, s, b: _lower(np.einsum("akij,kb->abij", _d_inverse(s), b)),
         "close",
     ),
     "mldivide_ldl_nonsymmetric": (
         lambda A, As, B: tc.mldivide(tc.ldl(A), B),
         lambda a, s, b: np.linalg.solve(_symmetric(a), b),
-        None,
-        None,
-        None,
+        lambda a, s, b: _lower(np.einsum("akij,kb->abij", _d_inverse(s), b)),
+        _zero(N, n, N, N),
+        "close",
     ),
     "det_lu": (
         lambda A, As, B: tc.det(tc.lu(A)),
@@ -144,7 +154,7 @@ LINEAR_ALGEBRA = {
         lambda A, As, B: tc.det(tc.ldl(As)),
         lambda a, s, b: np.linalg.det(s),
         _zero(N, N),
-        lambda a, s, b: np.linalg.det(s) * _inverse_t(s),
+        lambda a, s, b: _lower(np.linalg.det(s) * _inverse_t(s)),
         "close",
     ),
     "traceinv_lu": (
@@ -158,15 +168,15 @@ LINEAR_ALGEBRA = {
         lambda A, As, B: tc.traceinv(tc.ldl(As)),
         lambda a, s, b: np.trace(np.linalg.inv(s)),
         _zero(N, N),
-        lambda a, s, b: -np.linalg.inv(s) @ np.linalg.inv(s),
+        lambda a, s, b: _lower(-np.linalg.inv(s) @ np.linalg.inv(s)),
         "close",
     ),
     "traceinv_ldl_nonsymmetric": (
         lambda A, As, B: tc.traceinv(tc.ldl(A)),
         lambda a, s, b: np.trace(np.linalg.inv(_symmetric(a))),
-        lambda a, s, b: -np.linalg.inv(s) @ np.linalg.inv(s),
+        lambda a, s, b: _lower(-np.linalg.inv(s) @ np.linalg.inv(s)),
         _zero(N, N),
-        "fixdiff",
+        "close",
     ),
     "logdet_lu": (
         lambda A, As, B: tc.logdet(tc.lu(A)),
@@ -179,15 +189,15 @@ LINEAR_ALGEBRA = {
         lambda A, As, B: tc.logdet(tc.ldl(As)),
         lambda a, s, b: np.log(np.linalg.det(s)),
         _zero(N, N),
-        lambda a, s, b: np.linalg.inv(s),
+        lambda a, s, b: _lower(np.linalg.inv(s)),
         "close",
     ),
     "logdet_ldl_nonsymmetric": (
         lambda A, As, B: tc.logdet(tc.ldl(A)),
         lambda a, s, b: np.log(np.linalg.det(_symmetric(a))),
-        lambda a, s, b: np.linalg.inv(s),
+        lambda a, s, b: _lower(np.linalg.inv(s)),
         _zero(N, N),
-        "fixdiff",
+        "close",
     ),
     "diag": (
         lambda A, As, B: tc.diag(A),
@@ -228,25 +238,16 @@ LINEAR_ALGEBRA = {
         lambda A, As, B: tc.inv(tc.ldl(As)),
         lambda a, s, b: np.linalg.inv(s),
         _zero(N, N, N, N),
-        lambda a, s, b: _d_inverse(s),
+        lambda a, s, b: _lower(_d_inverse(s)),
         "close",
     ),
 }
 
 
-def _fixdiff(computed: np.ndarray, numerical: np.ndarray) -> np.ndarray:
-    """``fixdiff`` of testLinearAlgebra.m, for a scalar function of the nonsymmetric ``A``
-    factorized with ldl: ``ldl`` reads the lower triangle, so a finite difference on an entry
-    below the diagonal moves two entries of the symmetric matrix, while the symbolic gradient
-    differentiates with respect to the symmetric matrix. The lower triangles agree once the
-    strictly lower finite differences are halved."""
-    return np.tril(computed) - np.tril(numerical, -1) / 2 - np.diag(np.diag(numerical))
-
-
 @pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("name", list(LINEAR_ALGEBRA))
 def test_linear_algebra(name: str, backend: str, tmp_path) -> None:
-    expression, value, d_a, d_as, check = LINEAR_ALGEBRA[name]
+    expression, value, d_a, d_as, _ = LINEAR_ALGEBRA[name]
     values = _linear_algebra_values()
     A = tc.variable("A", N, N)
     As = tc.variable("As", N, N)
@@ -263,13 +264,10 @@ def test_linear_algebra(name: str, backend: str, tmp_path) -> None:
     np.testing.assert_allclose(got[1], d_a(a, s, b), rtol=1e-10, atol=1e-12)
     np.testing.assert_allclose(got[2], d_as(a, s, b), rtol=1e-10, atol=1e-12)
     numerical_a = _numerical_gradient(lambda t: value(t, s, b), a)
-    numerical_s = _numerical_gradient(lambda t: value(a, t, b), s)
-    if check == "fixdiff":
-        np.testing.assert_allclose(_fixdiff(got[1], numerical_a), 0, atol=1e-6)
-        np.testing.assert_allclose(_fixdiff(got[2], numerical_s), 0, atol=1e-6)
-    else:
-        np.testing.assert_allclose(got[1], numerical_a, rtol=1e-6, atol=1e-6)
-        np.testing.assert_allclose(got[2], numerical_s, rtol=1e-6, atol=1e-6)
+    # As enters only through ldl, which reads its lower triangle
+    numerical_s = _numerical_gradient(lambda t: value(a, _symmetric(t), b), s)
+    np.testing.assert_allclose(got[1], numerical_a, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(got[2], numerical_s, rtol=1e-6, atol=1e-6)
 
 
 # ----------------------------------------------------------------------
@@ -574,16 +572,21 @@ def test_logdet(backend: str, tmp_path) -> None:
         "logdetLUAS": np.log(np.linalg.det(a_masked)),
         "logdetLDLAS": np.log(np.linalg.det(a_masked)),
         "mldLUAS": inverse,
-        "glogdetLDLAS": _numerical_gradient(lambda t: np.log(np.linalg.det(t * mask)), a),
+        # ldl reads the lower triangle, and so do its derivatives
+        "glogdetLDLAS": _numerical_gradient(
+            lambda t: np.log(np.linalg.det(_symmetric(t * mask))), a
+        ),
         "glogdetLUAS": _numerical_gradient(lambda t: np.log(np.linalg.det(t * mask)), a),
         "traceinvLUAS": np.trace(inverse),
         "traceinvLDLAS": np.trace(inverse),
-        "gtraceinvLDLAS": _numerical_gradient(lambda t: np.trace(np.linalg.inv(t * mask)), a),
+        "gtraceinvLDLAS": _numerical_gradient(
+            lambda t: np.trace(np.linalg.inv(_symmetric(t * mask))), a
+        ),
         "gtraceinvLUAS": _numerical_gradient(lambda t: np.trace(np.linalg.inv(t * mask)), a),
         "invLUAS": inverse,
         "invLDLAS": inverse,
         # not checked by testLogDet.m
-        "ginvLDLAS": _numerical_gradient(lambda t: np.linalg.inv(t * mask), a),
+        "ginvLDLAS": _numerical_gradient(lambda t: np.linalg.inv(_symmetric(t * mask)), a),
     }
     for name, value in expected.items():
         np.testing.assert_allclose(got[name], value, rtol=1e-6, atol=1e-6, err_msg=name)

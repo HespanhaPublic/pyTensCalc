@@ -255,7 +255,8 @@ def _solve_traced(
         options (OptimizeOptions): the options.
         sizes (tuple[int, int, int]): ``nU``, ``nG``, ``nF``.
         variant (str): ``"optimize"``, ``"equilibrium"`` or ``"minmax"``.
-        inertia_desired (tuple[int, int] | None): for a min-max, the desired inertia.
+        inertia_desired (tuple[int, int] | None): for a min-max, or an optimization with matrix
+            inequalities, the desired inertia; ``None`` for ``(nU, nF + nG)``.
         mu0 (Any): initial barrier parameter.
         max_iter (Any): maximum number of iterations.
         add_eye (Any): initial multiples of the identity (u, d, eq), shape (3,).
@@ -283,9 +284,7 @@ def _solve_traced(
             obj._set_add_eye_d(add_eye_d)
         obj._set_add_eye_u(add_eye_u)
         obj._set_add_eye_eq(add_eye_eq)
-    positive_desired, negative_desired = nU, nF + nG
-    if minmax:
-        positive_desired, negative_desired = inertia_desired
+    positive_desired, negative_desired = inertia_desired or (nU, nF + nG)
 
     obj._init_primal()
     violated = jnp.asarray(False)
@@ -691,7 +690,8 @@ def _jax_solve_function(obj: Any, variant: str) -> Callable[..., Any]:
         return cached
     options = obj.options
     sizes = tuple(obj.sizes)
-    inertia_desired = tuple(obj.inertia_desired) if variant == "minmax" else None
+    inertia_desired = getattr(obj, "inertia_desired", None)
+    inertia_desired = None if inertia_desired is None else tuple(inertia_desired)
     has_outputs = bool(obj.output_names)
     template = _Traced.view(obj)
 
@@ -715,6 +715,15 @@ def _add_eye_array(add_eye_to_hessian: float | tuple[float, ...]) -> np.ndarray:
     return np.array(add_eye_values(add_eye_to_hessian)[:3], dtype=float)
 
 
+def _refuse_affine(obj: Any) -> None:
+    """Refuse a solver built with ``skip_affine=False``: the JAX loop has no affine step (the
+    Python loop, ``loop="python"``, runs it on the JAX backend)."""
+    if not obj.options.skip_affine:
+        raise NotImplementedError(
+            'the JAX loop has no affine step (skip_affine=False): use loop="python"'
+        )
+
+
 def ipm_solve_jax(
     obj: Any,
     mu0: float = 1.0,
@@ -735,9 +744,13 @@ def ipm_solve_jax(
     Returns:
         SolveResult: status, iterations and time (that of the call, which includes the
         compilation on the first call of the class).
+
+    Raises:
+        NotImplementedError: with ``skip_affine=False``, which only the Python and C loops have.
     """
     if variant not in VARIANTS:
         raise ValueError(f"variant must be one of {VARIANTS} (not {variant!r})")
+    _refuse_affine(obj)
     function = _jax_solve_function(obj, variant)
     start = time.perf_counter()
     inputs, status, iterations, _ = function(
@@ -790,7 +803,11 @@ def ipm_solve_batch(
         dict[str, Any]: ``status`` and ``iterations`` (numpy arrays, one entry per problem),
         ``outputs`` (the outputs by name, numpy arrays with the batch dimension first) and
         ``time`` (seconds of the call).
+
+    Raises:
+        NotImplementedError: with ``skip_affine=False``, which only the Python and C loops have.
     """
+    _refuse_affine(obj)
     if not values:
         raise ValueError("give at least one value with a batch dimension")
     names = set(obj._INPUTS)

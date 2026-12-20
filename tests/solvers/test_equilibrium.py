@@ -20,10 +20,13 @@ def _make_solver(backend: str, tmp_path, name: str, **kwargs) -> object:
     return tc.equilibrium(backend=backend, classname=name, folder=folder, **kwargs)()
 
 
+@pytest.mark.parametrize("skip_affine, use_ldl", [(True, False), (False, False), (False, True)])
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_matrix_game(backend, tmp_path):
+def test_matrix_game(backend, skip_affine, use_ldl, tmp_path):
     """``TCgames.m``: mixed policies of a zero-sum matrix game, against the value of the linear
-    program."""
+    program; also with the affine step, with LU and with LDL."""
+    if backend == "jax" and not skip_affine:
+        pytest.skip("the JAX loop has no affine step")
     rows, columns = 12, 6
     A0 = np.random.default_rng(0).random((rows, columns))
     A1 = tc.variable("A1", rows, columns)
@@ -35,6 +38,7 @@ def test_matrix_game(backend, tmp_path):
         variables2=[d], constraints1=[tc.sum(u) == 1, u >= 0],
         constraints2=[tc.sum(d) == 1, d >= 0], parameters=[A1],
         outputs={"u": u, "d": d, "J": J1, "P1lambda": tc.variable("P1lambda1_", rows)},
+        options=tc.EquilibriumOptions(verbose_level=0, skip_affine=skip_affine, use_ldl=use_ldl),
     )  # fmt: skip
     solver.set_A1(A0)
     solver.set_u(np.full(rows, 1 / rows))
@@ -180,3 +184,81 @@ def test_scaling_is_transparent(backend, tmp_path):
     for values in results[1:]:
         for key in outputs:
             np.testing.assert_allclose(values[key], results[0][key], atol=1e-6, err_msg=key)
+
+
+def test_zero_sum_detection():
+    """``is_zero_sum``: player 2's cost minus player 1's, written either way, each player's
+    constraints free of the other's variables, and the latent variables attached to a player whose
+    constraints use only the latent entries that the other player's variables do not move."""
+    from pytenscalc.solvers.equilibrium import is_zero_sum
+    from pytenscalc.solvers.problem import parse_constraints
+
+    u = tc.variable("u", 3)
+    d = tc.variable("d", 2)
+    x = tc.variable("x", 2)
+    J = tc.norm2(u) - tc.norm2(d) + tc.norm2(x)
+
+    # x[0] follows u[0] and d[0]; x[1] follows x[0] and d[1]
+    latent = [x[0] == u[0] + d[0], x[1] == x[0] * d[1]]
+    # x[1] follows d only
+    latent_d = [x[0] == d[0], x[1] == x[0] + d[1]]
+
+    def check(objective1, objective2, constraints1, constraints2, latent=latent) -> int | None:
+        parsed1 = parse_constraints(constraints1, prefix="P1")
+        parsed2 = parse_constraints(constraints2, prefix="P2")
+        expressions = [c.operands[0] for c in latent]
+        return is_zero_sum(objective1, objective2, parsed1, parsed2, [u], [d], [x], expressions)
+
+    assert check(J, -J, [u >= 0], [d <= 1]) == 1
+    assert check(-J, J, [u >= 0], [d <= 1]) == 1
+    assert check(J, -2 * J, [u >= 0], [d <= 1]) is None
+    assert check(J, tc.norm2(d), [u >= 0], [d <= 1]) is None
+    assert check(J, -J, [u >= d[0]], [d <= 1]) is None  # player 1's constraint on d
+    # player 2's constraint on x, which u moves: player 1's view of x differs from player 2's
+    assert check(J, -J, [u >= 0], [d <= x]) is None
+    # on x, which only d moves: the latent variables attach to player 2
+    assert check(J, -J, [u >= 0], [d <= x], latent_d) == 2
+    assert check(J, -J, [u >= 0], [d[1] <= x[1]], latent_d) == 2
+    assert check(J, -J, [u >= 0], [d >= u[0]], latent_d) is None  # player 2's constraint on u
+    # player 1's constraint on x, which only u moves: attached to player 1
+    latent_u = [x[0] == u[0], x[1] == x[0] + u[1]]
+    assert check(J, -J, [u[:2] >= x], [d <= 1], latent_u) == 1
+    assert check(J, -J, [u[:2] >= x], [d <= 1], latent) is None  # d moves x
+
+
+def test_zero_sum_warning(tmp_path):
+    """A zero-sum game warns (``ZeroSumWarning``), with the call of ``tc.minmax`` that solves it:
+    the latent variables and their constraints go to the player they are attached to; a game
+    that is not zero-sum does not warn."""
+    import warnings
+
+    from pytenscalc.solvers.equilibrium import ZeroSumWarning
+
+    u = tc.variable("u", 3)
+    d = tc.variable("d", 2)
+    x = tc.variable("x", 2)
+    J = tc.norm2(u) - tc.norm2(d) + tc.norm2(x)
+
+    def build(name: str, **kwargs) -> None:
+        tc.equilibrium(variables1=[u], variables2=[d], options=QUIET, folder=tmp_path / name,
+                       **kwargs)  # fmt: skip
+
+    with pytest.warns(ZeroSumWarning) as record:
+        build("plain", objective1=tc.norm2(u - d[0]), objective2=-tc.norm2(u - d[0]),
+              constraints1=[u >= 0], constraints2=[d <= 1])  # fmt: skip
+    (message,) = [str(w.message) for w in record if w.category is ZeroSumWarning]
+    assert "min_variables=[u], max_variables=[d]" in message
+    assert "min_constraints=constraints1, max_constraints=constraints2" in message
+    assert "latent" not in message
+    # x follows d only, and player 2's constraints use it: attached to player 2
+    with pytest.warns(ZeroSumWarning) as record:
+        build("latent", objective1=J, objective2=-J, constraints1=[u >= 0],
+              constraints2=[d <= x], latent_variables=[x],
+              latent_constraints=[x[0] == d[0], x[1] == x[0] + d[1]])  # fmt: skip
+    (message,) = [str(w.message) for w in record if w.category is ZeroSumWarning]
+    assert "max_variables=[d, x]" in message
+    assert "max_constraints=constraints2 + latent_constraints" in message
+    assert "go to player 2" in message
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ZeroSumWarning)
+        build("not_zero_sum", objective1=tc.norm2(u - d[0]), objective2=tc.norm2(d - 1))

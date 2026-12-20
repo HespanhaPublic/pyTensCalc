@@ -18,12 +18,15 @@ Example::
 """
 
 from .codegen.core.block_instructions import ScalarNodesWarning
+from .codegen.core.orderings import VanishingPivotWarning
 from .solvers import (
+    DecoupledWarning,
     EquilibriumOptions,
     MinmaxOptions,
     OptimizeOptions,
     SolveResult,
     Status,
+    StructureWarning,
     equilibrium,
     minmax,
     optimize,
@@ -124,6 +127,7 @@ from .symbolic.linalg import (
 from .symbolic.node import (
     Expression,
     ExpressionKey,
+    Structure,
 )
 from .symbolic.shaping import (
     concatenate,
@@ -138,6 +142,17 @@ from .symbolic.shaping import (
     transpose,
     vec2tensor,
     vstack,
+)
+from .symbolic.structured import (
+    diagonal,
+    hankel,
+    structured,
+    structured_from,
+    structured_matrix,
+    structured_value,
+    symmetric,
+    symmetric_from,
+    toeplitz,
 )
 from .symbolic.substitute import substitute, substitute_all
 from .symbolic.tprod import einsum, tprod

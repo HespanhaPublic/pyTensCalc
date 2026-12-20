@@ -7,18 +7,18 @@
     "longest_statement_operands": 18,
     "loops": 193,
     "operands": 39771,
-    "source_bytes": 189232,
+    "source_bytes": 190173,
     "state_doubles": 12556
   },
   "l1l2_50 c-blocks": {
     "functions": 91,
     "groups": 58,
-    "instructions": 2229,
+    "instructions": 2215,
     "largest_function_operands": 300,
     "longest_statement_operands": 28,
-    "loops": 364,
+    "loops": 355,
     "operands": 8496,
-    "source_bytes": 236612,
+    "source_bytes": 237168,
     "state_doubles": 20665
   },
   "l2_50": {
@@ -29,18 +29,18 @@
     "longest_statement_operands": 100,
     "loops": 42,
     "operands": 6486,
-    "source_bytes": 55688,
+    "source_bytes": 56607,
     "state_doubles": 2100
   },
   "l2_50 c-blocks": {
     "functions": 31,
     "groups": 29,
-    "instructions": 348,
+    "instructions": 337,
     "largest_function_operands": 296,
     "longest_statement_operands": 15,
-    "loops": 100,
+    "loops": 94,
     "operands": 1070,
-    "source_bytes": 46343,
+    "source_bytes": 47010,
     "state_doubles": 2955
   },
   "mpc_unicycle_20": {
@@ -51,18 +51,18 @@
     "longest_statement_operands": 37,
     "loops": 217,
     "operands": 25670,
-    "source_bytes": 271726,
+    "source_bytes": 272632,
     "state_doubles": 6024
   },
   "mpc_unicycle_20 c-blocks": {
     "functions": 117,
     "groups": 71,
-    "instructions": 2479,
+    "instructions": 2451,
     "largest_function_operands": 300,
     "longest_statement_operands": 87,
-    "loops": 526,
+    "loops": 495,
     "operands": 12527,
-    "source_bytes": 306470,
+    "source_bytes": 306157,
     "state_doubles": 12921
   },
   "sls_box_40_8": {
@@ -73,18 +73,18 @@
     "longest_statement_operands": 80,
     "loops": 92,
     "operands": 6638,
-    "source_bytes": 59042,
+    "source_bytes": 60038,
     "state_doubles": 1128
   },
   "sls_box_40_8 c-blocks": {
     "functions": 39,
     "groups": 38,
-    "instructions": 246,
+    "instructions": 233,
     "largest_function_operands": 267,
     "longest_statement_operands": 38,
-    "loops": 116,
+    "loops": 105,
     "operands": 646,
-    "source_bytes": 54310,
+    "source_bytes": 54844,
     "state_doubles": 1616
   }
 }

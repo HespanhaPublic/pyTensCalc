@@ -495,8 +495,9 @@ def test_copies_computed_in_place() -> None:
 
 def test_shifted_slices_evaluate_their_function_once() -> None:
     """sin and cos of two shifted slices of one vector (as the unicycle's dynamics): each
-    function becomes one step over the union of the slices, the fills of cos(0) before its
-    steps go, and the values do not change."""
+    function becomes one step over the union of the slices (the graph's
+    :func:`~pytenscalc.symbolic.slices.sink_slices`), the fills of cos(0) before its steps go,
+    and the values do not change."""
     x = tc.variable("x", 3, 8)
     later = x[2, 1:]
     earlier = x[2, :-1]
@@ -510,7 +511,6 @@ def test_shifted_slices_evaluate_their_function_once() -> None:
     steps = [i for i in program.instructions if i.type == "componentwise"]
     names = sorted((i.parameters[0], i.counts) for i in steps)
     assert names == [("cos", (8,)), ("sin", (3,)), ("sin", (3,)), ("sin", (8,))]
-    assert program.merged_componentwise == 2
     assert program.dead_fills > 0
     assert not any(i.type == "load" and i.parameters == 1.0 for i in program.instructions)
     _check(code)

@@ -354,6 +354,8 @@ class _Unit:
         items (list[tuple[str, int]]): its C code, in pieces with the number of operands each
             (for the split into functions).
         loops (bool): whether a piece uses the loop index ``i`` of the scalar runs.
+        fused (list[int]): for a loop nest fused with the next ones (:func:`_fuse_nests`), the
+            block instructions it computes, its own first; else empty.
     """
 
     instruction: int
@@ -361,6 +363,7 @@ class _Unit:
     reads: set[int] = field(default_factory=set)
     items: list[tuple[str, int]] = field(default_factory=list)
     loops: bool = False
+    fused: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -381,6 +384,8 @@ class BlockCCode:
         scalar_instructions (int): number of scalar instructions (of the ``scalar`` nodes).
         nest_texts (list[str]): the C text of each loop nest of the groups (outside the
             ``scalar`` nodes), in order, for the scaling tests.
+        nest_instructions (list[list[int]]): the block instructions that each loop nest of
+            ``nest_texts`` computes (several for a fused nest).
     """
 
     source: str
@@ -394,6 +399,7 @@ class BlockCCode:
     loop_nests: int
     scalar_instructions: int
     nest_texts: list[str]
+    nest_instructions: list[list[int]]
 
     @property
     def group_count(self) -> int:
@@ -1163,6 +1169,118 @@ def _nest_code(instruction: BlockInstruction, base: list[int], constant: str) ->
     return outer.wrap("\n".join(body), hoist)
 
 
+# instruction types whose loop nests may be fused with their neighbours (_fuse_nests)
+_FUSIBLE_TYPES = frozenset({"load", "product", "sum", "div", "componentwise", "min", "max"})
+
+
+def _injective(counts: tuple[int, ...], strides: tuple[int, ...]) -> bool:
+    """Whether distinct points of the box reach distinct positions (checked as mixed-radix: each
+    coordinate's stride, by size, beyond the span of the smaller ones)."""
+    span = 0
+    for stride, n in sorted((abs(s), n) for s, n in zip(strides, counts) if n > 1):
+        if stride <= span:
+            return False
+        span += stride * (n - 1)
+    return True
+
+
+def _fusible(instruction: BlockInstruction) -> bool:
+    """Whether a loop nest may join a fused nest: one statement per point, no triangle, and a
+    target written once per point (no summed coordinate, distinct points at distinct
+    entries)."""
+    target = instruction.target
+    return (
+        instruction.type in _FUSIBLE_TYPES
+        and instruction.triangle is None
+        and target is not None
+        and all(s != 0 for s, n in zip(target.strides, instruction.counts) if n > 1)
+        and _injective(instruction.counts, target.strides)
+    )
+
+
+def _joins(run: list[BlockInstruction], instruction: BlockInstruction) -> bool:
+    """Whether a loop nest can be fused after the nests of ``run`` (computed in that order) with
+    the same values: the same box; it reads the last one's target at the same index; it reads
+    the storage of a target of the run only at that target's entries, at the same index; and it
+    writes no storage that the run reads or writes."""
+    last = run[-1]
+    if instruction.counts != last.counts or not _fusible(instruction):
+        return False
+    assert last.target is not None and instruction.target is not None
+    if last.target not in instruction.operands:
+        return False
+    for member in run:
+        target = member.target
+        assert target is not None
+        if instruction.target.storage == target.storage or any(
+            instruction.target.storage == a.storage for a in member.operands
+        ):
+            return False
+        if any(a.storage == target.storage and a != target for a in instruction.operands):
+            return False
+    return True
+
+
+def _fused_code(run: list[BlockInstruction], base: list[int]) -> list[str]:
+    """The C lines of one loop nest that computes the nests of ``run`` point by point, each
+    statement in the run's order (see :func:`_joins`)."""
+    nest = _Nest(run[0].counts, None)
+    statements = []
+    for instruction in run:
+        target = instruction.target
+        assert target is not None
+        place = nest.address("m", base[target.storage] + target.offset, target.strides)
+        x = [nest.address("m", base[a.storage] + a.offset, a.strides) for a in instruction.operands]
+        statements.append(_nest_statement(instruction, place, x, "", ""))
+    return nest.wrap("\n".join(statements))
+
+
+def _fuse_nests(
+    groups: list[list[int]], units: list[_Unit], program: BlockProgram, base: list[int]
+) -> int:
+    """Fuse runs of adjacent loop nests of each group whose each nest reads what the previous
+    one writes at the same index (:func:`_joins`): the first unit of a run gets the fused nest
+    and the others none. The values stay the same bit for bit, since each statement is computed
+    with the same operands. Returns the number of nests removed."""
+    removed = 0
+
+    def is_nest(unit: _Unit) -> bool:
+        return program.instructions[unit.instruction].type != "scalar" and len(unit.items) == 1
+
+    for group in groups:
+        runs: list[list[int]] = []
+        for u in group:
+            unit = units[u]
+            instruction = program.instructions[unit.instruction]
+            if (
+                runs
+                and runs[-1]
+                and is_nest(unit)
+                and _joins(
+                    [program.instructions[units[v].instruction] for v in runs[-1]], instruction
+                )
+            ):
+                runs[-1].append(u)
+            elif is_nest(unit) and _fusible(instruction):
+                runs.append([u])
+            else:
+                runs.append([])
+        for run in runs:
+            if len(run) < 2:
+                continue
+            first = units[run[0]]
+            lines = _fused_code([program.instructions[units[u].instruction] for u in run], base)
+            # the operands of each nest, plus one for the fused nest (as for any nest)
+            size = sum(units[u].items[0][1] for u in run) - (len(run) - 1)
+            first.items = [("\n".join(lines), size)]
+            first.fused = [units[u].instruction for u in run]
+            for u in run[1:]:
+                first.reads |= units[u].reads
+                units[u].items = []
+            removed += len(run) - 1
+    return removed
+
+
 def _copy_code(
     destination: str,
     destination_access: tuple[int, tuple[int, ...]],
@@ -1209,6 +1327,7 @@ def generate_c_blocks(
     max_operands_per_function: int = MAX_OPERANDS_PER_FUNCTION,
     min_instructions_for_loop: int = MIN_INSTRUCTIONS_FOR_LOOP,
     ldl_ordering: str = "stages",
+    fuse_nests: bool = True,
 ) -> BlockCCode:
     """C source and header of a computation, from its block instructions (the backend
     ``c-blocks``; see the module's docstring).
@@ -1228,6 +1347,9 @@ def generate_c_blocks(
             programs (:mod:`~pytenscalc.codegen.core.stage_ldl`,
             :mod:`~pytenscalc.codegen.core.stage_lu`), and the others with minimum degree; ``"minimum_degree"`` and ``"grouped"``: see
             :func:`~pytenscalc.codegen.backends.c.c_backend.generate_c`.
+        fuse_nests (bool): fuse adjacent loop nests of a group with the same loops, each reading
+            what the previous one writes at the same index, into one (:func:`_fuse_nests`; same
+            values bit for bit).
 
     Returns:
         BlockCCode: the source, the header and the program.
@@ -1535,6 +1657,8 @@ def generate_c_blocks(
     if len(order) != len(members):
         raise RuntimeError("internal error: cycle between dependency groups")
     groups = [members[g] for g in order]
+    if fuse_nests:
+        nest_count -= _fuse_nests(groups, units, program, base)
     signatures = {g: s for s, g in signature_group.items()}
     group_inputs = [signatures[g][0] for g in order]
     output_groups = {
@@ -1707,5 +1831,12 @@ def generate_c_blocks(
             for u in group
             if program.instructions[units[u].instruction].type != "scalar"
             for text, _ in units[u].items
+        ],
+        [
+            units[u].fused or [units[u].instruction]
+            for group in groups
+            for u in group
+            if program.instructions[units[u].instruction].type != "scalar"
+            for _ in units[u].items
         ],
     )

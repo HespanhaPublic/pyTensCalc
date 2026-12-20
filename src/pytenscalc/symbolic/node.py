@@ -22,11 +22,22 @@ from __future__ import annotations
 import hashlib
 import sys
 from collections.abc import Iterable, Iterator, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
 Shape = tuple[int, ...]
+
+
+class Structure(NamedTuple):
+    """The structured matrix whose free entries a variable holds
+    (:func:`~pytenscalc.symbolic.structured.structured`)."""
+
+    #: the shape of the matrix
+    shape: tuple[int, ...]
+    #: for each entry of the matrix, in row-major order, the number of the free entry it holds, or
+    #: -1 for a structural zero
+    pattern: tuple[int, ...]
 
 
 # Kinds of factorization nodes, accepted by det, logdet, traceinv, inv and mldivide.
@@ -272,7 +283,17 @@ class Expression:
         """str: name of a variable."""
         if self.kind != "variable":
             raise TypeError(f"only variables have names (not {self.kind})")
-        return self.parameters
+        parameters = self.parameters
+        return parameters if isinstance(parameters, str) else parameters[0]
+
+    @property
+    def structure(self) -> Structure | None:
+        """Structure | None: the structured matrix whose free entries a variable holds
+        (:func:`~pytenscalc.symbolic.structured.structured`), or ``None`` for a plain variable."""
+        if self.kind != "variable":
+            raise TypeError(f"only variables have a structure (not {self.kind})")
+        parameters = self.parameters
+        return None if isinstance(parameters, str) else Structure(*parameters[1])
 
     # ------------------------------------------------------------------
     # Display

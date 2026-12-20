@@ -124,7 +124,9 @@ and those directions in the player's variables. It needs the Newton matrix among
 outputs, as the special variable ``Hess_``, whose size is the number of variables, equality
 constraints and inequality constraints (entries, not declarations; for an equilibrium, add the
 latent variables once more). The attribute ``sizes`` of a solver class gives these numbers, so a
-first build without ``Hess_`` tells its size: ``sum(Solver.sizes)`` for a minimization.
+first build without ``Hess_`` tells its size: ``sum(Solver.sizes)`` for a minimization. The
+function :func:`~pytenscalc.debugging.second_order.describe_second_order` returns a summary of
+the same results, as text:
 
 .. code-block:: python
 
@@ -135,8 +137,8 @@ first build without ``Hess_`` tells its size: ``sum(Solver.sizes)`` for a minimi
 
    x = tc.variable("x", 2)
    Saddle = tc.optimize(
-       x[0] ** 2 - x[1] ** 2,
-       [x],
+       objective=x[0] ** 2 - x[1] ** 2,
+       variables=[x],
        outputs={"Hess": tc.variable("Hess_", 2, 2)},  # the Newton matrix: size of x here
        options=tc.OptimizeOptions(verbose_level=0),
    )

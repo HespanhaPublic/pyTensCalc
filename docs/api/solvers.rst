@@ -29,6 +29,8 @@ Constraints and packing of variables
 
 .. automodule:: pytenscalc.solvers.problem
 
+.. automodule:: pytenscalc.solvers.structure
+
 Interior-point method: symbolic part
 ------------------------------------
 

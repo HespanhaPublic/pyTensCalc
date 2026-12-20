@@ -117,3 +117,50 @@ def test_solvers_agree_with_either_ordering(backend: str, tmp_path) -> None:
         solutions[ordering] = solver.get_outputs()["x"]
     np.testing.assert_allclose(solutions["grouped"], solutions["minimum_degree"], atol=1e-6)
     np.testing.assert_allclose(solutions["stages"], solutions["minimum_degree"], atol=1e-6)
+
+
+def _rank_one_fill() -> list[dict[int, int]]:
+    """Rows 0 (``c``, a nonzero diagonal), 1 (``a``) and 2 (``b``), both with a zero diagonal and
+    linked to ``c``, and 3 (``e``, a nonzero diagonal) linked to ``b``. Eliminating ``c`` fills
+    the block of ``a`` and ``b`` with a rank-1 matrix: after ``a``, the pivot of ``b`` is 0 for
+    every value, until ``e`` is eliminated. The values are instruction ids, one per symmetric
+    pair."""
+    rows: list[dict[int, int]] = [{0: 0}, {}, {}, {3: 1}]
+    for k, (i, j) in enumerate([(0, 1), (0, 2), (2, 3)]):
+        rows[i][j] = rows[j][i] = 2 + k
+    return rows
+
+
+def _pivots(matrix: np.ndarray, order: np.ndarray) -> np.ndarray:
+    """The pivots of the LDL with no pivoting of ``matrix[order][:, order]``."""
+    a = matrix[np.ix_(order, order)].copy()  # shape: same as matrix.shape
+    pivots = []
+    for k in range(len(a)):
+        pivots.append(a[k, k])
+        if a[k, k] != 0:
+            a[k + 1 :, k + 1 :] -= np.outer(a[k + 1 :, k], a[k, k + 1 :]) / a[k, k]
+    return np.array(pivots)
+
+
+def test_vanishing_pivot_is_postponed() -> None:
+    from pytenscalc.codegen.core.orderings import postpone_vanishing_pivots
+
+    rows = _rank_one_fill()
+    typical = factorizations._typical_sparse(rows)
+    order = np.array([0, 1, 2, 3])
+    assert abs(_pivots(typical.toarray(), order)[2]) < 1e-12
+    changed, moved = postpone_vanishing_pivots(typical, order)
+    assert moved == 1
+    assert changed.tolist() == [0, 1, 3, 2]
+    assert np.abs(_pivots(typical.toarray(), changed)).min() > 0.1
+    # an order with no vanishing pivot comes back unchanged
+    same, moved = postpone_vanishing_pivots(typical, changed)
+    assert moved == 0 and same is changed
+
+
+def test_vanishing_pivot_warns() -> None:
+    from pytenscalc.codegen.core.orderings import VanishingPivotWarning
+
+    with pytest.warns(VanishingPivotWarning, match="1 pivot"):
+        order = factorizations._without_vanishing_pivots(_rank_one_fill(), np.arange(4))
+    assert order.tolist() == [0, 1, 3, 2]
