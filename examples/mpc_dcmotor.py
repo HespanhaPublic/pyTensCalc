@@ -43,9 +43,9 @@ import plotting
 import scipy.integrate
 import scipy.io
 from mpc_unicycle import matlab_rand
-from time_series import ts_integral
 
 import pytenscalc as tc
+from pytenscalc import timeseries as ts
 
 T = 30  # horizon length in time steps
 NX = 2  # state size
@@ -122,8 +122,8 @@ def build_solver(
 
     ref = tc.variable("ref", T)  # reference angle
     lambda_u = tc.variable("lambda_u")  # weight of the input
-    Jx2 = ts_integral((x[0, :] - ref) ** 2, Ts)  # integral of the angle error^2
-    Ju2 = ts_integral(tc.sum(u**2, axis=0), Ts)  # integral of the control^2
+    Jx2 = ts.integral((x[0, :] - ref) ** 2, Ts)  # integral of the angle error^2
+    Ju2 = ts.integral(tc.sum(u**2, axis=0), Ts)  # integral of the control^2
     J = Jx2 + lambda_u * Ju2
 
     # warm start for the next optimization: shift, and move away from the constraints

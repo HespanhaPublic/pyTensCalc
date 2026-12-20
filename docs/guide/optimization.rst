@@ -710,6 +710,212 @@ Python warnings, which ``warnings.filterwarnings`` can silence or turn into erro
    warnings.filterwarnings("error", category=tc.StructureWarning)  # stop the build
    warnings.filterwarnings("ignore", category=tc.DecoupledWarning)
 
+.. _optimization-mpc:
+
+Model predictive control and moving horizon estimation
+------------------------------------------------------
+
+In model predictive control (MPC), a controller solves at every sampling time an optimization over
+the next samples of a trajectory, applies the first control, and solves again at the next sample
+with the new measurement. In moving horizon estimation (MHE), an estimator solves an optimization
+over the last samples, to find the state and disturbances that best explain the measurements. Both
+solve the same problem many times with new data, which is what the generated solvers are for (see
+`Repeated solves`_).
+
+Time series
+~~~~~~~~~~~
+
+A trajectory is a *time series*, a matrix with one time per column: ``x[:, k]`` is the state at
+the time :math:`t_k`. The module :mod:`pytenscalc.timeseries`, imported as
+``from pytenscalc import timeseries as ts``, holds TensCalc's functions of time series, with the
+names of TensCalc without its prefix ``ts`` (TensCalc's ``tsIntegral`` is ``ts.integral``) and,
+where numpy or SciPy has the same operation, its name as an alias. The times are given by a
+sampling time (a scalar: :math:`t_k = k\,T_s`) or by a vector with one time per column:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 20 50
+
+   * - Function
+     - Alias
+     - Result
+   * - ``ts.integral(x, ts)``
+     - ``trapezoid``
+     - integral by the trapezoidal rule, without the last dimension of ``x``
+   * - ``ts.derivative(x, ts)``
+     - ``gradient``
+     - time derivative, taking the series piecewise quadratic (as numpy's ``gradient`` with
+       ``edge_order=2``)
+   * - ``ts.derivative2(x, ts)``
+     -
+     - second time derivative (constant sampling time)
+   * - ``ts.integrate(x, x0, ts, method)``
+     - ``cumulative_trapezoid`` (with ``method="trapezoidal"``)
+     - running integral from ``x0``, by forward Euler (the default) or the trapezoidal rule; a
+       product by a triangular matrix, so its cost grows as the square of the number of times
+   * - ``ts.dot(x1, x2)``, ``ts.cross(x1, x2)``
+     -
+     - dot and cross products, time by time
+   * - ``ts.qdot(q1, q2)``, ``ts.qdot_star(q1, q2)``
+     -
+     - products of quaternions (4 rows, or 3 for a pure quaternion), ``q1 q2`` and ``q1* q2``
+   * - ``ts.rotation(q, x)``, ``ts.rotation_t(q, x)``
+     -
+     - rotation of 3-vectors by unit quaternions, ``R x`` and ``R' x``
+   * - ``ts.step(f, method)``, ``ts.ode(x, f, ts, ...)``
+     -
+     - discretized dynamics, below
+
+``ts.gradient``, the derivative in time, is not ``tc.gradient``, the derivative with respect to a
+variable.
+
+Dynamics as equality constraints
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The states over the horizon are variables, and the dynamics :math:`\dot x = f(x, u)` are equality
+constraints between consecutive columns. With the controls held constant between samples
+(zero-order hold, as a digital controller applies them) and the forward Euler rule, the
+constraint is one line:
+
+.. code-block:: python
+   :class: no-test
+
+   def f(state, control):  # the vector field, one time per column
+       return tc.vstack([state[1, :], control[0, :]])
+
+   dynamics = [x[:, 1:] == x[:, :-1] + Ts * f(x[:, :-1], u)]
+
+``ts.step(f, method)`` gives the right-hand side of one step of another method, in the same form
+(as CasADi's ``simpleRK``); ``ts.ode`` gives the constraints over the whole trajectory (TensCalc's
+``tsODE``), and also takes inputs that vary continuously between samples (``u_continuous``) and
+the times (``with_time=True``):
+
+.. code-block:: python
+   :class: no-test
+
+   F = ts.step(f, method="rk4")
+   dynamics = [x[:, 1:] == F(x[:, :-1], u, Ts)]
+
+   F = ts.step(f, method="trapezoidal")  # implicit: the end of the step is given too
+   dynamics = [x[:, 1:] == F(x[:, :-1], u, Ts, x_next=x[:, 1:])]
+
+   dynamics = [ts.ode(x, f, Ts, u_zoh=u, method="forward_euler")]  # the first line above
+
+The methods are ``"forward_euler"`` (the default), ``"backward_euler"``, ``"mid_point"`` (the
+implicit mid-point rule), ``"trapezoidal"`` and ``"rk4"`` (Runge-Kutta of order 4). The implicit
+ones evaluate ``f`` at the end of the step too, and ``"rk4"`` evaluates it four times per step,
+which makes the generated code larger.
+
+An MPC controller
+~~~~~~~~~~~~~~~~~
+
+A double integrator (position and velocity) driven to the origin with a bounded force. The
+outputs ``xWarm`` and ``uWarm`` are the solution shifted by one sample, the start of the next
+solve, with the controls moved strictly inside their bounds:
+
+.. code-block:: python
+   :class: fresh
+
+   import numpy as np
+   import pytenscalc as tc
+   from pytenscalc import timeseries as ts
+
+   T = 20  # horizon, in samples
+   Ts = tc.variable("Ts")  # sampling time
+   x = tc.variable("x", 2, T)  # states x(1) ... x(T): position and velocity
+   u = tc.variable("u", 1, T - 1)  # controls u(1) ... u(T-1), held between samples
+   xinit = tc.variable("xinit", 2)  # the measured state
+
+   def f(state, control):  # the vector field, one time per column
+       return tc.vstack([state[1, :], control[0, :]])
+
+   dynamics = [x[:, 1:] == x[:, :-1] + Ts * f(x[:, :-1], u), x[:, 0] == xinit]
+   J = ts.integral(x[0, :] ** 2 + 0.1 * x[1, :] ** 2, Ts) + ts.integral(u[0, :] ** 2, Ts)
+
+   x_warm = x[:, list(range(1, T)) + [T - 1]]  # shifted, the last state repeated
+   u_warm = tc.hstack([u[:, 1:], tc.zeros(1, 1)])  # shifted, a zero control appended
+   u_warm = tc.minimum(tc.maximum(u_warm, -0.9), 0.9)  # strictly inside |u| <= 1
+
+   Mpc = tc.optimize(
+       objective=J,
+       variables=[x, u],
+       constraints=dynamics + [u >= -1, u <= 1],
+       parameters=[Ts, xinit],
+       outputs={"u": u, "xWarm": x_warm, "uWarm": u_warm},
+       options=tc.OptimizeOptions(verbose_level=0),
+       backend="python",
+       classname="Mpc",
+   )
+
+   solver = Mpc()
+   solver.set(Ts=0.1)
+   state = np.array([1.0, 0.0])
+   x_start, u_start = np.tile(state[:, None], (1, T)), np.zeros((1, T - 1))
+   for k in range(40):
+       solver.set(xinit=state, x=x_start, u=u_start)
+       result = solver.solve(mu0=1.0 if k == 0 else 1e-2)
+       outputs = solver.get_outputs()
+       control = outputs["u"][0, 0]  # the first control is applied
+       state = state + 0.1 * np.array([state[1], control])  # the plant (here, the model)
+       x_start, u_start = outputs["xWarm"], outputs["uWarm"]
+   print(result.status, np.round(state, 3))  # 0 [-0.014 -0.002]
+
+The scripts ``examples/mpc_dcmotor.py``, ``mpc_unicycle.py`` and ``mpc_quadcopter.py`` of the
+repository are larger MPC controllers (:doc:`examples`).
+
+Moving horizon estimation, and the two together
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+An MHE has the same structure over the past: the measurements and the controls applied over the
+last :math:`L` samples are parameters, and the states and the disturbances over that window are
+variables, linked by the dynamics; the cost weighs the measurement errors and the disturbances,
+and the last state is the estimate:
+
+.. code-block:: python
+   :class: no-test
+
+   L = 10  # window, in samples
+   x = tc.variable("x", 2, L + 1)  # states over the window (unknown)
+   w = tc.variable("w", 1, L)  # input disturbances (unknown)
+   u_past = tc.variable("uPast", 1, L)  # the controls applied
+   y_past = tc.variable("yPast", L + 1)  # the measured positions
+   dynamics = [x[:, 1:] == x[:, :-1] + Ts * f(x[:, :-1], u_past + w)]
+   J = ts.integral((x[0, :] - y_past) ** 2, Ts) + lambda_w * ts.integral(w[0, :] ** 2, Ts)
+   # the estimate is x[:, -1]; the warm start shifts x and w by one sample, as in the MPC
+
+Joined in one problem, MPC and MHE make a game: the controller minimizes the cost over its future
+controls, while the past and future disturbances and the initial state are chosen against it,
+consistently with the measurements (the cost subtracts their weighted sizes). It is solved with
+:func:`~pytenscalc.solvers.minmax.minmax` or :func:`~pytenscalc.solvers.equilibrium.equilibrium`
+(`Min-max problems`_, `Nash equilibria`_); the DC motor and the unicycle of :doc:`examples` are
+written both ways.
+
+Issues met with MPC and MHE
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- **The discretization.** Forward Euler is the default, and the examples write it by hand: on the
+  examples it is the most robust. The other methods are more accurate per step, but a more
+  accurate model does not make the optimization easier. On the closed loops of the unicycle, the
+  trapezoidal rule (with the controls held) works as well as forward Euler for the MPC (1000 steps,
+  no failure with either) and for the MPC-MHE solved as an equilibrium (370 solves, no failure),
+  but solved with the min-max solver, 28 of its 370 solves fail against none with forward Euler. The
+  closed loops follow different paths, though: from 10 random starts, the first min-max solve
+  fails 8 times with forward Euler and 6 times with the trapezoidal rule, while the equilibrium
+  solver converges from all of them. Change the method only after checking the solves, from
+  several starts.
+- **Derivatives as dynamics.** A constraint ``ts.derivative(x, Ts) == f(x, u)`` ignores that the
+  controls are held between samples, and often gives controls with high-frequency components and
+  a poor closed loop (TensCalc's warning); write the dynamics with ``ts.step`` or ``ts.ode``.
+- **The last control.** With :math:`T` states and the controls held, the controls have
+  :math:`T - 1` columns. A :math:`T`-th control would affect nothing, and the solver warns that it is
+  decoupled (`Warnings about the structure of a problem`_).
+- **Warm starts.** Start each solve from the last solution shifted by one sample, computed as an
+  output, with a small ``mu0`` (`Repeated solves`_), and move the shifted values strictly inside
+  the inequalities, since the start must satisfy them strictly.
+- **Speed.** The horizon multiplies the size of the problem. The backend ``"c-blocks"``, whose code
+  does not grow with the horizon, and its factorization by stages are meant for long horizons
+  (`Types of code`_).
+
 .. _optimization-semidefinite:
 
 Semidefinite constraints

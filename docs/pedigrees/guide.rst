@@ -4,9 +4,8 @@ pedigrees: a cache of outputs
 ``pedigrees`` saves the outputs of a long computation on disk, keyed by its parameters, and gives
 them back when the same computation is asked for again, in this run or in a later one. Each saved
 result is a folder (an *entry*) with the outputs and a readable file, ``pedigree.json``, that
-records the parameters that produced them: the *pedigree* of the outputs. It is a small package of
-the pyTensCalc repository (``packages/pedigrees``), with no dependencies, which pyTensCalc uses to
-cache its generated solvers; it imports nothing from pyTensCalc and can be used on its own.
+records the parameters that produced them: the *pedigree* of the outputs. It needs nothing outside
+Python's standard library, and is installed with ``pip install pedigrees``.
 
 When to use it
 --------------
@@ -37,6 +36,60 @@ It is not the right tool when:
 - **You need automatic invalidation or eviction**: ``pedigrees`` never removes an entry by
   itself, and it detects only changes to the source of the decorated function; versions of the
   code it calls go in the key explicitly (``extra``).
+
+An example: a parameter study
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A script runs a slow simulation for a grid of parameters, then analyzes the results. While the
+study evolves, the script is run again and again: the grid grows, a run is interrupted, the analysis
+changes. With the simulation cached, each run computes only the points it has not computed before,
+in any earlier run:
+
+.. code-block:: python
+   :class: fresh
+
+   import pedigrees
+
+   computed = []
+
+
+   @pedigrees.cached(folder="study")
+   def simulate(damping: float, stiffness: float, steps: int = 1000) -> list[float]:
+       """Positions of a damped oscillator, by the explicit Euler rule (stands for hours of work)."""
+       computed.append((damping, stiffness))
+       position, velocity, dt = 1.0, 0.0, 0.01
+       trajectory = []
+       for _ in range(steps):
+           position, velocity = (
+               position + dt * velocity,
+               velocity - dt * (damping * velocity + stiffness * position),
+           )
+           trajectory.append(position)
+       return trajectory
+
+
+   for damping in (0.1, 0.5):
+       for stiffness in (1.0, 4.0):
+           simulate(damping, stiffness)
+   print(len(computed))  # 4
+
+   # the next day: the grid grows; only the new points are computed
+   for damping in (0.1, 0.5, 1.0):
+       for stiffness in (1.0, 4.0):
+           final = simulate(damping, stiffness)[-1]
+   print(len(computed))  # 6
+
+   # which runs does the cache hold? the pedigrees say
+   for entry in pedigrees.Cache("study").entries():
+       print(entry.parameters["damping"], entry.parameters["stiffness"])
+   # 0.1 1.0
+   # 0.1 4.0
+   # ...
+
+Without the cache, the second loop would redo the four simulations of the first; with
+:func:`functools.cache`, it would redo them in every new run of the script. Changing the function
+``simulate`` changes its key (a hash of its source is part of it), so results of old code are not
+reused; changing only the analysis after it reuses every simulation.
 
 Compared with memoization
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -208,7 +261,7 @@ compared with the new ones, so two keys that share those digits get two entries
 Outputs that are files
 ----------------------
 
-Some results are files, or objects that cannot be pickled (pyTensCalc's compiled solvers are both).
+Some results are files, or objects that cannot be pickled (a compiled library is both).
 For them, give ``output``, the name of the function's parameter that receives the folder to write
 into, and ``load``, which makes the result from that folder. The function then returns ``None``, or
 a dictionary of information to store in the pedigree (not part of the key). Every call returns
@@ -240,8 +293,8 @@ Choosing the cache per call
 ``folder`` and ``name`` can be functions of the parameters (the arguments by name, defaults
 filled in). A ``folder`` function that returns ``None`` runs the function without a cache: then,
 with ``load``, it writes into the argument ``output`` when the caller gives it, else into a new
-temporary folder. pyTensCalc's solver generators work this way: their argument ``cache=False`` or
-``folder=<path>`` skips the cache, and ``classname`` names the entries.
+temporary folder. A library can expose its cache this way: an argument that turns it off, another
+that names the entries.
 
 .. code-block:: python
 
@@ -370,3 +423,13 @@ Safety
   its hash.
 - **Pickles**: results without ``load`` are pickled, and unpickling runs code, so use only cache
   folders that you or your own programs write.
+
+Origins
+-------
+
+``pedigrees`` ports the part of the MATLAB toolbox FunParTools that saves the outputs of a function
+with their pedigree and skips a call made before with the same parameters. It was written for
+pyTensCalc, the Python port of the MATLAB toolbox TensCalc, which caches its generated and compiled
+solvers with it, and is developed in pyTensCalc's repository
+(`<https://github.com/HespanhaPublic/pyTensCalc>`_, folder ``packages/pedigrees``). It imports
+nothing from pyTensCalc.

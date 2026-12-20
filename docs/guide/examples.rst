@@ -17,9 +17,9 @@ its results. The scripts run from the repository's root folder, in its environme
 see :doc:`install`), and print what they check. The figures that some save (``--plot``) or display
 (``--show``) need matplotlib, from the dependency group ``examples``: run those with
 ``uv run --group examples python ...``. Two modules are helpers of the scripts, not examples:
-``examples/plotting.py`` saves and shows the figures, and ``examples/time_series.py`` ports
-TensCalc's time-series operations (``ts_integral``, ``ts_derivative``, ``ts_derivative2``,
-``ts_cross``), used by the MPC examples. The repository's tests run the ported examples at smaller
+``examples/plotting.py`` saves and shows the figures. The MPC examples use the module
+:mod:`pytenscalc.timeseries`, imported as ``ts`` (``from pytenscalc import timeseries as ts``), for
+integrals and derivatives of time series (see :ref:`optimization-mpc`). The repository's tests run the ported examples at smaller
 sizes (``tests/solvers/test_examples.py``, and ``tests/solvers/test_equilibrium.py`` and
 ``tests/solvers/test_minmax.py`` for the games). Timings were measured on a MacBook Pro with an
 Intel Core i7-8850H, in December 2026; the backends (``--backend``, ``"c"``, ``"c-blocks"``,
@@ -550,7 +550,7 @@ matrix is block banded, the structure of MPC problems.
        u >= tc.repmat(min_u, [1, T - 1]),
        u <= tc.repmat(max_u, [1, T - 1]),
    ]
-   J = ts_integral((x[0, :] - ref) ** 2, Ts) + lambda_u * ts_integral(tc.sum(u**2, axis=0), Ts)
+   J = ts.integral((x[0, :] - ref) ** 2, Ts) + lambda_u * ts.integral(tc.sum(u**2, axis=0), Ts)
 
    tc.optimize(
        objective=J,
@@ -620,8 +620,8 @@ nonlinear.
 .. code-block:: python
    :class: no-test
 
-   v = ts_derivative(p, Ts)  # velocity, shape: (3, T)
-   a = ts_derivative2(p, Ts)  # acceleration, shape: (3, T)
+   v = ts.derivative(p, Ts)  # velocity, shape: (3, T)
+   a = ts.derivative2(p, Ts)  # acceleration, shape: (3, T)
    dynamics = [a == -b_drag * v + g + u, p[:, 0] == pinit, v[:, 0] == vinit]
    m_thrust = tc.sqrt(tc.sum(u**2, axis=0))  # |u|, shape: (T,)
    constraints = [
@@ -630,7 +630,7 @@ nonlinear.
        positive2 > 0,
        p[2, :] < -min_altitude,
    ]
-   J = Jp2 + lambda_v * Jv2 + lambda_thrust * ts_integral(m_thrust, Ts)
+   J = Jp2 + lambda_v * Jv2 + lambda_thrust * ts.integral(m_thrust, Ts)
 
    tc.optimize(
        objective=J,
@@ -710,7 +710,7 @@ the pursuer's turning rate, :math:`v = 2` its speed, :math:`u_\text{max} = 2`, a
        ),
        x[:, 0] == xinit,
    ]
-   J = ts_integral(tc.sum((x[0:2, :] - x[3:5, :]) ** 2, axis=0), Ts)
+   J = ts.integral(tc.sum((x[0:2, :] - x[3:5, :]) ** 2, axis=0), Ts)
 
    tc.optimize(
        objective=J,

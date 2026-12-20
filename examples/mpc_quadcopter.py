@@ -46,9 +46,9 @@ import plotting
 import scipy.integrate
 import scipy.interpolate
 import scipy.io
-from time_series import ts_cross, ts_derivative, ts_derivative2, ts_integral
 
 import pytenscalc as tc
+from pytenscalc import timeseries as ts
 
 T = 100  # horizon length in time steps
 N_STEPS = 150  # MPC steps, as in the MATLAB example
@@ -98,8 +98,8 @@ def build_solver(
     max_thrust = tc.variable("max_thrust")
     min_altitude = tc.variable("min_altitude")
 
-    v = ts_derivative(p, Ts)  # velocity, shape: (3, T)
-    a = ts_derivative2(p, Ts)  # acceleration, shape: (3, T)
+    v = ts.derivative(p, Ts)  # velocity, shape: (3, T)
+    a = ts.derivative2(p, Ts)  # acceleration, shape: (3, T)
     g = tc.vstack([tc.zeros(2, T), GRAVITY[2] * tc.ones(1, T)])  # gravity, shape: (3, T)
     dynamics = [
         a == -b_drag * v + g + u,
@@ -109,8 +109,8 @@ def build_solver(
 
     m_thrust = tc.sqrt(tc.sum(u**2, axis=0))  # |u|, shape: (T,)
     R_ib3 = u / tc.repmat(tc.reshape(m_thrust, (1, T)), [3, 1])  # shape: (3, T)
-    R_ib2 = ts_cross(R_ib3, tc.vstack([tc.zeros(2, T), tc.ones(1, T)]))  # shape: (3, T)
-    R_ib1 = ts_cross(R_ib2, R_ib3)  # shape: (3, T)
+    R_ib2 = ts.cross(R_ib3, tc.vstack([tc.zeros(2, T), tc.ones(1, T)]))  # shape: (3, T)
+    R_ib1 = ts.cross(R_ib2, R_ib3)  # shape: (3, T)
 
     positive2 = tc.variable("positive2", T)  # slack of the upper bound on the thrust
     constraints = [
@@ -124,9 +124,9 @@ def build_solver(
     vdesired = tc.variable("vdesired", 3)  # desired final velocity
     lambda_v = tc.variable("lambda_v")  # weight of the velocity error
     lambda_thrust = tc.variable("lambda_thrust")  # weight of the thrust
-    Jp2 = ts_integral(tc.sum((p - tc.repmat(pdesired, [1, T])) ** 2, axis=0), Ts)
-    Jv2 = ts_integral(tc.sum((v - tc.repmat(vdesired, [1, T])) ** 2, axis=0), Ts)
-    Jthrust = ts_integral(m_thrust, Ts)
+    Jp2 = ts.integral(tc.sum((p - tc.repmat(pdesired, [1, T])) ** 2, axis=0), Ts)
+    Jv2 = ts.integral(tc.sum((v - tc.repmat(vdesired, [1, T])) ** 2, axis=0), Ts)
+    Jthrust = ts.integral(m_thrust, Ts)
     J = Jp2 + lambda_v * Jv2 + lambda_thrust * Jthrust
 
     return tc.optimize(
@@ -216,8 +216,8 @@ def initial_values(
     # four points: MATLAB's not-a-knot spline is the cubic through them
     spline = scipy.interpolate.CubicSpline(knots, values, axis=1, bc_type="not-a-knot")
     p = spline(t)  # shape: (3, horizon)
-    v = ts_derivative(p, Ts)  # shape: (3, horizon)
-    a = ts_derivative2(p, Ts)  # shape: (3, horizon)
+    v = ts.derivative(p, Ts)  # shape: (3, horizon)
+    a = ts.derivative2(p, Ts)  # shape: (3, horizon)
     u = a + DRAG * v - GRAVITY[:, None]  # ddot p = -b_drag dot p + g + u
     return p, u, np.ones(horizon)
 

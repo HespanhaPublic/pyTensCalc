@@ -1,10 +1,12 @@
 [project]
 name = "pytenscalc"
-version = "0.0.1"
+version = "0.0.2"
 description = "Python port of TensCalc: symbolic tensor expressions, derivatives and code generation for optimization"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
+authors = [{ name = "João Hespanha" }]
+keywords = ["optimization", "interior-point", "code generation", "symbolic", "tensors", "model predictive control", "TensCalc"]
 license-files = ["LICENSE"]
 dependencies = [
     "numpy>=2.5.5",

@@ -22,7 +22,6 @@ import mpc_dcmotor
 import mpc_quadcopter
 import mpcmhe_dcmotor
 import mpcmhe_unicycle
-import time_series
 
 import pytenscalc as tc
 
@@ -328,8 +327,8 @@ def test_mpc_quadcopter(backend, tmp_path):
 
     def trajectory(z: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         p = z.reshape(3, horizon)
-        v = time_series.ts_derivative(p, Ts)  # shape: (3, horizon)
-        a = time_series.ts_derivative2(p, Ts)  # shape: (3, horizon)
+        v = tc.timeseries.derivative(p, Ts)  # shape: (3, horizon)
+        a = tc.timeseries.derivative2(p, Ts)  # shape: (3, horizon)
         u = a + example.DRAG * v - example.GRAVITY[:, None]  # shape: (3, horizon)
         return p, v, u
 

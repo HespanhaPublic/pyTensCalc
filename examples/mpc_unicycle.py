@@ -43,9 +43,9 @@ import numpy as np
 import plotting
 import scipy.integrate
 import scipy.io
-from time_series import ts_integral
 
 import pytenscalc as tc
+from pytenscalc import timeseries as ts
 
 T = 200  # horizon length in time steps
 NX = 5  # state size
@@ -105,7 +105,7 @@ def build_solver(
         x[:, 0] == xinit,
     ]
     constraints = [u >= -max_u, u <= max_u]
-    J = ts_integral(tc.sum((x[0:2, :] - x[3:5, :]) ** 2, axis=0), Ts)  # integral of distance^2
+    J = ts.integral(tc.sum((x[0:2, :] - x[3:5, :]) ** 2, axis=0), Ts)  # integral of distance^2
 
     # warm start for the next optimization: shift, and move away from the constraints
     u_warm = tc.hstack([u[:, 1:], tc.zeros(NU, 1)])  # append a zero control

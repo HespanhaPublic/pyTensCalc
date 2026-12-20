@@ -1,10 +1,12 @@
 [project]
 name = "pedigrees"
-version = "0.0.1"
+version = "0.0.2"
 description = "Cache of the outputs of a computation, keyed by its parameters (its pedigree), written readably next to the outputs"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
+authors = [{ name = "João Hespanha" }]
+keywords = ["cache", "memoization", "parameters", "reproducibility", "provenance"]
 dependencies = []
 
 [build-system]

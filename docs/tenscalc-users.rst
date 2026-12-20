@@ -300,8 +300,11 @@ What is not ported
   :math:`\lambda`, for every solver, but not in the JAX loop.
 - **Options that concern MATLAB** (Simulink libraries, the path of the dynamic library) have no
   counterpart.
-- **The applications**: ``Tmpc``, ``Tmpcmhe``, ``TvariablesMPC``, the time-series functions
-  ``ts*``, ``@TCsysid``, ``nlss``, ``TClasso`` and ``TCconvexOverbound``.
+- **The applications**: ``Tmpc``, ``Tmpcmhe``, ``TvariablesMPC``, ``@TCsysid``, ``nlss``,
+  ``TClasso`` and ``TCconvexOverbound``. The time-series functions ``ts*`` are ported, in the module
+  :mod:`pytenscalc.timeseries`, named without the prefix (``tsODE`` is ``ode``; see
+  :ref:`optimization-mpc`); its ``mid_point`` is the implicit mid-point rule, while TensCalc's
+  ``midPoint`` matches ``tsDerivative`` to ``f`` at the samples.
 - **Code targets**: the generated MATLAB code, cmex gateways and Simulink S-functions. The C code
   is loaded in Python with ctypes, and also compiles alone (C99 and ``libm``). pyTensCalc adds a
   JAX backend (``backend="jax"``), which TensCalc does not have.

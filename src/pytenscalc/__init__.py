@@ -17,6 +17,7 @@ Example::
     tc.evaluate([J, g, H], {"A": ..., "b": ..., "x": ...})
 """
 
+from . import timeseries
 from .codegen.core.block_instructions import ScalarNodesWarning
 from .codegen.core.orderings import VanishingPivotWarning
 from .solvers import (

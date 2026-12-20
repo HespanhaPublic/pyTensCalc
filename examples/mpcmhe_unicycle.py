@@ -75,9 +75,9 @@ import numpy as np
 import plotting
 import scipy.integrate
 import scipy.io
-from time_series import ts_integral
 
 import pytenscalc as tc
+from pytenscalc import timeseries as ts
 
 NX = 5  # state size
 NU = 1  # control size
@@ -152,11 +152,11 @@ def build_solver(
     lambda_d = tc.variable("lambda_d")  # weight of the disturbance (evader's velocity)
     lambda_n = tc.variable("lambda_n")  # weight of the measurement noise
     error_future = x[0:2, -T:] - x[3:5, -T:]  # future pursuer-evader position, shape: (2, T)
-    Jerr2 = ts_integral(tc.sum(error_future**2, axis=0), Ts)  # integral of its square
-    Ju2 = ts_integral(tc.sum(u_future**2, axis=0), Ts)  # integral of the future control^2
-    Jd2 = ts_integral(tc.sum(d**2, axis=0), Ts)  # integral of the disturbance^2
+    Jerr2 = ts.integral(tc.sum(error_future**2, axis=0), Ts)  # integral of its square
+    Ju2 = ts.integral(tc.sum(u_future**2, axis=0), Ts)  # integral of the future control^2
+    Jd2 = ts.integral(tc.sum(d**2, axis=0), Ts)  # integral of the disturbance^2
     n = x[[0, 1, 3, 4], :L] - y_past  # past measurement noise, shape: (NY, L)
-    Jn2 = ts_integral(tc.sum(n**2, axis=0), Ts)  # integral of the noise^2
+    Jn2 = ts.integral(tc.sum(n**2, axis=0), Ts)  # integral of the noise^2
     J = Jerr2 + lambda_u * Ju2 - lambda_d * Jd2 - lambda_n * Jn2
 
     # warm start for the next optimization: shift, and move away from the constraints

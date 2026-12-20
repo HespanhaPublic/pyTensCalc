@@ -140,9 +140,9 @@ What differs:
 - **Fixes.** Errors found in TensCalc are fixed in pyTensCalc and listed in the guide for TensCalc
   users ([docs/tenscalc-users.rst](docs/tenscalc-users.rst)); for example, the C backend's LU
   perturbs tiny pivots, where TensCalc's equilibrium solver could stop on a singular Newton matrix.
-- **Not ported:** TensCalc's applications (`Tmpc`, `Tmpcmhe`, the `ts*` time-series tools), the rest
-  of the solver `ipmPD_CS` (small Newton matrix, sensitivities; its affine step is ported), MEX and
-  Simulink gateways, and UMFPACK factorizations.
+- **Not ported:** TensCalc's applications (`Tmpc`, `Tmpcmhe`; its `ts*` time-series functions are in
+  the module `pytenscalc.timeseries`), the rest of the solver `ipmPD_CS` (small Newton matrix,
+  sensitivities; its affine step is ported), MEX and Simulink gateways, and UMFPACK factorizations.
 
 The documentation has a guide for TensCalc users
 ([docs/tenscalc-users.rst](docs/tenscalc-users.rst)) and the differences from the published

@@ -46,6 +46,12 @@ EXPRESSIONS = [
     tc.hessian(tc.logdet(tc.ldl(SPD + 0.5 * S)), S),  # nonsymmetric: derivatives of the lower part
     tc.clp(x * x + 1, -x),
     tc.constant([[1.0, 2.0], [3.0, 4.0]]) @ x[:2],
+    tc.timeseries.derivative(A, s),
+    tc.timeseries.integral(A, s),
+    tc.timeseries.integrate(A, y, s, method="trapezoidal"),
+    tc.timeseries.cross(A.T, tc.exp(A.T)),
+    tc.timeseries.rotation(A, S),
+    tc.timeseries.ode(A, tc.sin, s, method="rk4"),
 ]
 
 

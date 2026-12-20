@@ -63,9 +63,9 @@ import plotting
 import scipy.integrate
 import scipy.io
 from mpc_unicycle import matlab_rand
-from time_series import ts_integral
 
 import pytenscalc as tc
+from pytenscalc import timeseries as ts
 
 NX = 2  # state size
 NU = 1  # control size
@@ -160,11 +160,11 @@ def build_solver(
     lambda_d = tc.variable("lambda_d")  # weight of the disturbance
     lambda_n = tc.variable("lambda_n")  # weight of the measurement noise
     error_future = x[0, -T:] - ref  # future angle error, shape: (T,)
-    Jerr2 = ts_integral(error_future**2, Ts)  # integral of the future angle error^2
-    Ju2 = ts_integral(tc.sum(u_future**2, axis=0), Ts)  # integral of the future control^2
-    Jd2 = ts_integral(tc.sum(d**2, axis=0), Ts)  # integral of the disturbance^2
+    Jerr2 = ts.integral(error_future**2, Ts)  # integral of the future angle error^2
+    Ju2 = ts.integral(tc.sum(u_future**2, axis=0), Ts)  # integral of the future control^2
+    Jd2 = ts.integral(tc.sum(d**2, axis=0), Ts)  # integral of the disturbance^2
     n = x[0:1, :L] - y_past  # past measurement noise, shape: (NY, L)
-    Jn2 = ts_integral(tc.sum(n**2, axis=0), Ts)  # integral of the noise^2
+    Jn2 = ts.integral(tc.sum(n**2, axis=0), Ts)  # integral of the noise^2
     J = Jerr2 + lambda_u * Ju2 - lambda_d * Jd2 - lambda_n * Jn2
 
     # warm start for the next optimization: shift, and move away from the constraints
