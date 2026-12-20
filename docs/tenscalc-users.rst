@@ -188,7 +188,7 @@ variable.
 Structured matrices (symmetric, diagonal, Toeplitz, Hankel, or any pattern) are built from a
 variable of their free entries (``s, S = tc.symmetric("S", n)``), which TensCalc cannot do: only
 the free entries are stored and counted as unknowns by the solvers, and derivatives are taken with
-respect to them (see :ref:`basics-variables`).
+respect to them (see :ref:`basics-structured`).
 
 Expressions are immutable values
 --------------------------------

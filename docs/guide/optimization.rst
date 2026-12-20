@@ -900,9 +900,9 @@ Issues met with MPC and MHE
   no failure with either) and for the MPC-MHE solved as an equilibrium (370 solves, no failure),
   but solved with the min-max solver, 28 of its 370 solves fail against none with forward Euler. The
   closed loops follow different paths, though: from 10 random starts, the first min-max solve
-  fails 8 times with forward Euler and 6 times with the trapezoidal rule, while the equilibrium
-  solver converges from all of them. Change the method only after checking the solves, from
-  several starts.
+  fails 8 times with forward Euler and 6 times with the trapezoidal rule (the equilibrium version,
+  which weighs the disturbance less, converges from all of them). Change the method only after
+  checking the solves, from several starts.
 - **Derivatives as dynamics.** A constraint ``ts.derivative(x, Ts) == f(x, u)`` ignores that the
   controls are held between samples, and often gives controls with high-frequency components and
   a poor closed loop (TensCalc's warning); write the dynamics with ``ts.step`` or ``ts.ode``.
@@ -915,137 +915,6 @@ Issues met with MPC and MHE
 - **Speed.** The horizon multiplies the size of the problem. The backend ``"c-blocks"``, whose code
   does not grow with the horizon, and its factorization by stages are meant for long horizons
   (`Types of code`_).
-
-.. _optimization-semidefinite:
-
-Semidefinite constraints
-------------------------
-
-A constraint can also require a square matrix to be positive definite:
-:func:`tc.matrix_ge(X, Y) <pytenscalc.symbolic.constraints.matrix_ge>` requires :math:`X - Y \succ
-0`, and :func:`tc.matrix_le(X, Y) <pytenscalc.symbolic.constraints.matrix_le>` requires :math:`Y -
-X \succ 0`. Both sides are expressions of the same square shape, which may depend on the variables
-in any way (affinely in a semidefinite program, but not only). Problems with such constraints are
-semidefinite programs when everything else is linear, and they appear in control (Lyapunov and
-bounded-real inequalities), in relaxations of combinatorial problems and in statistics. Only
-:func:`tc.optimize <pytenscalc.solvers.optimize.optimize>` accepts them.
-
-An example
-~~~~~~~~~~
-
-The largest eigenvalue of a symmetric matrix :math:`A` is the smallest :math:`t` with
-:math:`tI - A \succeq 0`:
-
-.. math::
-
-   \min_t \; t \quad \text{subject to} \quad tI - A \succ 0.
-
-The constraint is written with ``tc.matrix_ge``, and the output ``Lambda1_`` (see `Special variables
-in the outputs`_) returns the dual matrix of the constraint, which at the solution is
-:math:`vv'` for a unit eigenvector :math:`v` of the largest eigenvalue:
-
-.. code-block:: python
-
-   import numpy as np
-   import pytenscalc as tc
-
-   n = 6
-   a, A = tc.symmetric("A", n)  # a symmetric parameter: its free entries and the matrix
-   t = tc.variable("t")
-   Lambda1 = tc.variable("Lambda1_", n, n)
-   LargestEigenvalue = tc.optimize(
-       objective=t,
-       variables=[t],
-       constraints=[tc.matrix_ge(t * tc.eye(n, n), A)],
-       parameters=[a],
-       outputs={"t": t, "Lambda": Lambda1},
-       options=tc.OptimizeOptions(verbose_level=0),
-   )
-   rng = np.random.default_rng(0)
-   A0 = rng.standard_normal((n, n))
-   A0 = (A0 + A0.T) / 2
-   solver = LargestEigenvalue()
-   solver.set(A=A0, t=np.abs(A0).sum() + 1)  # t above every eigenvalue: strictly feasible
-   result = solver.solve()
-   outputs = solver.get_outputs()
-   values, vectors = np.linalg.eigh(A0)
-   print(result.iterations, outputs["t"] - values[-1])
-   print(np.abs(outputs["Lambda"] - np.outer(vectors[:, -1], vectors[:, -1])).max())
-
-The solver takes 10 Newton steps; the error of the eigenvalue is about 1e-6 and that of the dual
-matrix 3e-6, of the order of the solver's tolerances.
-
-How the solver handles them
-~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Each matrix inequality :math:`M(u) \succ 0` adds the barrier :math:`-\mu \log\det M(u)` to the
-cost, which grows without bound as :math:`M` approaches a singular matrix. As for the other
-inequalities, the solver works in primal-dual form: the constraint has a dual matrix
-:math:`\Lambda`, symmetric and positive definite, which equals :math:`\mu M^{-1}` on the central
-path (the counterpart of :math:`\lambda_i F_i(u) = \mu`), and :math:`\mathrm{tr}(\Lambda M)` adds to
-:math:`\lambda' F(u)` in the duality gap.
-
-The step of :math:`\Lambda` is eliminated from the Newton system, as in the HKM direction
-(Helmberg, Kojima and Monteiro), a standard choice of Newton direction for semidefinite programs.
-This adds :math:`\mathrm{tr}(M_i M^{-1} M_j \Lambda)` to the entry :math:`(i, j)` of the Hessian,
-for the derivatives :math:`M_i` and :math:`M_j` of :math:`M` with respect to two entries of the
-variables, so that block is dense in the variables that :math:`M` involves.
-
-The line search shortens the step until :math:`M` and :math:`\Lambda` stay positive definite.
-
-Writing problems with matrix inequalities
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Symmetric part
-   The constraint reads only the symmetric part :math:`(M + M')/2` of a matrix that is not
-   symmetric, as for the quadratic form :math:`v'Mv`.
-
-Symmetric matrix variables
-   Build a symmetric matrix unknown with ``x, X = tc.symmetric("X", n)`` (see
-   :ref:`basics-variables`) and pass ``x`` to the solver: it then has the :math:`n(n+1)/2` free
-   entries as unknowns, its start value is the free entries or the full symmetric matrix, and the
-   output ``X`` is the full matrix. A plain matrix variable has :math:`n^2` independent entries; when it enters the problem only through
-   symmetric parts (a matrix inequality, a trace with a symmetric matrix), its antisymmetric part
-   affects nothing and the Newton matrix is singular, unless the cost sets that part, for example
-   with :math:`\|X - X'\|^2` (``tc.norm2(X - X.T)``). The symmetric matrix is better: the Newton block
-   of a matrix inequality, dense in the entries of :math:`X`, has about a quarter of the entries.
-
-A strictly feasible start
-   The start must satisfy every matrix inequality strictly, as for the other inequalities, since
-   the barrier is infinite on the boundary; equalities need not hold at the start. A start is often
-   easy to build from the problem's structure: :math:`X = I` with :math:`\mathrm{diag}(X) = 1`, a
-   variable bound :math:`t` above a bound on the eigenvalues, or the solution of a Lyapunov
-   equation.
-
-Options
-   Matrix inequalities need the default options ``skip_affine=True`` (no affine step, see
-   :ref:`optimization-options`) and ``coupled_alphas=True`` (one step size for all the variables and duals):
-   ``tc.optimize`` raises an error with others.
-
-Log-determinants
-   A cost or constraint with ``tc.logdet(tc.ldl(X))`` (such as the volume of an ellipsoid) is a
-   barrier of its own, since :math:`-\log\det X` grows without bound as :math:`X` approaches a
-   singular matrix, and needs no matrix inequality to keep :math:`X` positive definite.
-   ``tc.ldl`` reads only the lower triangle of its argument, and so do the derivatives: declare
-   :math:`X` symmetric, or, for a full :math:`X`, pass ``(X + X.T) / 2`` to use its symmetric
-   part. Without a matrix inequality, the affine step (``skip_affine=False``) is allowed, and much
-   faster on such problems.
-
-Accuracy
-   The solver stops at a duality gap of ``desired_duality_gap`` (default 1e-5). The errors of the
-   examples below range from about 1e-8 to 1e-4, the larger ones when the solution has low rank
-   (a correlation matrix with several zero eigenvalues), since the matrix's smallest eigenvalues
-   are then of the order of the duality gap; lower ``desired_duality_gap`` for more digits.
-
-Examples
-~~~~~~~~
-
-The folder ``examples/semidefinite`` has seven problems with matrix inequalities or log-determinants,
-each checked against an independent solution: the largest eigenvalue above, a Lyapunov
-certificate, the H-infinity norm of a linear system by the bounded-real lemma, a stabilizing state
-feedback, the semidefinite relaxation of max-cut, the nearest correlation matrix and the
-minimum-volume ellipsoid around points. Each is described, with its results, in
-:ref:`examples-semidefinite`.
 
 .. _optimization-types-of-code:
 
@@ -1487,3 +1356,134 @@ The special variables of the outputs are ``minimizerlambda1_``, ``minimizernu1_`
 ``maximizerlambda1_``, ``maximizernu1_``, ... for the dual variables, and ``mu_``, ``Hess_``,
 ``HessD_`` (the maximizer's block of the Newton matrix) and others, listed in the documentation of
 :func:`~pytenscalc.solvers.minmax.minmax`.
+
+.. _optimization-semidefinite:
+
+Semidefinite constraints
+------------------------
+
+A constraint can also require a square matrix to be positive definite:
+:func:`tc.matrix_ge(X, Y) <pytenscalc.symbolic.constraints.matrix_ge>` requires :math:`X - Y \succ
+0`, and :func:`tc.matrix_le(X, Y) <pytenscalc.symbolic.constraints.matrix_le>` requires :math:`Y -
+X \succ 0`. Both sides are expressions of the same square shape, which may depend on the variables
+in any way (affinely in a semidefinite program, but not only). Problems with such constraints are
+semidefinite programs when everything else is linear, and they appear in control (Lyapunov and
+bounded-real inequalities), in relaxations of combinatorial problems and in statistics. Only
+:func:`tc.optimize <pytenscalc.solvers.optimize.optimize>` accepts them.
+
+An example
+~~~~~~~~~~
+
+The largest eigenvalue of a symmetric matrix :math:`A` is the smallest :math:`t` with
+:math:`tI - A \succeq 0`:
+
+.. math::
+
+   \min_t \; t \quad \text{subject to} \quad tI - A \succ 0.
+
+The constraint is written with ``tc.matrix_ge``, and the output ``Lambda1_`` (see `Special variables
+in the outputs`_) returns the dual matrix of the constraint, which at the solution is
+:math:`vv'` for a unit eigenvector :math:`v` of the largest eigenvalue:
+
+.. code-block:: python
+
+   import numpy as np
+   import pytenscalc as tc
+
+   n = 6
+   a, A = tc.symmetric("A", n)  # a symmetric parameter: its free entries and the matrix
+   t = tc.variable("t")
+   Lambda1 = tc.variable("Lambda1_", n, n)
+   LargestEigenvalue = tc.optimize(
+       objective=t,
+       variables=[t],
+       constraints=[tc.matrix_ge(t * tc.eye(n, n), A)],
+       parameters=[a],
+       outputs={"t": t, "Lambda": Lambda1},
+       options=tc.OptimizeOptions(verbose_level=0),
+   )
+   rng = np.random.default_rng(0)
+   A0 = rng.standard_normal((n, n))
+   A0 = (A0 + A0.T) / 2
+   solver = LargestEigenvalue()
+   solver.set(A=A0, t=np.abs(A0).sum() + 1)  # t above every eigenvalue: strictly feasible
+   result = solver.solve()
+   outputs = solver.get_outputs()
+   values, vectors = np.linalg.eigh(A0)
+   print(result.iterations, outputs["t"] - values[-1])
+   print(np.abs(outputs["Lambda"] - np.outer(vectors[:, -1], vectors[:, -1])).max())
+
+The solver takes 10 Newton steps; the error of the eigenvalue is about 1e-6 and that of the dual
+matrix 3e-6, of the order of the solver's tolerances.
+
+How the solver handles them
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Each matrix inequality :math:`M(u) \succ 0` adds the barrier :math:`-\mu \log\det M(u)` to the
+cost, which grows without bound as :math:`M` approaches a singular matrix. As for the other
+inequalities, the solver works in primal-dual form: the constraint has a dual matrix
+:math:`\Lambda`, symmetric and positive definite, which equals :math:`\mu M^{-1}` on the central
+path (the counterpart of :math:`\lambda_i F_i(u) = \mu`), and :math:`\mathrm{tr}(\Lambda M)` adds to
+:math:`\lambda' F(u)` in the duality gap.
+
+The step of :math:`\Lambda` is eliminated from the Newton system, as in the HKM direction
+(Helmberg, Kojima and Monteiro), a standard choice of Newton direction for semidefinite programs.
+This adds :math:`\mathrm{tr}(M_i M^{-1} M_j \Lambda)` to the entry :math:`(i, j)` of the Hessian,
+for the derivatives :math:`M_i` and :math:`M_j` of :math:`M` with respect to two entries of the
+variables, so that block is dense in the variables that :math:`M` involves.
+
+The line search shortens the step until :math:`M` and :math:`\Lambda` stay positive definite.
+
+Writing problems with matrix inequalities
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Symmetric part
+   The constraint reads only the symmetric part :math:`(M + M')/2` of a matrix that is not
+   symmetric, as for the quadratic form :math:`v'Mv`.
+
+Symmetric matrix variables
+   Build a symmetric matrix unknown with ``x, X = tc.symmetric("X", n)`` (see
+   :ref:`basics-structured`) and pass ``x`` to the solver: it then has the :math:`n(n+1)/2` free
+   entries as unknowns, its start value is the free entries or the full symmetric matrix, and the
+   output ``X`` is the full matrix. A plain matrix variable has :math:`n^2` independent entries; when it enters the problem only through
+   symmetric parts (a matrix inequality, a trace with a symmetric matrix), its antisymmetric part
+   affects nothing and the Newton matrix is singular, unless the cost sets that part, for example
+   with :math:`\|X - X'\|^2` (``tc.norm2(X - X.T)``). The symmetric matrix is better: the Newton block
+   of a matrix inequality, dense in the entries of :math:`X`, has about a quarter of the entries.
+
+A strictly feasible start
+   The start must satisfy every matrix inequality strictly, as for the other inequalities, since
+   the barrier is infinite on the boundary; equalities need not hold at the start. A start is often
+   easy to build from the problem's structure: :math:`X = I` with :math:`\mathrm{diag}(X) = 1`, a
+   variable bound :math:`t` above a bound on the eigenvalues, or the solution of a Lyapunov
+   equation.
+
+Options
+   Matrix inequalities need the default options ``skip_affine=True`` (no affine step, see
+   :ref:`optimization-options`) and ``coupled_alphas=True`` (one step size for all the variables and duals):
+   ``tc.optimize`` raises an error with others.
+
+Log-determinants
+   A cost or constraint with ``tc.logdet(tc.ldl(X))`` (such as the volume of an ellipsoid) is a
+   barrier of its own, since :math:`-\log\det X` grows without bound as :math:`X` approaches a
+   singular matrix, and needs no matrix inequality to keep :math:`X` positive definite.
+   ``tc.ldl`` reads only the lower triangle of its argument, and so do the derivatives: declare
+   :math:`X` symmetric, or, for a full :math:`X`, pass ``(X + X.T) / 2`` to use its symmetric
+   part. Without a matrix inequality, the affine step (``skip_affine=False``) is allowed, and much
+   faster on such problems.
+
+Accuracy
+   The solver stops at a duality gap of ``desired_duality_gap`` (default 1e-5). The errors of the
+   examples below range from about 1e-8 to 1e-4, the larger ones when the solution has low rank
+   (a correlation matrix with several zero eigenvalues), since the matrix's smallest eigenvalues
+   are then of the order of the duality gap; lower ``desired_duality_gap`` for more digits.
+
+Examples
+~~~~~~~~
+
+The folder ``examples/semidefinite`` has seven problems with matrix inequalities or log-determinants,
+each checked against an independent solution: the largest eigenvalue above, a Lyapunov
+certificate, the H-infinity norm of a linear system by the bounded-real lemma, a stabilizing state
+feedback, the semidefinite relaxation of max-cut, the nearest correlation matrix and the
+minimum-volume ellipsoid around points. Each is described, with its results, in
+:ref:`examples-semidefinite`.

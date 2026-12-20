@@ -116,6 +116,39 @@ To use expressions as keys of a dictionary, use their attribute
 :attr:`~pytenscalc.symbolic.node.Expression.key`, under which structurally identical expressions
 coincide.
 
+.. _basics-constants:
+
+Constant tensors
+----------------
+
+The following functions create constant tensors directly (the TensCalc names ``tc.Tzeros``,
+``tc.Tones``, ``tc.Teye`` and ``tc.Tconstant`` are aliases):
+
+.. list-table::
+   :header-rows: 1
+   :widths: 2 5
+
+   * - usage
+     - description
+   * - ``tc.zeros(n1, ..., nd)``, ``tc.zeros(shape)``
+     - Tensor with all entries 0.
+   * - ``tc.ones(n1, ..., nd)``, ``tc.ones(shape)``
+     - Tensor with all entries 1.
+   * - ``tc.eye(n)``, ``tc.eye(n1, ..., nk, n1, ..., nk)``
+     - The :math:`n`-by-:math:`n` identity matrix, or the "identity" tensor whose entries are 1
+       where the indices ``(i1, ..., ik)`` of the first half equal those of the second half, and 0
+       elsewhere.
+   * - ``tc.constant(value, shape)``
+     - Tensor with the entries of ``value``, reshaped to ``shape``.
+
+.. code-block:: python
+
+   print(tc.zeros(3), tc.ones(2, 3), tc.eye(3))  # zeros([3]) ones([2,3]) eye([3,3])
+   print(tc.eye(2, 3, 2, 3).shape)  # (2, 3, 2, 3)
+
+As in numpy, ``tc.zeros(3)`` and ``tc.ones(3)`` are vectors, not 3-by-3 matrices as in MATLAB.
+Unlike TensCalc's ``Teye``, which rejects a single argument, ``tc.eye(n)`` is the identity matrix.
+
 .. _basics-variables:
 
 Symbolic variables
@@ -146,6 +179,74 @@ variables with the same name and shape are the same variable:
 
 Unlike TensCalc's ``Tvariable a [3,4]``, the function does not create a Python variable in the
 caller's namespace; its result must be assigned.
+
+Using numpy arrays in expressions
+---------------------------------
+
+Numbers, numpy arrays and lists can be mixed with symbolic expressions in operations; they become
+constant tensors with the shape that numpy gives them:
+
+.. code-block:: python
+
+   B = np.array([[1.0, 2.0], [3.0, 4.0]])
+   z = tc.variable("z", 2, 2)
+   w = z + B
+   print(w)  # (z[2,2]+constant([[1.0, 2.0], [3.0, 4.0]]))
+   print(B @ tc.variable("u", 2))
+   # tprod[2](constant([[1.0, 2.0], [3.0, 4.0]]),[1, -1],u[2],[-1])
+
+Since numpy shapes are kept as they are, the conversion rules of TensCalc (a MATLAB 1-by-1 matrix
+becomes a scalar, an :math:`n`-by-1 matrix an :math:`n`-vector) do not apply: an array of shape
+``(3, 1)`` is a 3-by-1 matrix, and ``np.ones(3)`` is a 3-vector.
+
+The functions :func:`~pytenscalc.symbolic.constructors.as_expression` and
+:func:`~pytenscalc.symbolic.constructors.constant` turn a value into a constant expression
+explicitly; the second one also takes a shape, to which the value is reshaped (in row-major order):
+
+.. code-block:: python
+
+   c = tc.constant([1, 2, 3, 4], (2, 2))
+   print(c.shape)  # (2, 2)
+   print(tc.as_expression(5).shape)  # ()
+
+Constants whose entries are all 0 or all 1, and identity matrices, become the special nodes
+``zeros``, ``ones`` and ``eye`` (see `Constant tensors`_), which pyTensCalc simplifies in later operations
+(``tc.as_expression(np.eye(3))`` prints as ``eye([3,3])``). A 2-D SciPy sparse matrix or array stays
+sparse in a constant.
+
+Information about the shape of expressions
+------------------------------------------
+
+Every expression has the following attributes, with the same meaning as for numpy arrays:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 1 4
+
+   * - attribute
+     - description
+   * - ``x.shape``
+     - shape of the tensor, as a tuple of integers (``()`` for a scalar)
+   * - ``x.ndim``
+     - number of dimensions (0 for a scalar)
+   * - ``x.size``
+     - number of entries (1 for a scalar)
+
+.. code-block:: python
+
+   print(a.shape, a.ndim, a.size)  # (3, 4) 2 12
+   print(t.shape, t.ndim, t.size)  # () 0 1
+
+Expressions have no length: ``len(x)`` raises an error; use ``x.shape[0]`` instead. A loop
+``for row in a:`` still works, as in numpy: it goes over the subtensors ``a[0]``, ``a[1]``, ...
+
+.. _basics-structured:
+
+Structured matrices
+-------------------
+
+This section matters for problems whose variables are structured matrices (symmetric, diagonal,
+Toeplitz, ...), and can be skipped on a first read.
 
 A structured matrix (symmetric, diagonal, Toeplitz, Hankel, ...) is built from a vector variable
 that holds its free entries. :func:`tc.symmetric <pytenscalc.symbolic.structured.symmetric>`
@@ -207,97 +308,6 @@ constraints, for example a unit diagonal:
 The pieces are plain expressions: they are set and passed to the solvers as any other, and the
 solvers' messages name their own entries, not the matrix's.
 
-Using numpy arrays in expressions
----------------------------------
-
-Numbers, numpy arrays and lists can be mixed with symbolic expressions in operations; they become
-constant tensors with the shape that numpy gives them:
-
-.. code-block:: python
-
-   B = np.array([[1.0, 2.0], [3.0, 4.0]])
-   z = tc.variable("z", 2, 2)
-   w = z + B
-   print(w)  # (z[2,2]+constant([[1.0, 2.0], [3.0, 4.0]]))
-   print(B @ tc.variable("u", 2))
-   # tprod[2](constant([[1.0, 2.0], [3.0, 4.0]]),[1, -1],u[2],[-1])
-
-Since numpy shapes are kept as they are, the conversion rules of TensCalc (a MATLAB 1-by-1 matrix
-becomes a scalar, an :math:`n`-by-1 matrix an :math:`n`-vector) do not apply: an array of shape
-``(3, 1)`` is a 3-by-1 matrix, and ``np.ones(3)`` is a 3-vector.
-
-The functions :func:`~pytenscalc.symbolic.constructors.as_expression` and
-:func:`~pytenscalc.symbolic.constructors.constant` turn a value into a constant expression
-explicitly; the second one also takes a shape, to which the value is reshaped (in row-major order):
-
-.. code-block:: python
-
-   c = tc.constant([1, 2, 3, 4], (2, 2))
-   print(c.shape)  # (2, 2)
-   print(tc.as_expression(5).shape)  # ()
-
-Constants whose entries are all 0 or all 1, and identity matrices, become the special nodes
-``zeros``, ``ones`` and ``eye`` described below, which pyTensCalc simplifies in later operations
-(``tc.as_expression(np.eye(3))`` prints as ``eye([3,3])``). A 2-D SciPy sparse matrix or array stays
-sparse in a constant.
-
-Information about the shape of expressions
-------------------------------------------
-
-Every expression has the following attributes, with the same meaning as for numpy arrays:
-
-.. list-table::
-   :header-rows: 1
-   :widths: 1 4
-
-   * - attribute
-     - description
-   * - ``x.shape``
-     - shape of the tensor, as a tuple of integers (``()`` for a scalar)
-   * - ``x.ndim``
-     - number of dimensions (0 for a scalar)
-   * - ``x.size``
-     - number of entries (1 for a scalar)
-
-.. code-block:: python
-
-   print(a.shape, a.ndim, a.size)  # (3, 4) 2 12
-   print(t.shape, t.ndim, t.size)  # () 0 1
-
-Expressions have no length: ``len(x)`` raises an error; use ``x.shape[0]`` instead. A loop
-``for row in a:`` still works, as in numpy: it goes over the subtensors ``a[0]``, ``a[1]``, ...
-
-Creating structured matrices
-----------------------------
-
-The following functions create constant tensors directly (the TensCalc names ``tc.Tzeros``,
-``tc.Tones``, ``tc.Teye`` and ``tc.Tconstant`` are aliases):
-
-.. list-table::
-   :header-rows: 1
-   :widths: 2 5
-
-   * - usage
-     - description
-   * - ``tc.zeros(n1, ..., nd)``, ``tc.zeros(shape)``
-     - Tensor with all entries 0.
-   * - ``tc.ones(n1, ..., nd)``, ``tc.ones(shape)``
-     - Tensor with all entries 1.
-   * - ``tc.eye(n)``, ``tc.eye(n1, ..., nk, n1, ..., nk)``
-     - The :math:`n`-by-:math:`n` identity matrix, or the "identity" tensor whose entries are 1
-       where the indices ``(i1, ..., ik)`` of the first half equal those of the second half, and 0
-       elsewhere.
-   * - ``tc.constant(value, shape)``
-     - Tensor with the entries of ``value``, reshaped to ``shape``.
-
-.. code-block:: python
-
-   print(tc.zeros(3), tc.ones(2, 3), tc.eye(3))  # zeros([3]) ones([2,3]) eye([3,3])
-   print(tc.eye(2, 3, 2, 3).shape)  # (2, 3, 2, 3)
-
-As in numpy, ``tc.zeros(3)`` and ``tc.ones(3)`` are vectors, not 3-by-3 matrices as in MATLAB.
-Unlike TensCalc's ``Teye``, which rejects a single argument, ``tc.eye(n)`` is the identity matrix.
-
 The function :func:`~pytenscalc.symbolic.shaping.diag` builds a diagonal matrix from a vector (or
 extracts the diagonal of a square matrix), and the function
 :func:`~pytenscalc.symbolic.shaping.vec2tensor` builds other structured matrices from the entries of
@@ -326,7 +336,7 @@ structure: the solver only works with the entries of ``v``.
      #  [ 7.  8.  9. 10.]]
 
 - Symmetric matrix, from the same entries of the lower triangle, copied above the diagonal (a
-  symmetric matrix built by ``tc.symmetric("S", N)`` is simpler, see :ref:`basics-variables`):
+  symmetric matrix built by ``tc.symmetric("S", N)``, above, is simpler):
 
   .. code-block:: python
 

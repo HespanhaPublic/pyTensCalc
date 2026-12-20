@@ -17,6 +17,19 @@ horizon estimation (MHE: estimating the current state of a system by fitting a m
 measurements), and combined MPC-MHE, which requires a saddle-point equilibrium (a point that is a
 minimum for one player and a maximum for the other).
 
+Reading this guide
+------------------
+
+To solve a first optimization, read :doc:`install` (with its check example); :doc:`basics`, through
+"Symbolic variables"; in :doc:`operations`, "Arithmetic operations" and "Comparisons and
+constraints"; and in :doc:`optimization`, "A first example", "The solver class", "When a
+solve fails", "Repeated solves" and "Writing problems for the solver"; for control and
+estimation, also its section "Model predictive control and moving horizon estimation".
+:doc:`debugging` helps when a solve fails. The rest can wait until it is needed:
+:doc:`computation` (code generation for computations other than the solvers), the tensor product
+and the linear algebra of :doc:`operations`, "The method" and the options of :doc:`optimization`,
+and its sections on Nash equilibria, min-max problems and semidefinite constraints.
+
 Which optimizations is pyTensCalc best at?
 ------------------------------------------
 
@@ -224,15 +237,3 @@ structure and cached, so it is paid back after a few hundred solves, as in MPC a
 same problem is solved at every sampling time with new data. The full tables, with more problems,
 all the backends and CVXPYgen, are in the repository's
 `benchmarks/README.md <https://github.com/HespanhaPublic/pyTensCalc/blob/main/benchmarks/README.md>`_.
-
-Reading this guide
-------------------
-
-To solve a first optimization, read :doc:`install` (with its check example); :doc:`basics`, through
-"Symbolic variables"; in :doc:`operations`, "Arithmetic operations" and "Comparisons and
-constraints"; and in :doc:`optimization`, "A first example", "The solver class", "When a
-solve fails", "Repeated solves" and "Writing problems for the solver". :doc:`debugging` helps when
-a solve fails. The rest can wait until it is needed: :doc:`computation` (code generation for
-computations other than the solvers), the tensor product and the linear algebra of
-:doc:`operations`, "The method" and the options of :doc:`optimization`, and its sections on Nash
-equilibria and min-max problems.

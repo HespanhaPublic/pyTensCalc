@@ -98,6 +98,9 @@ The following functions and methods change the shape of a tensor or combine tens
        (a matrix with one row of 0-based subscripts per entry of ``x``, or
        :class:`~pytenscalc.symbolic.affine.AffineBlock` objects) and zeros elsewhere. For a
        tensor ``x``, the dimension ``axis`` is expanded this way.
+   * - ``tc.full(X)``
+     - The same values as ``X``, stored as a full array: computations that use the result do not
+       take advantage of the entries of ``X`` known to be zero.
 
 The order of the entries matters when a reshape is combined with values: in pyTensCalc, a 2-by-3
 matrix reshaped to a 6-vector lists its first row, then its second row:
@@ -189,9 +192,6 @@ side of an operator; they become constants.
    * - ``tc.maximum(X, Y)``, ``tc.minimum(X, Y)``
      - Entry-by-entry largest and smallest of two tensors (MATLAB's ``max(X,Y)`` and
        ``min(X,Y)``).
-   * - ``tc.full(X)``
-     - The same values as ``X``, stored as a full array: computations that use the result do not
-       take advantage of the entries of ``X`` known to be zero.
    * - ``tc.tprod(...)``, ``tc.einsum(...)``
      - Tensor product (see :ref:`operations-tprod`).
 
@@ -647,7 +647,7 @@ and ``tc.lu_d``. The functions ``tc.round``, ``tc.ceil``, ``tc.floor``, ``tc.sig
 ``tc.heaviside`` have a zero derivative, and ``tc.abs`` and ``tc.relu`` the derivatives ``tc.sign``
 and ``tc.heaviside``, which ignore the point where they are not differentiable.
 
-The derivatives of an expression of a structured matrix (:ref:`basics-variables`) are taken with
+The derivatives of an expression of a structured matrix (:ref:`basics-structured`) are taken with
 respect to the variable of its free entries, as for any variable. For a symmetric matrix
 :math:`S` and a scalar :math:`f`, the derivative with respect to the free entry of :math:`(i, j)`
 is

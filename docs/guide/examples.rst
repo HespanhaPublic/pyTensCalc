@@ -772,26 +772,24 @@ the dynamics (forward Euler, :math:`T_s = 0.05`, :math:`p = -2`, :math:`k = 1`).
 :math:`\lambda_u = 1/50`, :math:`\lambda_d = 50`, :math:`\lambda_n = 5`, and the reference is
 :math:`r = \mathrm{sign}(\sin(0.5 t))`.
 
-The script writes this problem for the equilibrium solver, as the MATLAB example
-(``cmex2equilibriumLatentCS``), with the states as latent variables:
+The game is zero-sum, so :func:`tc.minmax <pytenscalc.solvers.minmax.minmax>` solves it, with the
+states among the maximizer's variables and the dynamics among its equality constraints; its Newton
+matrix is symmetric and factored by LDL:
 
 .. code-block:: python
    :class: no-test
 
    J = Jerr2 + lambda_u * Ju2 - lambda_d * Jd2 - lambda_n * Jn2
 
-   tc.equilibrium(
-       objective1=J,
-       objective2=-J,
-       variables1=[u_future],
-       variables2=[x0, d],
-       constraints1=constraints1,  # |uFuture| <= max_u
-       constraints2=constraints2,  # |d| <= max_d
-       latent_variables=[x1],  # x(-L+1), ..., x(T)
-       latent_constraints=dynamics,
+   tc.minmax(
+       objective=J,
+       min_variables=[u_future],
+       max_variables=[x0, d, x1],  # x1: x(-L+1), ..., x(T)
+       min_constraints=constraints1,  # |uFuture| <= max_u
+       max_constraints=constraints2 + dynamics,  # |d| <= max_d
        parameters=[Ts, p, k, u_past, y_past, ref, max_u, max_d, lambda_u, lambda_d, lambda_n],
        outputs=outputs,
-       options=tc.EquilibriumOptions(
+       options=tc.MinmaxOptions(
            scale_cost=0.0, scale_inequalities=False, verbose_level=verbose_level
        ),
        backend="c",
@@ -799,10 +797,12 @@ The script writes this problem for the equilibrium solver, as the MATLAB example
        folder=folder,
    )
 
-With ``--minmax``, it uses :func:`tc.minmax <pytenscalc.solvers.minmax.minmax>` instead, with the
-states as the maximizer's variables and the dynamics as its equality constraints; that Newton
-matrix is symmetric and factored by LDL. Both formulations must reach the same saddle point, a
-check of each other. Full script: ``examples/mpcmhe_dcmotor.py``.
+The script runs this version with ``--minmax``. By default, it solves the game as the MATLAB
+example (``cmex2equilibriumLatentCS``), with :func:`tc.equilibrium
+<pytenscalc.solvers.equilibrium.equilibrium>`, the costs :math:`J` and :math:`-J`, and the states
+as latent variables (``latent_variables=[x1]``, ``latent_constraints=dynamics``); that solver
+warns that the game is zero-sum. Both formulations must reach the same saddle point, a check of
+each other. Full script: ``examples/mpcmhe_dcmotor.py``.
 
 .. code-block:: sh
 
@@ -862,24 +862,20 @@ The horizons are :math:`T = 80` and :math:`L = 30`; :math:`v = 1`, :math:`u_\tex
    constraints1 = [u_future**2 <= max_u**2]
    constraints2 = [tc.sum(d**2, axis=0) <= max_d**2]
 
-   tc.equilibrium(
-       objective1=J,
-       objective2=-J,
-       variables1=[u_future],
-       variables2=[x0, d],
-       constraints1=constraints1,
-       constraints2=constraints2,
-       latent_variables=[x1],
-       latent_constraints=dynamics,
+   tc.minmax(
+       objective=J,
+       min_variables=[u_future],
+       max_variables=[x0, d, x1],
+       min_constraints=constraints1,
+       max_constraints=constraints2 + dynamics,
        parameters=[Ts, v, u_past, y_past, max_u, max_d, lambda_u, lambda_d, lambda_n],
        outputs=outputs,
-       options=tc.EquilibriumOptions(
+       options=tc.MinmaxOptions(
            grad_tolerance=1e-7,
            equal_tolerance=1e-8,
            desired_duality_gap=1e-5,
            scale_cost=0.0,
            mu_factor_conservative=0.99,
-           use_ldl=True,
            verbose_level=verbose_level,
        ),
        backend="c",
@@ -887,12 +883,13 @@ The horizons are :math:`T = 80` and :math:`L = 30`; :math:`v = 1`, :math:`u_\tex
        folder=folder,
    )
 
-The option ``use_ldl=True`` factors the normal equations of the Newton system by LDL, instead of
-the Newton matrix by LU: with LU pivots fixed from random values when the code is generated, the
-Newton directions are too inaccurate to converge on this problem. TensCalc's example fails in the
-same way, and asks to regenerate its solver with pivots chosen from a saved Newton matrix. As for
-the DC motor, ``--minmax`` solves the same saddle point with
-:func:`tc.minmax <pytenscalc.solvers.minmax.minmax>`. Full script:
+As for the DC motor, the script runs this version with ``--minmax``, and by default solves the
+game with :func:`tc.equilibrium <pytenscalc.solvers.equilibrium.equilibrium>`, as the MATLAB
+example, with the states as latent variables and the option ``use_ldl=True``. That option factors
+the normal equations of the Newton system by LDL, instead of the Newton matrix by LU: with LU
+pivots fixed from random values when the code is generated, the Newton directions are too
+inaccurate to converge on this problem. TensCalc's example fails in the same way, and asks to
+regenerate its solver with pivots chosen from a saved Newton matrix. Full script:
 ``examples/mpcmhe_unicycle.py``.
 
 .. code-block:: sh
@@ -909,11 +906,13 @@ pursuer does not turn and the evader moves at :math:`(d_\text{max}, 0)`; then th
 the velocity that the maximizer chose for time 0. When a solve fails, the script applies the last
 solution shifted by one sample and goes on. The summary gives the number of failed solves and the
 pursuer-evader distance at the first solve and its minimum. With ``--minmax``, the disturbance
-weighs :math:`\lambda_d = 50`: with :math:`\lambda_d = 1` the evader's problem over the 8 s horizon
-is not concave in the disturbance (it is for :math:`\lambda_d` above about 26), its solutions are stationary points
-but not local saddles. The equilibrium solver, which has no second-order condition, converges
-there; the min-max solver cycles in 6 of the 370 solves (one per step after
-the first :math:`L` = 30). The tests check the first solve, with
+weighs :math:`\lambda_d = 50`, not 1: with :math:`\lambda_d = 1` the evader's problem over the 8 s
+horizon is not concave in the disturbance (it is for :math:`\lambda_d` above about 26), and its
+solutions are stationary points but not local saddles, which the equilibrium solver (with no
+second-order condition) finds and the min-max solver rejects. The two versions therefore solve
+different games, and their costs differ. On the closed loop, the min-max solver fails 0 to 20 of
+the 370 solves (one per step after the first :math:`L` = 30), depending on rounding alone; from
+cold starts it is more fragile than the equilibrium solver (:ref:`optimization-mpc`). The tests check the first solve, with
 horizons 12 and 8, from two random starts, with both formulations. As the benchmark
 ``mpcmhe_unicycle_80_30``, the first solve takes 40 Newton steps and 29.2 ms on ``"c"``, and
 5.83 ms on ``"c-blocks"`` (272 ms on ``"python-sparse"``).
@@ -1188,10 +1187,34 @@ horizons :math:`T = L = N` (script ``mpc_mhe_TL.m``):
    - \lambda_d \sum_l d(l)^2
 
 subject to :math:`|u| \le u_{\max}`, :math:`|d| \le d_{\max}`, :math:`|y(l) - \tilde y(l)| \le
-n_{\max}`, with the ARX model (and the disturbance) as equalities on the other outputs, which are
-latent variables. As in the paper, the script computes the saddle point with
-:func:`tc.equilibrium <pytenscalc.solvers.equilibrium.equilibrium>`, for the costs :math:`J` and
-:math:`-J`:
+n_{\max}`, with the ARX model (and the disturbance) as equalities on the other outputs. The game is
+zero-sum, and the script ``mpcmhe_arx_minmax.py`` computes its
+saddle point with :func:`tc.minmax <pytenscalc.solvers.minmax.minmax>`, with the outputs among the
+maximizer's variables:
+
+.. code-block:: python
+   :class: no-test
+
+   noise = y[:L] - tilde_y
+   J = (tc.norm2(y[L:]) + lambda_u * tc.norm2(u_future)
+        - lambda_n * tc.norm2(noise) - lambda_d * tc.norm2(d))
+   Solver = tc.minmax(
+       objective=J,
+       min_variables=[u_future],
+       max_variables=[d, y0, y1],
+       min_constraints=[-umax <= u_future, u_future <= umax],
+       max_constraints=[
+           -dmax <= d, d <= dmax, -nmax <= noise, noise <= nmax,
+           y1 == d + arx_constraint(y, u, alpha, beta, T + L - n, n),
+       ],
+       parameters=[...],
+       options=tc.MinmaxOptions(...),
+       backend="c",
+   )
+
+The paper's version, in the script ``mpcmhe_arx.py``, computes it with :func:`tc.equilibrium
+<pytenscalc.solvers.equilibrium.equilibrium>`, for the costs :math:`J` and :math:`-J`, with the
+outputs other than the first as latent variables:
 
 .. code-block:: python
    :class: no-test
@@ -1216,11 +1239,9 @@ latent variables. As in the paper, the script computes the saddle point with
 
 As the paper's script, it factors the Newton matrix with LU, whose pivot order on ``"c"`` comes
 from a typical instance (:ref:`the equilibrium solver <optimization-equilibrium>`); with an order
-from random values, the solves fail from :math:`N = 158`. The game is zero-sum, so
-:func:`tc.equilibrium <pytenscalc.solvers.equilibrium.equilibrium>` warns that :func:`tc.minmax
-<pytenscalc.solvers.minmax.minmax>` would solve it faster. The script ``mpcmhe_arx_minmax.py``
-solves the same game with it, with the outputs among the maximizer's variables; the two reach the
-same saddle point. Per Newton step: 140, 607 and 2,041 microseconds at :math:`N = 158`, 398 and
+from random values, the solves fail from :math:`N = 158`. The equilibrium solver warns that
+:func:`tc.minmax <pytenscalc.solvers.minmax.minmax>` would solve this zero-sum game faster; the
+two versions reach the same saddle point. Per Newton step: 140, 607 and 2,041 microseconds at :math:`N = 158`, 398 and
 1000 with the LU, against 87, 270 and 992 for the min-max version.
 
 Scripts: ``examples/tenscalc_paper/mpcmhe_arx.py`` and ``mpcmhe_arx_minmax.py``. Median solve of
