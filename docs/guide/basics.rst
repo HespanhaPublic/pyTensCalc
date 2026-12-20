@@ -119,7 +119,7 @@ coincide.
 .. _basics-variables:
 
 Symbolic variables
-~~~~~~~~~~~~~~~~~~
+------------------
 
 Most symbolic expressions start with symbolic variables, which represent tensors that are given
 numeric values only when the generated code runs. They are created with the function
@@ -208,7 +208,7 @@ The pieces are plain expressions: they are set and passed to the solvers as any 
 solvers' messages name their own entries, not the matrix's.
 
 Using numpy arrays in expressions
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+---------------------------------
 
 Numbers, numpy arrays and lists can be mixed with symbolic expressions in operations; they become
 constant tensors with the shape that numpy gives them:
