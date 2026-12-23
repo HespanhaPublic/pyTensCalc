@@ -15,13 +15,13 @@ from test_block_instructions import MORE_EXPRESSIONS, _more_code, _values
 from test_blocks import EXPRESSIONS, _benchmark, _code
 
 from pytenscalc.codegen.core.block_instructions import block_instructions, expand
-from pytenscalc.codegen.core.csparse import CSparse
+from pytenscalc.codegen.core.computation import Computation
 from pytenscalc.codegen.core.equal_entries import EqualEntries
 from pytenscalc.codegen.core.interpreter import run_instructions
-from pytenscalc.codegen.core.scalarize import _FACTORIZATION_KINDS, scalarize
+from pytenscalc.codegen.core.scalarization import _FACTORIZATION_KINDS, scalarize
 
 
-def _classes(code: CSparse) -> tuple[dict[tuple, list[float]], int]:
+def _classes(code: Computation) -> tuple[dict[tuple, list[float]], int]:
     """The values of the entries of each class (on random data), and the number of entries."""
     graph = code.graph()
     program = block_instructions(graph)
@@ -38,7 +38,7 @@ def _classes(code: CSparse) -> tuple[dict[tuple, list[float]], int]:
     return classes, entries
 
 
-def _check(code: CSparse) -> int:
+def _check(code: Computation) -> int:
     """Every class holds equal values; returns the number of entries in shared classes."""
     classes, _ = _classes(code)
     shared = 0

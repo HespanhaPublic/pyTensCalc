@@ -21,7 +21,7 @@ import time
 import numpy as np
 
 import pytenscalc as tc
-from pytenscalc.codegen import CSparse, compile_c
+from pytenscalc.codegen import Computation, compile_c
 
 
 def matlab_rand(rng: np.random.RandomState, *shape: int) -> np.ndarray:
@@ -29,7 +29,7 @@ def matlab_rand(rng: np.random.RandomState, *shape: int) -> np.ndarray:
     return rng.rand(*reversed(shape)).T
 
 
-def print_help(cls: type, code: CSparse) -> None:
+def print_help(cls: type, code: Computation) -> None:
     """Print the methods of a generated class, as MATLAB's ``help`` on a TensCalc class."""
     print(cls.__doc__)
     for declaration in code.sets:
@@ -90,7 +90,7 @@ g = tc.gradient(mu, theta)  # shape: (2, 6)
 FIM = tc.tprod(g, (-1, 1), invS, (-1, -2), g, (-2, 2))  # g.T @ invS @ g, shape: (6, 6)
 
 # Code generation
-code = CSparse()
+code = Computation()
 code.declare_set(theta, "set_theta")
 code.declare_set(t, "set_t")
 code.declare_set(M, "set_M")

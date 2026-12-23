@@ -11,32 +11,40 @@ pyTensCalc is aimed at problems where many computations (for example, optimizati
 fast, with parameters that change from one instance to the next while the structure of the
 computation stays the same. This is common when the computation depends on measured data and the
 optimum must be found for large or evolving datasets: robust estimation and classification, maximum
-likelihood estimation, model predictive control (MPC: choosing the next control inputs by
-optimizing the predicted behavior of a system over a horizon, again at every sampling time), moving
-horizon estimation (MHE: estimating the current state of a system by fitting a model to its last
+likelihood estimation, model predictive control (:term:`MPC`: choosing the next control inputs by
+optimizing the predicted behavior of a system over a :term:`horizon`, again at every sampling time), moving
+horizon estimation (:term:`MHE`: estimating the current state of a system by fitting a model to its last
 measurements), and combined MPC-MHE, which requires a saddle-point equilibrium (a point that is a
-minimum for one player and a maximum for the other).
+minimum for one player, the controller, and a maximum for the other, the disturbance).
 
 Reading this guide
 ------------------
 
 To solve a first optimization, read :doc:`install` (with its check example); :doc:`basics`, through
-"Symbolic variables"; in :doc:`operations`, "Arithmetic operations" and "Comparisons and
-constraints"; and in :doc:`optimization`, "A first example", "The solver class", "When a
-solve fails", "Repeated solves" and "Writing problems for the solver"; for control and
+"Symbolic variables"; in :doc:`operations`, "Indexing, reshaping and concatenation", "Arithmetic
+operations" and "Comparisons and constraints"; and in :doc:`optimization`, "A first example", "How
+the solver works, in short", "The solver class", "When a solve fails", "Repeated solves", "Common options", "Convex
+problems" (its first paragraph) and "Writing problems for the solver"; for control and
 estimation, also its section "Model predictive control and moving horizon estimation".
 :doc:`debugging` helps when a solve fails. The rest can wait until it is needed:
 :doc:`computation` (code generation for computations other than the solvers), the tensor product
 and the linear algebra of :doc:`operations`, "The method" and the options of :doc:`optimization`,
-and its sections on Nash equilibria, min-max problems and semidefinite constraints.
+and its sections on :term:`Nash equilibria <Nash equilibrium>`, :term:`min-max problems <min-max problem>` and semidefinite constraints (constraints
+that a symmetric matrix have only positive eigenvalues).
+
+The terms of optimization the guide uses (barrier parameter, Newton matrix, dual variable and
+others) are explained in plain words in the :doc:`glossary`, which is always in the menu; a
+term links to its entry where it first appears on a page.
 
 Which optimizations is pyTensCalc best at?
 ------------------------------------------
 
-pyTensCalc is aimed at optimizations that must be solved many times, fast. With ``"c"``, these are
+pyTensCalc is aimed at optimizations that must be solved many times, fast. With ``"c"`` (C code
+with one instruction per entry that can be nonzero, described below), these are
 problems with up to a few thousand variables and constraints, solved in a few milliseconds, or
-about a hundred for the largest MPC problems timed. With ``"c-blocks"``, whose code does not grow
-with the size of the problem, they can be larger when their structure repeats, as in MPC and MHE
+about a hundred for the largest :term:`MPC` problems timed. With ``"c-blocks"`` (C code with loops over
+blocks of entries), whose code does not grow
+with the size of the problem, they can be larger when their structure repeats, as in MPC and :term:`MHE`
 over long horizons: problems with about 5000 variables and 4000 constraints are solved in 7 to
 50 milliseconds, and no limit was reached up to the largest timed, MPC and MHE problems with 36000
 to 85000 unknowns (about 1 second per solve for the largest that converge) and a smoothing problem
@@ -45,13 +53,16 @@ with 500000 unknowns and 400000 inequalities (0.74 seconds), built in at most ab
 to optimize can be tensors of any number of dimensions, and the cost function and constraints are
 written as formulas with Python operators on symbolic tensors.
 
-The solvers use primal-dual interior-point methods: algorithms that stay strictly inside the
+You do not need to know the method to use pyTensCalc. For readers who do, the solvers use primal-dual
+:term:`interior-point <interior-point method>` methods: algorithms that stay strictly inside the
 inequality constraints and approach their boundary only as they converge, updating the variables
-(the primal variables) and the multipliers of the constraints (the dual variables) together. The
+(the primal variables) and the multipliers of the constraints (the :term:`dual variables <dual variable>`) together. A
+multiplier measures how much the optimal cost would improve if its constraint were loosened
+slightly; it is zero for a constraint that does not limit the solution. The
 derivatives they need are computed symbolically, so no derivative has to be written by hand. Besides
-minimization (:func:`~pytenscalc.solvers.optimize.optimize`), pyTensCalc generates solvers for Nash
-equilibria (:func:`~pytenscalc.solvers.equilibrium.equilibrium`) and min-max problems
-(:func:`~pytenscalc.solvers.minmax.minmax`).
+minimization (:func:`~pytenscalc.solvers.optimize_solver.optimize`), pyTensCalc generates solvers for Nash
+equilibria (:func:`~pytenscalc.solvers.equilibrium_solver.equilibrium`) and :term:`min-max problems <min-max problem>`
+(:func:`~pytenscalc.solvers.minmax_solver.minmax`).
 
 How does the syntax compare with numpy?
 ---------------------------------------
@@ -61,7 +72,7 @@ functions: ``+ - * / **`` act entry by entry, ``@`` is the matrix product, ``.T`
 ``[]`` indexing, with 0-based indices and numpy's rules (an integer index drops a dimension, a
 slice keeps it). Functions have numpy's names where numpy has the operation (``sum``,
 ``maximum``, ``concatenate``, ``reshape``...) and TensCalc's names for its own concepts
-(``tprod``, ``norm2``, ``ldl``...). CVXPY's and CasADi's names for some operations
+(``tprod``, ``vec2tensor``, ``ldl``...). CVXPY's and CasADi's names for some operations
 (``quad_form``, ``sumsqr``, ``vertcat``...) are aliases of pyTensCalc's (:doc:`../porting`). The
 example below builds a matrix-vector product and evaluates it numerically with
 :func:`pytenscalc.symbolic.evaluate.evaluate`:
@@ -88,7 +99,7 @@ A few differences from numpy must be kept in mind:
 * Some functions do not exist in numpy but lead to more efficient code; most notably ``tprod``, a
   general product of tensors (:ref:`operations-tprod`), which ``tc.einsum`` also writes with
   numpy's notation.
-* ``tc.norm2(x)`` is the *squared* Euclidean norm, the sum of the squares of the entries.
+* ``tc.sum_squares(x)`` is the *squared* Euclidean norm, the sum of the squares of the entries.
 
 Why is the generated code fast?
 -------------------------------
@@ -99,7 +110,7 @@ The speed comes from a combination of features, all automated in the code genera
   code recomputes a value only when an input it depends on has changed (see
   :ref:`computation-dependency-groups`);
 * the *sparsity* of the matrices is found when the code is generated and exploited: the entries
-  known to be zero whatever the data (*structural zeros*, such as the off-diagonal entries of a
+  known to be zero whatever the data (:term:`structural zeros <structural zero>`, such as the off-diagonal entries of a
   diagonal matrix) are never computed or stored;
 * the generated C code allocates no memory at run time: its state has sizes fixed when the code
   is generated;
@@ -115,9 +126,9 @@ generated. This has two consequences:
 What code does pyTensCalc generate?
 -----------------------------------
 
-The same computation, or the same solver, can be generated by six backends, chosen with the
+The same computation, or the same solver, can be generated by six :term:`backends <backend>`, chosen with the
 argument ``backend`` of the solver generators (such as
-:func:`~pytenscalc.solvers.optimize.optimize`); :doc:`optimization` describes them in detail. If
+:func:`~pytenscalc.solvers.optimize_solver.optimize`); :doc:`optimization` describes them in detail. If
 unsure, start with ``"python"``, and switch to ``"c"`` once the problem works and speed matters.
 
 ``"python"``
@@ -132,17 +143,13 @@ unsure, start with ``"python"``, and switch to ``"c"`` once the problem works an
    Python code on SciPy sparse matrices, as TensCalc's MATLAB code: quick builds, and problems too
    large for the other sparse backends.
 
-``"jax"``
-   The code of ``"python"`` on JAX arrays, compiled by XLA: dense problems, GPUs and batches of
-   problems solved at once.
-
 ``"c"``
    C code with one instruction per nonzero entry, and the whole solver loop in C, compiled into a
    library: the fastest solves of small and mid-size problems, in milliseconds.
 
 ``"c-blocks"``
    C code written as loops over blocks of entries, whose size does not grow with the size of the
-   problem: the most scalable backend, for large structured problems such as MPC and MHE over long
+   problem: the most scalable backend, for large structured problems such as :term:`MPC` and :term:`MHE` over long
    horizons.
 
 The generated classes look the same from Python whatever the backend: they differ in the speed of
@@ -158,7 +165,7 @@ each solved to the same optimum by every tool (to 6 digits or better):
 * ``sls_box_400_32``: least squares with box constraints, dense, 32 variables;
 * ``l1l2_1000``: smoothing of 1000 measurements with L1 penalties written as inequality
   constraints, sparse, about 5000 variables and 4000 inequalities;
-* ``mpc_dcmotor_30``: model predictive control of a DC motor, linear-quadratic, horizon 30;
+* ``mpc_dcmotor_30``: model predictive control of a DC motor, linear-quadratic, :term:`horizon` 30;
 * ``mpc_unicycle_200``: model predictive control of a unicycle, nonlinear, horizon 200, about 1200
   variables and 1000 equalities.
 
@@ -214,21 +221,26 @@ each solved to the same optimum by every tool (to 6 digits or better):
      - 42.9
      - —
 
+These times use a setting (``regularization="curvature"``, or ``"inertia"`` for ``mpc_unicycle_200``) that is
+not the default. The default is more reliable on :term:`nonconvex <convex>` problems and takes up to 1.4
+times longer per :term:`Newton step` (one iteration of the solver); on problems recognized as convex, it
+takes about as long. You need not choose: :doc:`optimization` has the details.
+
 On a MacBook Pro (Intel Core i7-8850H, 2018), December 2026; medians of repeated solves, from the
-same starting point. TensCalc was timed on the first two problems only; CVXPY solves only convex
-problems. In runs that interleave pyTensCalc's ``"c"`` solvers with the other tools, CasADi is 21 to
+same starting point. TensCalc was timed on the first two problems only; CVXPY solves only :term:`convex`
+problems (problems with a single bowl-shaped valley, where any :term:`local minimum` is the global one). In runs that interleave pyTensCalc's ``"c"`` solvers with the other tools, CasADi is 21 to
 71 times slower than ``"c"`` on these problems and CVXPY 5 to 21 times. Most of CasADi's time is
 IPOPT's own work, not the evaluation of the functions, so compiling them does not help (the table
 gives CasADi's virtual machine).
 
-``"c"`` writes one instruction per structural nonzero, so its code, and its build time, grow with
-the size of the problem. ``"c-blocks"`` writes loops over blocks of entries and grows with the
-number of blocks, so it is the backend for large problems: on these problems its solves take 0.78
+The backend ``"c"`` writes one instruction per entry that can be nonzero, so its code, and its build time, grow with
+the size of the problem. The backend ``"c-blocks"`` writes loops over blocks of entries and grows with the
+number of blocks, so it is the :term:`backend` for large problems: on these problems its solves take 0.78
 to 1.1 times as long as those of ``"c"``, and it builds the largest of them in 2.2 seconds
 against 17. On
-the largest MPC problems of the benchmarks, it is much faster: on a quadcopter over 500 samples
-(about 3500 variables), each of its Newton steps (the iterations of the solver) takes 0.15 times as long as one of ``"c"`` (19
-against 124 ms per solve), and on a combined MPC and MHE of a unicycle, 0.10 times (50 against 884
+the largest :term:`MPC` problems of the benchmarks, it is much faster: on a quadcopter over 500 samples
+(about 3500 variables), its Newton steps take 0.15 times as long as
+those of ``"c"`` (its solves: 19 against 124 ms), and on a combined MPC and :term:`MHE` of a unicycle, 0.10 times (50 against 884
 ms per solve).
 
 The price of this speed is the build: the solvers above take 1.6 to 17 seconds to generate and
@@ -237,3 +249,8 @@ structure and cached, so it is paid back after a few hundred solves, as in MPC a
 same problem is solved at every sampling time with new data. The full tables, with more problems,
 all the backends and CVXPYgen, are in the repository's
 `benchmarks/README.md <https://github.com/HespanhaPublic/pyTensCalc/blob/main/benchmarks/README.md>`_.
+
+Future work
+-----------
+
+An experimental JAX backend (``backend="jax"``) exists, but its solve times are not yet competitive.

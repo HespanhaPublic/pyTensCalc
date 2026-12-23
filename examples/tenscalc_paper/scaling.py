@@ -55,10 +55,11 @@ import localization
 import lqr_sparsity
 import mpc_arx
 import mpcmhe_arx
+import mpcmhe_arx_minmax
 import svm
 
 from pytenscalc.codegen.core.factorizations import FactorSparsity
-from pytenscalc.codegen.core.scalarize import scalarize
+from pytenscalc.codegen.core.scalarization import scalarize
 from pytenscalc.debugging.factor_checks import captured_computations
 
 
@@ -102,9 +103,9 @@ class Problem:
         return lambda s, r: self.module.set_instance(s, r, N)
 
     @property
-    def add_eye_to_hessian(self) -> Any:
+    def initial_regularization(self) -> Any:
         """The initial multiples of the identity given to ``solve`` (None: the default)."""
-        value = getattr(self.module, "ADD_EYE_TO_HESSIAN", None)
+        value = getattr(self.module, "INITIAL_REGULARIZATION", None)
         if isinstance(value, dict):
             return value[self.formulation]
         return value
@@ -119,6 +120,7 @@ PROBLEMS = {
         Problem("localization", "d_local", localization),
         Problem("mpc_arx", "mpc_T", mpc_arx),
         Problem("mpcmhe_arx", "mpc_mhe_TL", mpcmhe_arx),
+        Problem("mpcmhe_arx_minmax", "mpc_mhe_TL", mpcmhe_arx_minmax),
         Problem("lqr_full", "sparsity_full", lqr_sparsity, "full"),
         Problem("lqr_sparse", "sparsity_sparse", lqr_sparsity, "sparse"),
     )
@@ -190,10 +192,10 @@ def measure(problem: Problem, N: int, backend: str, repeats: int, seconds: float
             np.random.default_rng(0),
             repeats,
             seconds,
-            add_eye_to_hessian=problem.add_eye_to_hessian,
+            initial_regularization=problem.initial_regularization,
         )
     row.update(newton_matrix(problem, N))
-    row["solves"] = len(stats.statuses)
+    row["solves"] = len(stats.reasons)
     row["failures"] = stats.failures
     row["median_time"] = stats.median_time
     row["mean_iterations"] = stats.mean_iterations

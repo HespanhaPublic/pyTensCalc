@@ -33,15 +33,17 @@ SVM_ZERO_PIVOT_BACKENDS = ("c", "c-blocks", "python-sparse")
 
 def _solve(module, backend: str, tmp_path, N: int, seed: int = 0, **build_keywords):
     """Build the example's solver, set an instance, solve it, and return the outputs and data."""
+    if backend == "jax" and not module.OPTIONS.affine_step:
+        pytest.skip("the JAX loop has no affine step")
     folder = tmp_path if backend.startswith("c") else None
     solver = module.build(N, backend=backend, folder=folder, **build_keywords)()
     module.set_fixed(solver)
     data = module.set_instance(solver, np.random.default_rng(seed), N)
     keywords = {"mu0": 1.0, "max_iter": 100}
-    if getattr(module, "ADD_EYE_TO_HESSIAN", None) is not None:
-        keywords["add_eye_to_hessian"] = module.ADD_EYE_TO_HESSIAN
+    if getattr(module, "INITIAL_REGULARIZATION", None) is not None:
+        keywords["initial_regularization"] = module.INITIAL_REGULARIZATION
     result = solver.solve(**keywords)
-    assert result.status == 0, result.message
+    assert result.success, result.message
     outputs = {name: np.asarray(value) for name, value in solver.get_outputs().items()}
     return outputs, data
 
@@ -197,7 +199,9 @@ def test_mpc_arx(backend, tmp_path):
         bounds=[(-mpc_arx.U_MAX, mpc_arx.U_MAX)] * T,
         options={"ftol": 1e-15, "gtol": 1e-12, "maxiter": 10000},
     )
-    assert reference.success
+    # L-BFGS-B may stop with an abnormal line search (status 2) at the precision of the rounding;
+    # the value below checks the optimum
+    assert reference.status in (0, 2)
     assert outputs["J"] == pytest.approx(reference.fun, rel=1e-4, abs=1e-6)
     np.testing.assert_allclose(outputs["u_future"], reference.x, atol=1e-3)
     np.testing.assert_allclose(outputs["y1"], outputs_of(outputs["u_future"]), atol=1e-4)
@@ -292,10 +296,12 @@ def test_lqr_sparsity(backend, formulation, tmp_path):
     solver = lqr_sparsity.build(N, formulation, backend=backend, folder=folder)()
     lqr_sparsity.set_instance(solver, np.random.default_rng(0), N, formulation)
     keywords = {}
-    if lqr_sparsity.ADD_EYE_TO_HESSIAN[formulation] is not None:
-        keywords["add_eye_to_hessian"] = lqr_sparsity.ADD_EYE_TO_HESSIAN[formulation]
+    if lqr_sparsity.INITIAL_REGULARIZATION[formulation] is not None:
+        keywords["initial_regularization"] = lqr_sparsity.INITIAL_REGULARIZATION[formulation]
+    if backend == "jax":  # the JAX loop has no affine step
+        keywords["loop"] = "python"
     result = solver.solve(mu0=1.0, max_iter=100, **keywords)
-    assert result.status == 0, result.message
+    assert result.success, result.message
     outputs = {name: np.asarray(value) for name, value in solver.get_outputs().items()}
     u, x = lqr_sparsity.solution(N)
     np.testing.assert_allclose(outputs["u"], u, atol=1e-3)

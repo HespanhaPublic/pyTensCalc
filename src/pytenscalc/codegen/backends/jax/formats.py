@@ -14,11 +14,11 @@ import numpy as np
 
 from ....symbolic.affine import expand_index, expand_subscripts
 from ....symbolic.constructors import constant_array
-from ....symbolic.node import Expression
+from ....symbolic.node import FACTORIZATION_KINDS, Expression
 from ..python.formats import ValueFormat, _einsum_subscripts
 
 # kinds whose value is a factorization (jax_runtime.JaxFactor)
-_FACTORIZATIONS = frozenset({"ldl", "lu", "lu_sym", "chol"})
+_FACTORIZATIONS = FACTORIZATION_KINDS
 
 
 def _array_literal(array: np.ndarray) -> str:
@@ -92,11 +92,11 @@ class JaxFormat(ValueFormat):
             return f"{zeros}.at[{self.constant(index)}].set({args[0]})"
         if kind == "cat":
             return f"jnp.concatenate([{', '.join(args)}], axis={node.parameters})"
-        if kind in ("full", "iszero", "ispositive", "ispositivedefinite"):
+        if kind in ("as_dense", "iszero", "ispositive", "ispositivedefinite"):
             return args[0]
         if kind == "ctranspose":
             return f"{args[0]}.T"
-        if kind == "norm2":
+        if kind == "sum_squares":
             return f"jnp.sum(jnp.square({args[0]}))"
         if kind == "norminf":
             operand_size = int(np.prod(node.operands[0].shape, dtype=np.int64))
@@ -108,8 +108,8 @@ class JaxFormat(ValueFormat):
             return f"jnp.broadcast_to(jnp.minimum({args[0]}, {args[1]}), {shape!r})"
         if kind == "max2":
             return f"jnp.broadcast_to(jnp.maximum({args[0]}, {args[1]}), {shape!r})"
-        if kind == "clp":
-            return f"jax_runtime.clp({args[0]}, {args[1]})"
+        if kind == "largest_step":
+            return f"jax_runtime.largest_step({args[0]}, {args[1]})"
         if kind == "rdivide":
             return f"jnp.broadcast_to({args[0]} / {args[1]}, {shape!r})"
         if kind == "mrdivide":
@@ -133,7 +133,7 @@ class JaxFormat(ValueFormat):
             return f"{jax_function}({args[0]}{extra})"
         if kind in _FACTORIZATIONS:
             return f"jax_runtime.factorize({kind!r}, {args[0]})"
-        if kind == "mldivide":
+        if kind == "solve":
             if node.operands[0].kind in _FACTORIZATIONS:
                 return f"{args[0]}.solve({args[1]})"
             return f"jax_runtime.factorize('lu', {args[0]}).solve({args[1]})"

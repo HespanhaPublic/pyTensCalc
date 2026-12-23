@@ -30,9 +30,9 @@ from sdp_common import run, solve
 import pytenscalc as tc
 
 DIMENSION = 3
-# no matrix inequality here, so the affine (predictor) step can be used: it lowers the barrier
-# parameter much faster than the default, which takes over 100 Newton steps on this problem
-OPTIONS = tc.OptimizeOptions(verbose_level=0, skip_affine=False)
+# the affine (predictor) step lowers the barrier parameter much faster than the default, which
+# takes over 100 Newton steps on this problem
+OPTIONS = tc.OptimizeOptions(verbose_level=0, affine_step=True)
 
 
 def khachiyan(

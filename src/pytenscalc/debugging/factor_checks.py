@@ -57,7 +57,7 @@ def _capturing() -> Iterator[None]:
     """Stop every solver declared inside the block before its code is generated (raising
     :class:`_Captured`), in a fresh cache folder so that generation is reached."""
     # the module, not the function of the same name that the package exports
-    optimize_module = importlib.import_module("pytenscalc.solvers.optimize")
+    optimize_module = importlib.import_module("pytenscalc.solvers.optimize_solver")
     write_code = optimize_module.write_code
 
     def capture(code: Any, backend: str, classname: str, folder: Any, variant: str, *a, **k):

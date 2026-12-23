@@ -26,8 +26,9 @@ import pedigrees
 
 
 @pedigrees.cached(folder="study")
-def simulate(damping: float, stiffness: float, steps: int = 1000) -> list[float]:
-    ...  # hours of work
+def simulate(
+    damping: float, stiffness: float, steps: int = 1000
+) -> list[float]: ...  # hours of work
 
 
 for damping in (0.1, 0.5, 1.0):

@@ -77,22 +77,6 @@ def parse_constraints(constraints: Sequence[Expression], prefix: str = "") -> Pa
     return parsed
 
 
-def refuse_matrix_inequalities(*parsed: ParsedConstraints, solver: str) -> None:
-    """Raise when constraints include a matrix inequality, which only :func:`optimize` solves.
-
-    Args:
-        *parsed (ParsedConstraints): the parsed constraints.
-        solver (str): the name of the solver, for the message.
-
-    Raises:
-        NotImplementedError: when one of them has a matrix inequality.
-    """
-    if any(p.matrix_inequalities for p in parsed):
-        raise NotImplementedError(
-            f"{solver} does not accept matrix inequalities (matrix_ge, matrix_le); optimize does"
-        )
-
-
 def pack_expressions(expressions: Sequence[Expression]) -> Expression:
     """Stack expressions, each flattened in row-major order, into one vector (``packExpressions``).
 

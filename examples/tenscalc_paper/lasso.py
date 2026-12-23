@@ -12,7 +12,7 @@ the ``y_i`` from standard normal distributions, with ``lambda = 1``, and starts 
 ``abs_beta = lambda / (2 K)``.
 
 The solver options are the MATLAB script's: no multiple of the identity added to the Hessian, the
-cost not scaled. As the script, the solver takes an affine step (``skip_affine=False``).
+cost not scaled. As the script, the solver takes an affine step (``affine_step=True``).
 
 Run from the repository root with (``N`` defaults to 100)::
 
@@ -32,9 +32,9 @@ import pytenscalc as tc
 FEATURES = 20  # K
 LAMBDA = 1.0
 OPTIONS = tc.OptimizeOptions(
-    skip_affine=False,
-    add_eye_to_hessian=False,
-    adjust_add_eye_to_hessian=False,
+    affine_step=True,
+    weight_correction=False,  # as TensCalc
+    regularization="none",
     scale_cost=0.0,
     verbose_level=0,
 )
@@ -69,7 +69,7 @@ def build(
     beta = tc.variable("beta", K)
     abs_beta = tc.variable("abs_beta", K)
     # criteria
-    J = tc.norm2(y - X @ beta)
+    J = tc.sum_squares(y - X @ beta)
     # constraints
     constraints = [beta >= -abs_beta, beta <= abs_beta, tc.sum(abs_beta) <= lambda_]
     return tc.optimize(

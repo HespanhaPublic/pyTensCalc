@@ -31,7 +31,7 @@ def _assert_plain(value: Any, path: str = "") -> None:
 def test_optimize_parameters_and_result(backend, tmp_path):
     A = tc.variable("A", 6, 3)
     x = tc.variable("x", 3)
-    cost = tc.norm2(A @ x - 1)
+    cost = tc.sum_squares(A @ x - 1)
     solver = tc.optimize(
         cost, [x], [x >= 0], parameters=[A], outputs={"x": x},
         options=tc.OptimizeOptions(verbose_level=0), backend=backend, classname="logged",
@@ -42,7 +42,7 @@ def test_optimize_parameters_and_result(backend, tmp_path):
     assert parameters["class"] == "pytenscalc.optimize"
     assert parameters["classname"] == "logged"
     assert parameters["backend"] == backend
-    assert parameters["options"]["grad_tolerance"] == 1e-4
+    assert parameters["options"]["gradient_tolerance"] == 1e-4
     assert parameters["sizes"] == {"primal": 3, "equalities": 0, "inequalities": 3}
     assert parameters["variables"] == {"x": [3]}
     assert parameters["parameters"] == {"A": [6, 3]}
@@ -54,13 +54,13 @@ def test_optimize_parameters_and_result(backend, tmp_path):
         assert parameters["build"]["flags"]
 
     solver.set(A=np.random.default_rng(0).random((6, 3)), x=np.full(3, 0.1))
-    result = solver.solve(mu0=0.5, max_iter=40, add_eye_to_hessian=(1e-8, 1e-9))
+    result = solver.solve(mu0=0.5, max_iter=40, initial_regularization=(1e-8, 1e-9))
     parameters = solver.get_parameters()
     _assert_plain(parameters)
     assert parameters["solve"] == {
         "mu0": 0.5,
         "max_iter": 40,
-        "add_eye_to_hessian": [1e-8, 1e-9],
+        "initial_regularization": [1e-8, 1e-9],
         "loop": "c" if backend.startswith("c") else "jax" if backend == "jax" else "python",
     }
     # the defaults of solve are recorded by their values
@@ -68,22 +68,23 @@ def test_optimize_parameters_and_result(backend, tmp_path):
     assert solver.get_parameters()["solve"] == {
         "mu0": 1.0,
         "max_iter": 200,
-        "add_eye_to_hessian": 1e-9,
+        "initial_regularization": 1e-9,
         "loop": "c" if backend.startswith("c") else "jax" if backend == "jax" else "python",
     }
     record = result.as_dict()
     _assert_plain(record)
-    assert record["status"] == 0
-    assert record["flags"] == ["SUCCESS"]
+    assert record["success"] and record["reason"] == "SUCCESS"
+    assert record["unmet"] == []
     assert record["iterations"] == result.iterations
 
 
-def test_result_flags():
-    status = tc.Status.MAX_ITERATIONS | tc.Status.LARGE_GAP
-    record = tc.SolveResult(status, 3, 0.1).as_dict()
-    assert record["status"] == 72
-    assert record["flags"] == ["MAX_ITERATIONS", "LARGE_GAP"]
-    assert record["message"] == "maximum number of iterations reached"
+def test_result_unmet():
+    record = tc.SolveResult(
+        tc.ExitReason.MAX_ITERATIONS, 3, 0.1, 1e-6, gap=0.5, gap_tolerance=1e-5, unmet=("gap",)
+    ).as_dict()
+    assert record["reason"] == "MAX_ITERATIONS" and not record["success"]
+    assert record["unmet"] == ["gap"] and record["equalities"] is None
+    assert record["message"] == "maximum number of iterations reached; too large: gap 5.0e-01"
 
 
 def test_equilibrium_and_minmax_parameters():
@@ -107,7 +108,7 @@ def test_equilibrium_and_minmax_parameters():
     _assert_plain(parameters)
     assert parameters["class"] == "pytenscalc.minmax"
     assert parameters["max_variables"] == {"d": []}
-    assert parameters["options"]["add_eye_to_hessian_d_tolerance"] == 1e-6
+    assert parameters["options"]["regularization_tolerance_max"] == 1e-6
 
 
 def test_parameters_record_the_problem():
@@ -116,7 +117,7 @@ def test_parameters_record_the_problem():
     x = tc.variable("x", 3)
     options = tc.OptimizeOptions(verbose_level=0)
     records = []
-    for cost in (tc.norm2(x - 1), tc.norm2(x - 2)):
+    for cost in (tc.sum_squares(x - 1), tc.sum_squares(x - 2)):
         solver = tc.optimize(cost, [x], [x >= 0], options=options, cache=False)()
         records.append(solver.get_parameters())
     for record in records:

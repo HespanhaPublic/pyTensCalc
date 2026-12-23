@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BASELINES = Path(__file__).with_name("code_metrics.json")
 sys.path.insert(0, str(ROOT / "benchmarks"))
 bench = importlib.import_module("bench_pytenscalc")
-optimize_module = importlib.import_module("pytenscalc.solvers.optimize")
+optimize_module = importlib.import_module("pytenscalc.solvers.optimize_solver")
 c_backend = importlib.import_module("pytenscalc.codegen.backends.c.c_backend")
 c_blocks = importlib.import_module("pytenscalc.codegen.backends.c.c_blocks")
 

@@ -211,7 +211,7 @@ def run(name: str, folder: Path) -> dict[str, Any]:
         _, outcome = solve()
         costs[backend] = float(solver.get_outputs()["J"])
         if backend == "c":
-            duality_gap = float(solver.options.desired_duality_gap)
+            duality_gap = float(solver.options.gap_tolerance)
         steps[backend] = {"status": int(outcome.status), "newton_steps": outcome.iterations}
         solves[backend] = solve
     result["tolerance"] = {}

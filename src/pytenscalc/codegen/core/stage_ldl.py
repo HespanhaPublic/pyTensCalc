@@ -1216,6 +1216,7 @@ class _LeftLooking:
     loops: list[tuple[int, int, dict[int, list[tuple[int, int, list[int]]]]]]
     # (count, shift, chain -> [(position of the row, pivot, column)]) of each loop met
     read_pairs: set[tuple[int, int]]  # pairs of border rows, no matrix entry, read by a pivot
+    canonical: bool  # earlier pivots in an order that moves with the rows (to compare iterations)
 
     def __init__(self, stages: Stages) -> None:
         self.stages = stages
@@ -1225,6 +1226,7 @@ class _LeftLooking:
         self.holding = {}
         self.loops = []
         self.read_pairs = set()
+        self.canonical = False
 
     def moved(self, row: int, shift: int) -> int:
         return self.rows.row(*_shifted(self.stages, self.rows.locate(row), shift))
@@ -1256,7 +1258,7 @@ class _LeftLooking:
         found = {k: self.columns[k] for k in self.holding.get(row, [])}
         a, i = self.rows.locate(row)
         if a not in self.stages.chain_offset:
-            return list(found.items())
+            return self._ordered(row, found)
         for count, shift, by_chain in self.loops:
             for j, pivot, column in by_chain.get(a, []):
                 delta = i - j
@@ -1265,7 +1267,23 @@ class _LeftLooking:
                     k = self.moved(pivot, delta)
                     if k not in found:
                         found[k] = {self.moved(r, delta) for r in column}
-        return list(found.items())
+        return self._ordered(row, found)
+
+    def _ordered(self, row: int, found: dict[int, set[int]]) -> list[tuple[int, set[int]]]:
+        """The earlier pivots in the order found, or with ``canonical`` in an order that the
+        rows' moving along the chains does not change: those on a chain by chain and stage
+        relative to ``row``'s, then the others by row."""
+        if not self.canonical:
+            return list(found.items())
+        own = self.stages.stage(*self.rows.locate(row)) or 0
+
+        def order(pivot: int) -> tuple:
+            a, i = self.rows.locate(pivot)
+            if a in self.stages.chain_offset:
+                return (0, a, self.stages.stage(a, i) - own)
+            return (1, pivot, 0)
+
+        return sorted(found.items(), key=lambda pair: order(pair[0]))
 
     def operation(self, slots: Slots, pivot: int, column: list[int]) -> Operation:
         """The left-looking LDL of one pivot, as one ``column`` operation: ``w_m = L[j, k_m]
@@ -1348,10 +1366,46 @@ def _left_looking_items(
 ) -> tuple[list, _LeftLooking]:
     """Program items over the pivot items, each pivot's operation from ``operation_of(builder,
     slots, pivot, column)`` with the earlier pivots known to the builder (a new
-    :class:`_LeftLooking` unless given; the loops' bodies written as their iteration 0)."""
+    :class:`_LeftLooking` unless given; the loops' bodies written as their iteration 0).
+
+    A repeated stage of the factor (``pivot_items``) repeats the pattern of its fill, not always
+    the earlier pivots that a left-looking operation reads: a pivot before the loop off the
+    chains (which the loop does not move), or near an irregular stage, may hold the rows of the
+    first iterations only. Each iteration's operations are therefore compared with the first's,
+    moved (with the earlier pivots in an order that moves with the rows, since the order found
+    can alternate between iterations with the same terms), and a loop covers only the iterations
+    equal to its first; the others start a new loop. Without this check, an iteration would read an entry that no operation writes (NaN in
+    the generated C, whose memory starts as NaN)."""
     if builder is None:
         builder = _LeftLooking(factor.stages)
     items: list[tuple] = []
+
+    def operations_of(pivots: Pivots) -> list[Operation]:
+        """The operations of one iteration's pivots, each seeing the ones before it."""
+        result = []
+        for pivot, column in pivots:
+            result.append(operation_of(builder, slots, pivot, column))
+            builder.add(pivot, column)
+        for pivot, _ in pivots:
+            builder.remove(pivot)
+        return result
+
+    def moved_operations(operations_list: list[Operation], stages: int) -> list[Operation]:
+        """The operations with their keys moved by ``stages`` stages."""
+        return [
+            (kind, rest[0], *[_moved_key(x, stages) for x in rest[1:]])
+            if kind in SPECIFIED
+            else (kind, *[_moved_key(x, stages) for x in rest])
+            for kind, *rest in operations_list
+        ]
+
+    def moved_pivots(pivots: Pivots, stages: int) -> Pivots:
+        """The pivots and their columns moved by ``stages`` stages."""
+        return [
+            (builder.moved(p, stages), [builder.moved(r, stages) for r in column])
+            for p, column in pivots
+        ]
+
     for item in pivot_items(factor):
         if item[0] == "pivots":
             operations_list = []
@@ -1361,27 +1415,29 @@ def _left_looking_items(
             items.append(("ops", operations_list))
             continue
         _, count, template, shift = item
-        # the body: the template moved by one iteration, the earlier iterations' pivots found
-        # through the explicit pivots before the loop (its iteration 0)
-        moved = [
-            (builder.moved(p, shift), [builder.moved(r, shift) for r in column])
-            for p, column in template
-        ]
-        body = []
-        for pivot, column in moved:
-            body.append(operation_of(builder, slots, pivot, column))
-            builder.add(pivot, column)
-        for pivot, _ in moved:
-            builder.remove(pivot)
-        # the program moves the body by k shifts at iteration k: write it as iteration 0
-        body = [
-            (kind, rest[0], *[_moved_key(x, -shift) for x in rest[1:]])
-            if kind in SPECIFIED
-            else (kind, *[_moved_key(x, -shift) for x in rest])
-            for kind, *rest in body
-        ]
-        items.append(("loop", count, body, shift, False))
-        builder.add_loop(count, moved, shift)
+        done = 0  # iterations already in items
+        while done < count:
+            # the body: the first iteration of this loop, its earlier pivots found through the
+            # pivots before it; the program moves the body by k shifts at its iteration k, so it
+            # is written as its iteration 0
+            first = moved_pivots(template, (done + 1) * shift)
+            body = moved_operations(operations_of(first), -shift)
+            # the iterations compared with the earlier pivots in an order that moves with the
+            # rows (the order found can alternate between iterations, with the same terms)
+            builder.canonical = True
+            reference = moved_operations(operations_of(first), -shift)
+            run = 1
+            while done + run < count:
+                builder.add_loop(run, first, shift)  # the iterations done + 1 ... done + run
+                following = operations_of(moved_pivots(template, (done + run + 1) * shift))
+                builder.loops.pop()
+                if moved_operations(following, -(run + 1) * shift) != reference:
+                    break
+                run += 1
+            builder.canonical = False
+            items.append(("loop", run, body, shift, False))
+            builder.add_loop(run, first, shift)
+            done += run
     return items, builder
 
 

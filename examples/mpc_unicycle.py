@@ -67,6 +67,7 @@ def build_solver(
     horizon: int = T,
     classname: str = "tmp_unicycle_pursuit",
     verbose_level: int = 0,
+    regularization: str = "inertia_refinement",
 ) -> type:
     """Generate the MPC solver (``cmex2optimizeCS`` in the MATLAB example).
 
@@ -76,6 +77,9 @@ def build_solver(
         horizon (int): the horizon length in time steps (``T``).
         classname (str): the name of the solver class.
         verbose_level (int): the solver's verbose level.
+        regularization (str): how the multiples of the identity are adjusted. With ``"inertia"``,
+            the MATLAB example's, the closed loop stops at step 33, at a stationary point that is
+            not a local minimum.
 
     Returns:
         type: the solver class.
@@ -119,10 +123,8 @@ def build_solver(
         parameters=[Ts, v, d, xinit, max_u],
         outputs={"J": J, "u": u, "x": x, "xWarm": x_warm, "uWarm": u_warm},
         options=tc.OptimizeOptions(
-            add_eye_to_hessian=True,
-            adjust_add_eye_to_hessian=True,
             scale_inequalities=True,
-            use_inertia=True,
+            regularization=regularization,
             verbose_level=verbose_level,
         ),
         backend=backend,
@@ -198,7 +200,7 @@ def main(reference: Path | None, plots: plotting.Plots | None = None) -> None:
         xinit = X_INIT.copy()
         x_warm, u_warm = cold_start(T)
 
-        history = {name: [] for name in ("xinit", "u", "J", "status", "iterations", "time")}
+        history = {name: [] for name in ("xinit", "u", "J", "reason", "iterations", "time")}
         first = None
         latest = None
         for step in range(N_STEPS):
@@ -211,11 +213,11 @@ def main(reference: Path | None, plots: plotting.Plots | None = None) -> None:
             history["xinit"].append(xinit)
             history["u"].append(outputs["u"][0, 0])
             history["J"].append(outputs["J"])
-            history["status"].append(int(result.status))
+            history["reason"].append(int(result.reason))
             history["iterations"].append(result.iterations)
             history["time"].append(result.time)
-            if result.status != tc.Status.SUCCESS:
-                raise RuntimeError(f"step {step + 1}: the optimization failed ({result.status})")
+            if not result.success:
+                raise RuntimeError(f"step {step + 1}: the optimization failed ({result.message})")
             xinit = simulate(xinit, outputs["u"][0, 0])
             x_warm = outputs["xWarm"]
             u_warm = outputs["uWarm"]

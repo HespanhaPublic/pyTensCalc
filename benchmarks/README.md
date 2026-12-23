@@ -36,13 +36,15 @@ All come from TensCalc's examples:
 A retiming also updates the table "How fast is it?" of the user guide (`docs/guide/intro.rst`) and
 the ratios in `docs/changes.rst`.
 
+The benchmark problems use TensCalc's rule for the regularization, `regularization="curvature"`
+(`"inertia"` in `mpc_unicycle`), to compare the same method. The default of `tc.optimize` is now
+`"inertia_refinement"`, which takes 1.0 to 1.4 times the time per Newton step on these problems.
+
 pytenscalc on December 18, 2026 (commit 2bbed01 with the dense LDL of the inertia check made faster,
 Python 3.14.6, AC power, load average 1.9 to 4.8), on five backends, `c-blocks` with its default
-stage LDL; `jax` on December 14, 2026 (commit 73003a0, Python 3.13 and JAX 0.4.38), not rerun;
-TensCalc on December 9, 2026, in another session, on the same machine (MacBook Pro, Intel Core
-i7-8850H), not rerun. Solve: median of repeated solves, in ms (3 solves for the slow ones). Build:
-code generation and, for C, compilation, in s; the `jax` backend also compiles its solver loop at
-the first solve (0.7 to 7.9 s here).
+stage LDL; TensCalc on December 9, 2026, in another session, on the same machine (MacBook Pro, Intel
+Core i7-8850H), not rerun. Solve: median of repeated solves, in ms (3 solves for the slow ones).
+Build: code generation and, for C, compilation, in s.
 
 | Backend          | Build (s) | Solve against TensCalc                                                                                                                                                                                                     | Use it for                                                            |
 | ---------------- | --------: | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
@@ -51,20 +53,19 @@ the first solve (0.7 to 7.9 s here).
 | `python-sparse`  |  0.07-5.7 | 1.2 and 2.0 times slower than TensCalc's MATLAB code (`class2optimizeCS`) on two small problems, 1.3 and 1.8 times faster on `l1l2`                                                                                        | sparse problems without a C compiler; the build scalarizes every node |
 | `python-scipy`   | 0.03-0.37 | 3.0 and 3.4 times slower than TensCalc's MATLAB code on the two small problems, 1.3 and 1.9 times faster on `l1l2`; 1.6 to 23 times slower than `python-sparse` on the MPC problems                                        | quick builds, and problems too large to scalarize (`slseq.m`'s)       |
 | `python` (dense) | 0.03-0.10 | 1.4 times slower than TensCalc's MATLAB code on the dense problem, 76 times slower on `l1l2_200`                                                                                                                           | small dense problems, debugging                                       |
-| `jax` (dense)    |  0.28-1.0 | 2.2 times faster than TensCalc's MATLAB code on the dense problem, 37 times slower on `l1l2_200`; on the CPU, about 10 times slower than `c`                                                                               | GPUs and batches of problems (not timed here)                         |
 
-| Problem          | Steps | TensCalc MATLAB | `python` | `python-sparse` | `python-scipy` | `jax` | TensCalc C |   `c` | `c-blocks` |
-| ---------------- | ----: | --------------: | -------: | --------------: | -------------: | ----: | ---------: | ----: | ---------: |
-| Solve (ms)       |       |                 |          |                 |                |       |            |       |            |
-| `sls_box_400_32` |    16 |            13.3 |     19.2 |            15.8 |           40.0 |  6.06 |       0.62 |  0.59 |       0.66 |
-| `l2_200`         |     1 |            0.63 |     5.14 |            1.28 |           2.14 |  3.19 |       0.05 | 0.017 |      0.017 |
-| `l1l2_200`       |    28 |             101 |     7655 |            77.0 |           79.0 |  3780 |       2.33 |  1.57 |       1.54 |
-| `l1l2_1000`      | 32-33 |             421 |        - |             239 |            220 |     - |       16.2 |  8.69 |       6.77 |
-| Build (s)        |       |                 |          |                 |                |       |            |       |            |
-| `sls_box_400_32` |       |            14.0 |     0.03 |            0.07 |           0.04 |  0.96 |        202 |  5.11 |       2.08 |
-| `l2_200`         |       |             2.0 |     0.03 |            0.10 |           0.03 |  0.28 |        6.4 |  1.21 |       0.74 |
-| `l1l2_200`       |       |             2.6 |     0.10 |            0.60 |           0.15 |  0.55 |       18.0 |  3.74 |       2.09 |
-| `l1l2_1000`      |       |             2.5 |        - |            5.66 |           0.37 |     - |        103 |  17.0 |       2.17 |
+| Problem          | Steps | TensCalc MATLAB | `python` | `python-sparse` | `python-scipy` | TensCalc C |   `c` | `c-blocks` |
+| ---------------- | ----: | --------------: | -------: | --------------: | -------------: | ---------: | ----: | ---------: |
+| Solve (ms)       |       |                 |          |                 |                |            |       |            |
+| `sls_box_400_32` |    16 |            13.3 |     19.2 |            15.8 |           40.0 |       0.62 |  0.59 |       0.66 |
+| `l2_200`         |     1 |            0.63 |     5.14 |            1.28 |           2.14 |       0.05 | 0.017 |      0.017 |
+| `l1l2_200`       |    28 |             101 |     7655 |            77.0 |           79.0 |       2.33 |  1.57 |       1.54 |
+| `l1l2_1000`      | 32-33 |             421 |        - |             239 |            220 |       16.2 |  8.69 |       6.77 |
+| Build (s)        |       |                 |          |                 |                |            |       |            |
+| `sls_box_400_32` |       |            14.0 |     0.03 |            0.07 |           0.04 |        202 |  5.11 |       2.08 |
+| `l2_200`         |       |             2.0 |     0.03 |            0.10 |           0.03 |        6.4 |  1.21 |       0.74 |
+| `l1l2_200`       |       |             2.6 |     0.10 |            0.60 |           0.15 |       18.0 |  3.74 |       2.09 |
+| `l1l2_1000`      |       |             2.5 |        - |            5.66 |           0.37 |        103 |  17.0 |       2.17 |
 
 The MPC and MPC-MHE problems, on the sparse Python formats at the examples' sizes and on the C
 backends at both sizes (TensCalc not timed); solve in ms, build in s:
@@ -87,10 +88,10 @@ two largest MPC problems, where rounding leads it along another path: on `mpc_qu
 ends at another local minimum (cost 21.972 against `c`'s 21.881, as on December 13 and 14), and on
 `mpcmhe_unicycle_160_60` it reaches the same solution in 177 Newton steps instead of 309 (with
 minimum degree, on December 14, it stopped after 500 steps without converging). Compare these two by
-the time per Newton step. The dense backends, `python` and `jax`, are not run on `l1l2_1000` nor on
-the MPC problems. The Python formats vary from run to run by up to a factor of 2, more than the C
-backends (`python-sparse` took 57 to 173 ms on `mpc_unicycle_200` in three runs on December 18). A
-second build of the same problem takes no time, since the generated solvers are cached (see the main
+the time per Newton step. The dense backend, `python`, is not run on `l1l2_1000` nor on the MPC
+problems. The Python formats vary from run to run by up to a factor of 2, more than the C backends
+(`python-sparse` took 57 to 173 ms on `mpc_unicycle_200` in three runs on December 18). A second
+build of the same problem takes no time, since the generated solvers are cached (see the main
 README).
 
 CasADi (3.8.2, IPOPT with MUMPS, the exact Hessian; December 14, 2026) solves the problems that are

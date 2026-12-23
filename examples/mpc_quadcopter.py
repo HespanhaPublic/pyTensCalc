@@ -21,7 +21,7 @@ started from a cubic through the initial position, its continuation at the initi
 tenth of the way to the desired position; the applied control drives the continuous-time model for
 one sampling time (``scipy.integrate.solve_ivp`` with ``RK23``, MATLAB's ``ode23``). The script
 prints a summary; with ``--plot``, it also saves the MATLAB example's figures (the last MPC
-solution, the closed loop, the solver's statistics) as PNG files, in ``plots/mpc_quadcopter`` or
+solution, the closed loop, the solver's statistics) and the closed loop in space as PNG files, in ``plots/mpc_quadcopter`` or
 the folder given, and shows them with ``--show`` as well (matplotlib, the dependency group
 ``examples``). When the reference file written by ``benchmarks/mpc_quadcopter_tenscalc.m`` is
 given, the results are compared with TensCalc's.
@@ -74,6 +74,7 @@ def build_solver(
     horizon: int = T,
     classname: str = "tmp_quadcopter",
     verbose_level: int = 0,
+    regularization: str = "inertia_refinement",
 ) -> type:
     """Generate the MPC solver (``cmex2optimizeCS`` in the MATLAB example).
 
@@ -83,6 +84,8 @@ def build_solver(
         horizon (int): the horizon length in time steps (``T``).
         classname (str): the name of the solver class.
         verbose_level (int): the solver's verbose level.
+        regularization (str): how the multiples of the identity are adjusted (the MATLAB example's:
+            ``"curvature"``).
 
     Returns:
         type: the solver class.
@@ -162,8 +165,7 @@ def build_solver(
             "positive2": positive2,
         },
         options=tc.OptimizeOptions(
-            add_eye_to_hessian=True,
-            adjust_add_eye_to_hessian=True,
+            regularization=regularization,
             scale_inequalities=True,
             verbose_level=verbose_level,
         ),
@@ -263,7 +265,7 @@ def main(reference: Path | None, plots: plotting.Plots | None = None) -> None:
         pinit = P_INIT.copy()
         vinit = V_INIT.copy()
         names = ("pinit", "vinit", "u", "m_thrust", "R_ib3", "J", "Jp2", "Jv2")
-        history = {name: [] for name in (*names, "status", "iterations", "time")}
+        history = {name: [] for name in (*names, "reason", "iterations", "time")}
         first = None
         last: dict[str, np.ndarray] = {}
         for step in range(N_STEPS):
@@ -282,11 +284,11 @@ def main(reference: Path | None, plots: plotting.Plots | None = None) -> None:
             history["J"].append(outputs["J"])
             history["Jp2"].append(outputs["Jp2"])
             history["Jv2"].append(outputs["Jv2"])
-            history["status"].append(int(result.status))
+            history["reason"].append(int(result.reason))
             history["iterations"].append(result.iterations)
             history["time"].append(result.time)
-            if result.status != tc.Status.SUCCESS:
-                print(f"step {step + 1}: the optimization failed ({result.status})")
+            if not result.success:
+                print(f"step {step + 1}: the optimization failed ({result.message})")
             thrust = outputs["R_ib3"][:, 0] * outputs["m_thrust"][0]  # shape: (3,)
             state = simulate(pinit, vinit, thrust)  # shape: (6,)
             pinit = state[:3]
@@ -295,7 +297,7 @@ def main(reference: Path | None, plots: plotting.Plots | None = None) -> None:
     J = np.array(history["J"])
     iterations = np.array(history["iterations"])
     times = 1e3 * np.array(history["time"])
-    failures = sum(status != 0 for status in history["status"])
+    failures = sum(reason != 0 for reason in history["reason"])
     print(f"{N_STEPS} MPC steps, {failures} failed")
     print(f"  first solve: J = {J[0]:.8g}, {iterations[0]} Newton steps")
     print(f"  later solves: {iterations[1:].min()} to {iterations[1:].max()} Newton steps")
@@ -357,11 +359,65 @@ def plot_trajectory(
     return figure
 
 
+def plot_trajectory_3d(plots: plotting.Plots, title: str, trajectory: dict[str, np.ndarray]) -> Any:
+    """A trajectory in space, seen from above the ground (not in the MATLAB example): the path, its
+    shadow at the lowest altitude, the start, the desired position, and arrows along the thrust,
+    which is normal to the quadcopter's rotors and so shows how it tilts.
+
+    Args:
+        plots (plotting.Plots): where the figure goes.
+        title (str): the figure's title.
+        trajectory (dict[str, np.ndarray]): ``p`` and ``R_ib3``, shape (3, n) each, and
+            ``m_thrust``, shape (n,).
+
+    Returns:
+        Any: the matplotlib figure.
+    """
+
+    def east_north_up(vectors: np.ndarray) -> np.ndarray:
+        """From North-East-Down to axes that point up, for the plot; shape: same as vectors."""
+        return np.array([vectors[1], vectors[0], -vectors[2]])
+
+    path = east_north_up(trajectory["p"])  # shape: (3, n)
+    goal = east_north_up(P_DESIRED)  # shape: (3,)
+    points = np.column_stack([path, goal])  # shape: (3, n + 1)
+    size = np.ptp(points, axis=1).max()
+    ground = points[2].min()
+    figure = plots.figure(figsize=(8, 5.5))
+    axis = figure.add_subplot(projection="3d")
+    axis.set_title(title)
+    axis.plot(path[0], path[1], ground, color="0.7", label="shadow on the ground")
+    axis.plot(*path, ".-", markersize=3, label="path")
+    arrows = slice(0, None, 6)
+    # the thrust points up: R_ib [0; 0; 1] is along u, whose third entry is negative
+    thrust = east_north_up(trajectory["R_ib3"] * trajectory["m_thrust"])  # shape: (3, n)
+    thrust = 0.2 * size * thrust / trajectory["m_thrust"].max()
+    axis.quiver(
+        *path[:, arrows], *thrust[:, arrows],
+        color="C1", linewidth=1, arrow_length_ratio=0.2, label="thrust",
+    )  # fmt: skip
+    axis.scatter(*path[:, 0], color="C2", s=40, label="start")
+    axis.scatter(*goal, color="C3", marker="*", s=120, label="desired position")
+    axis.set_xlabel("East, y")
+    axis.set_ylabel("North, x")
+    axis.set_zlabel("altitude, -z")
+    # the example's motion stays in the vertical plane x = 0: keep some width across it
+    for set_limits, values in ((axis.set_xlim, points[0]), (axis.set_ylim, points[1])):
+        center, half = (values.min() + values.max()) / 2, max(np.ptp(values), 0.4 * size) / 2
+        set_limits(center - half, center + half)
+    axis.set_zlim(ground, None)
+    axis.set_aspect("equal")
+    axis.locator_params(axis="y", nbins=3)
+    axis.view_init(elev=22, azim=-60)
+    axis.legend(loc="upper left")
+    return figure
+
+
 def plot_results(
     plots: plotting.Plots, last: dict[str, np.ndarray], history: dict[str, list]
 ) -> None:
     """The MATLAB example's figures: the last MPC solution, the closed loop (``Actual control``)
-    and the solver's statistics.
+    and the solver's statistics; and the closed loop in space.
 
     Args:
         plots (plotting.Plots): where the figures go.
@@ -382,6 +438,8 @@ def plot_results(
     }
     figure = plot_trajectory(plots, "Actual control", t, closed_loop)
     plots.save(figure, "closed_loop")
+    figure = plot_trajectory_3d(plots, "Closed loop in space", closed_loop)
+    plots.save(figure, "closed_loop_3d")
 
     figure, axes = plots.subplots(2, 1, sharex=True, figsize=(7, 6))
     figure.suptitle("Solver statistics")

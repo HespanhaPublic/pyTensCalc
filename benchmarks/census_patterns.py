@@ -1,7 +1,7 @@
 """Census of the sparsity patterns of the computation graphs (for the patterned
 sparsification of ``c-blocks``).
 
-For each problem it captures the solver's computation (``CSparse``), scalarizes it as
+For each problem it captures the solver's computation (``Computation``), scalarizes it as
 ``scalarize`` does, recording which node creates each instruction, and splits each node's
 structural nonzeros into affine blocks: a block maps an integer box ``0 <= k_i < n_i`` to
 subscripts ``start + sum_i k_i step_i``. The split is greedy, on the nonzeros sorted in row-major
@@ -25,7 +25,7 @@ its operands' instructions, which the node only aliases), they have the same typ
 and each operand is either the same instruction for the whole block or, for the whole block, an
 entry of one node at subscripts affine in the block's coordinates. The reasons of the other blocks
 are counted. Instructions that a node creates but that are not among its nonzeros (the inner
-updates of a factorization, the zeros loaded by ``clp``) are ``internal``: they belong to no block.
+updates of a factorization, the zeros loaded by ``largest_step``) are ``internal``: they belong to no block.
 
 It also measures the sum-of-blocks representation (:func:`sum_census`): each node's pattern as a
 list of affine terms that may overlap, carried through the linear nodes and split into disjoint
@@ -67,8 +67,8 @@ from typing import Any
 import numpy as np
 
 import pytenscalc as tc
-from pytenscalc.codegen.core.csparse import CSparse
-from pytenscalc.codegen.core.scalarize import (
+from pytenscalc.codegen.core.computation import Computation
+from pytenscalc.codegen.core.scalarization import (
     _ALIAS_KINDS,
     Scalarization,
     Sparsity,
@@ -81,13 +81,13 @@ sys.path.insert(0, str(ROOT / "benchmarks"))
 import bench_pytenscalc as bench
 
 # the module (the package's attribute ``optimize`` is the function)
-optimize_module = importlib.import_module("pytenscalc.solvers.optimize")
+optimize_module = importlib.import_module("pytenscalc.solvers.optimize_solver")
 
 # the loop threshold of the C backend (c_min_instructions_for_loop)
 MIN_LOOP = 8
 # the kinds that the first milestone leaves scalar (the scalar LDL is kept)
 FACTORIZATION_KINDS = frozenset(
-    {"ldl", "lu", "lu_sym", "mldivide", "mrdivide", "inv", "det", "logdet", "traceinv"}
+    {"ldl", "lu", "lu_sym", "solve", "mrdivide", "inv", "det", "logdet", "traceinv"}
 )
 CLASSES = ("single", "dense", "strided", "diagonal", "band", "repeated")
 # the sum of blocks: the kinds whose terms are carried to the node (linear in every operand, or in
@@ -125,13 +125,13 @@ class Captured:
         source (str): where it comes from (benchmark, example or test).
         classname (str): the solver's class name.
         variant (str): ``optimize``, ``equilibrium`` or ``minmax``.
-        code (CSparse): the computation.
+        code (Computation): the computation.
     """
 
     source: str
     classname: str
     variant: str
-    code: CSparse
+    code: Computation
 
 
 @dataclass
@@ -381,7 +381,7 @@ def slseq_reduced(N: int = 400, n: int = 32, m: int = 8) -> list[Captured]:
     d = tc.variable("d", m)
     x = tc.variable("x", n)
     eq = C @ x - d
-    J = tc.norm2(A @ x - b)
+    J = tc.sum_squares(A @ x - b)
     cases = {
         "slseq_unconstrained": ([], [A, b]),
         "slseq_equalities": ([eq == 0], [A, b, C, d]),
@@ -696,11 +696,11 @@ def block_class(block: Block) -> str:
 # ---------------------------------------------------------------------------------------------
 
 
-def scalarize_with_owners(code: CSparse) -> tuple[Scalarization, np.ndarray]:
+def scalarize_with_owners(code: Computation) -> tuple[Scalarization, np.ndarray]:
     """``scalarize``, recording the node that creates each instruction.
 
     Args:
-        code (CSparse): the computation.
+        code (Computation): the computation.
 
     Returns:
         tuple[Scalarization, np.ndarray]: the scalarization and the node of each instruction;
@@ -798,7 +798,7 @@ def canonical(
         return repr(parameters), tuple(i for product in products for i in product)
     if type_ in _SYMMETRIC:
         ordered = tuple(sorted(operands, key=key))
-    elif type_ == "clp":
+    elif type_ == "largest_step":
         pairs = sorted(zip(operands[0::2], operands[1::2]), key=lambda pair: key(pair[0]))
         ordered = tuple(i for pair in pairs for i in pair)
     elif type_ in _DOT_HEADS:

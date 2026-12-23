@@ -7,6 +7,7 @@ import contextlib
 import sys
 import tempfile
 import time
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -19,8 +20,8 @@ from pytenscalc.codegen.core.blocks import (
     blocks_from_indices,
     union,
 )
-from pytenscalc.codegen.core.csparse import CSparse
-from pytenscalc.codegen.core.scalarize import scalarize
+from pytenscalc.codegen.core.computation import Computation
+from pytenscalc.codegen.core.scalarization import scalarize
 from pytenscalc.symbolic.affine import AffineBlock
 
 BENCHMARKS = Path(__file__).resolve().parents[2] / "benchmarks"
@@ -64,35 +65,35 @@ EXPRESSIONS = [
     tc.subsasgn(tc.zeros(5, 5), (slice(1, 4), slice(1, 4)), S),
     tc.repmat(x, (1, 3)),
     tc.repmat(A, (2, 2)),
-    tc.exp(x) / (1 + tc.sqr(x)),
+    tc.exp(x) / (1 + tc.square(x)),
     s / x,
     tc.max(A, 0),
     tc.min(tc.diag(x), 1),
     tc.maximum(tc.diag(x), tc.eye(4)),
-    tc.clp(x * x + 1, -x),
-    tc.norm2(tc.diag(x) @ A.T),
+    tc.largest_step(x * x + 1, -x),
+    tc.sum_squares(tc.diag(x) @ A.T),
     tc.einsum("ijk,jk->i", T, A),
     tc.tprod(T, (1, -1, 2), A, (-1, 3)),
     tc.trace(tc.diag(x)),
-    tc.mldivide(tc.ldl(SPD), y),
+    tc.solve(tc.ldl(SPD), y),
     tc.logdet(tc.lu(SPD)),
     tc.inv(tc.ldl(SPD)),
     tc.gradient(tc.logdet(tc.ldl(SPD)), S),
-    tc.hessian(tc.norm2(A @ x - y) + tc.sum(tc.exp(x)), x),
+    tc.hessian(tc.sum_squares(A @ x - y) + tc.sum(tc.exp(x)), x),
     tc.gradient(tc.diag(x) @ A.T @ y, x),
     tc.constant([[1.0, 0.0], [3.0, 4.0]]) @ x[:2],
 ]
 
 
-def _code(expressions: list[tc.Expression]) -> CSparse:
-    code = CSparse()
+def _code(expressions: list[tc.Expression]) -> Computation:
+    code = Computation()
     for variable in VARIABLES:
         code.declare_set(variable)
     code.declare_get(expressions, "get_all")
     return code
 
 
-def _check(code: CSparse) -> tuple[int, int]:
+def _check(code: Computation) -> tuple[int, int]:
     """Compare every node's blocks with scalarize's pattern; returns (blocks, nonzeros)."""
     graph = code.graph()
     scalar = scalarize(graph)
@@ -112,10 +113,16 @@ def test_blocks_match_scalarize(k: int) -> None:
 
 
 def test_constants_are_one_block() -> None:
+    # with scan_constants=False; by default the nonzeros (few blocks) are the pattern
     code = _code([tc.constant([[1.0, 0.0], [3.0, 4.0]]) @ x[:2]])
-    result = block_sparsities(code.graph())
-    constant = [s for n, s in zip(result.graph.nodes, result.sparsities) if n.kind == "constant"]
-    assert constant[0].blocks == (AffineBlock((0, 0), ((0, 1), (1, 0)), (2, 2)),)
+    for scan, nnz in ((False, 4), (None, 3)):
+        result = block_sparsities(code.graph(), scan_constants=scan)
+        constant = [
+            s for n, s in zip(result.graph.nodes, result.sparsities) if n.kind == "constant"
+        ]
+        if scan is False:
+            assert constant[0].blocks == (AffineBlock((0, 0), ((0, 1), (1, 0)), (2, 2)),)
+        assert constant[0].nnz == nnz
 
 
 def test_union_of_a_dense_block_and_its_diagonal() -> None:
@@ -200,21 +207,70 @@ def _benchmark_at(name: str, size: int):
 
 @pytest.mark.parametrize("name", ["sls_box", "l2"])
 def test_blocks_do_not_grow_with_the_sizes(name: str) -> None:
-    """The scaling test of step 2: at 10 times the sizes, the same numbers of
+    """The scaling test of step 2: at 10 times the sizes (from 200: at 50, the order of the operands,
+    set by a hash, can change a count by one), the same numbers of
     blocks and rule time outside the factorizations (which fall back to scalars until step 5)."""
     counts = []
-    for size in (50, 500):
+    for size in (200, 2000):
         graph = _benchmark_at(name, size).graph()
         start = time.perf_counter()
         result = block_sparsities(graph)
         rules = time.perf_counter() - start - result.fallback_seconds
-        assert set(result.fallbacks) <= {"ldl", "ldl_d", "mldivide"}
+        assert set(result.fallbacks) <= {"ldl", "ldl_d", "solve"}
         counts.append(
             sum(
                 len(s.blocks)
                 for n, s in zip(graph.nodes, result.sparsities)
-                if n.kind not in ("ldl", "ldl_d", "mldivide")
+                if n.kind not in ("ldl", "ldl_d", "solve")
             )
         )
         assert rules < 1.0
     assert counts[0] == counts[1]
+
+
+def test_constants_scanned_when_few_blocks():
+    # a constant's nonzeros are its pattern when they form at most MAX_CONSTANT_BLOCKS blocks,
+    # else it is one dense block; True and False force either
+    from pytenscalc.codegen.core.blocks import MAX_CONSTANT_BLOCKS
+
+    x = tc.variable("x", 30, 30)
+    band = np.triu(np.tril(np.full((30, 30), 2.0), 1), -1)  # tridiagonal: 3 blocks
+    holes = np.full((30, 30), 2.0) - 2 * np.eye(30)  # zero diagonal: 57 blocks
+    for value, scanned in ((band, True), (holes, False)):
+        constant = tc.constant(value)
+        code = Computation()
+        code.declare_set(x)
+        code.declare_get([constant * x], "get_all")
+        graph = code.graph()
+        k = next(i for i, node in enumerate(graph.nodes) if node.kind == "constant")
+        default = block_sparsities(graph).sparsities[k]
+        listed = block_sparsities(graph, scan_constants=True).sparsities[k]
+        dense = block_sparsities(graph, scan_constants=False).sparsities[k]
+        assert len(dense.blocks) == 1 and dense.nnz == 900
+        assert listed.nnz == np.count_nonzero(value)
+        assert (len(listed.blocks) <= MAX_CONSTANT_BLOCKS) == scanned
+        assert default.blocks == (listed.blocks if scanned else dense.blocks)
+
+
+def test_dense_constant_with_zeros_warns_before_a_factorization():
+    # a constant taken as one dense block (too many blocks of nonzeros) warns only when its values
+    # reach a factorization; one with few blocks of nonzeros does not
+    x = tc.variable("x", 30, 30)
+    b = tc.variable("b", 30)
+    holes = tc.constant(np.full((30, 30), 2.0) - 2 * np.eye(30))  # zero diagonal: 57 blocks
+    band = tc.constant(np.triu(np.tril(np.full((30, 30), 2.0), 1), -1))  # tridiagonal: 3 blocks
+    cases = (
+        (tc.solve(tc.lu(holes * x + tc.eye(30, 30)), b), True),
+        (holes * x, False),
+        (tc.solve(tc.lu(band * x + tc.eye(30, 30)), b), False),
+    )
+    for expression, warns in cases:
+        code = Computation()
+        code.declare_set(x)
+        code.declare_set(b)
+        code.declare_get([expression], "get")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            block_sparsities(code.graph())
+        found = [w for w in caught if issubclass(w.category, tc.ConstantZerosWarning)]
+        assert bool(found) == warns

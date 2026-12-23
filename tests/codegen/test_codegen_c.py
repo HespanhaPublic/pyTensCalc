@@ -27,7 +27,7 @@ from test_scalarize import (
 )
 
 import pytenscalc as tc
-from pytenscalc.codegen import CSparse, compile_c, generate_c
+from pytenscalc.codegen import Computation, COptions, compile_c, generate_c
 from pytenscalc.codegen.backends.c.c_blocks import generate_c_blocks
 
 pytestmark = pytest.mark.skipif(shutil.which("cc") is None, reason="needs a C compiler")
@@ -55,7 +55,7 @@ CASES = {
 
 
 def _compile(expressions, variables, name: str, tmp_path_factory, blocks: bool) -> type:
-    code = CSparse()
+    code = Computation()
     for variable in variables:
         code.declare_set(variable)
     for k, expression in enumerate(expressions):
@@ -101,15 +101,15 @@ def test_newton_step_lq(tmp_path, blocks) -> None:
     A = tc.variable("A", N, n)
     b = tc.variable("b", N)
     u = tc.variable("u", n)
-    J = tc.norm2(A @ u - b) + tc.norm2(u)
+    J = tc.sum_squares(A @ u - b) + tc.sum_squares(u)
     g = tc.gradient(J, u)
     H = tc.hessian(J, u)
-    code = CSparse()
+    code = Computation()
     for variable in (A, b, u):
         code.declare_set(variable)
     code.declare_get([J, g, H], "get_Jgh")
     code.declare_get(u, "get_u")
-    code.declare_copy(u, u - tc.mldivide(tc.ldl(H), g), "newton_step")
+    code.declare_copy(u, u - tc.solve(tc.ldl(H), g), "newton_step")
     obj = compile_c(code, "LQ", tmp_path, blocks=blocks)()
     rng = np.random.default_rng(0)
     vA = rng.normal(size=(N, n))
@@ -130,10 +130,10 @@ def test_newton_step_lq(tmp_path, blocks) -> None:
 def test_sets_invalidate_and_instances_are_independent(tmp_path, blocks) -> None:
     A = tc.variable("A", 4, 3)
     x = tc.variable("x", 3)
-    code = CSparse()
+    code = Computation()
     code.declare_set(A)
     code.declare_set(x)
-    code.declare_get(tc.norm2(A), "get_a")
+    code.declare_get(tc.sum_squares(A), "get_a")
     code.declare_get(A @ x, "get_ax")
     cls = compile_c(code, "Lazy", tmp_path, blocks=blocks)
     first, second = cls(), cls()
@@ -154,11 +154,26 @@ def test_sets_invalidate_only_their_groups(tmp_path, blocks) -> None:
     check_lazy_flags(compile_c(lazy_computation(), "LazyFlags", tmp_path, blocks=blocks)())
 
 
+def test_comparisons_keep_nan(tmp_path, blocks) -> None:
+    # written with comparisons, which are false at NaN, so a branch must return the operand;
+    # heaviside is 0 at NaN on purpose (the solvers count a NaN pivot as missing)
+    x = tc.variable("x", 4)
+    code = Computation()
+    code.declare_set(x)
+    code.declare_get([tc.sign(x), tc.heaviside(x), tc.relu(x)], "get")
+    obj = compile_c(code, "ComparisonsNaN", tmp_path, blocks=blocks)()
+    obj.set_x(np.array([-2.0, 0.0, 3.0, np.nan]))
+    sign, heaviside, relu = obj.get()
+    np.testing.assert_array_equal(sign, [-1, 0, 1, np.nan])
+    np.testing.assert_array_equal(heaviside, [0, 0.5, 1, 0])
+    np.testing.assert_array_equal(relu, [0, 0, 3, np.nan])
+
+
 def test_unset_variable_gives_nan(tmp_path, blocks) -> None:
     x = tc.variable("x", 3)
-    code = CSparse()
+    code = Computation()
     code.declare_set(x)
-    code.declare_get(tc.norm2(x), "get")
+    code.declare_get(tc.sum_squares(x), "get")
     obj = compile_c(code, "Unset", tmp_path, blocks=blocks)()
     assert np.isnan(obj.get())
     with pytest.raises(ValueError):
@@ -169,7 +184,7 @@ def test_long_reductions_compile(tmp_path, blocks) -> None:
     """Reductions over more operands than the compiler's nesting limit (256 in clang)."""
     x = tc.variable("x", 600)
     expressions = [tc.norminf(x), tc.max(x), tc.min(x), tc.max(tc.maximum(x, 0))]
-    code = CSparse()
+    code = Computation()
     code.declare_set(x)
     code.declare_get(expressions, "get")
     obj = compile_c(code, "LongReductions", tmp_path, blocks=blocks)()
@@ -180,13 +195,13 @@ def test_long_reductions_compile(tmp_path, blocks) -> None:
 
 @pytest.mark.parametrize("size", [12, 13, 403])
 def test_reductions_with_several_accumulators(tmp_path, blocks, size) -> None:
-    """The loops of ``min``, ``max``, ``norminf`` and ``clp`` with independent accumulators
-    over interleaved points give the values of one chain, also with NaNs (which ``fmin`` and
-    ``fmax`` skip) and with the extremum at each position modulo the accumulators."""
+    """The loops of ``min``, ``max``, ``norminf`` and ``largest_step`` with independent accumulators
+    over interleaved points give the values of one chain, with the extremum at each position
+    modulo the accumulators, and NaN when a point is NaN (as numpy; ``largest_step`` skips it)."""
     x = tc.variable("x", size)
     dx = tc.variable("dx", size)
-    expressions = [tc.min(x), tc.max(x), tc.norminf(x), tc.clp(x, dx)]
-    code = CSparse()
+    expressions = [tc.min(x), tc.max(x), tc.norminf(x), tc.largest_step(x, dx)]
+    code = Computation()
     code.declare_set(x)
     code.declare_set(dx)
     code.declare_get(expressions, "get")
@@ -197,25 +212,23 @@ def test_reductions_with_several_accumulators(tmp_path, blocks, size) -> None:
         value = rng.standard_normal(size)  # shape: (size,)
         value[position] = 10.0
         value[position + 1] = -10.0
-        value[size - 1 - position] = np.nan
         step = rng.standard_normal(size)  # shape: (size,)
-        obj.set_x(value)
         obj.set_dx(step)
-        clean = value[~np.isnan(value)]
+        obj.set_x(value)
         quotients = -value / step  # shape: (size,)
-        expected = [
-            clean.min(),
-            clean.max(),
-            np.abs(clean).max(),
-            quotients[(step < 0) & ~np.isnan(quotients)].min(),
-        ]
+        expected = [value.min(), value.max(), np.abs(value).max(), quotients[step < 0].min()]
         np.testing.assert_array_equal(obj.get(), expected)
+        value[size - 1 - position] = np.nan
+        obj.set_x(value)
+        quotients = -value / step  # shape: (size,)
+        clp = quotients[(step < 0) & ~np.isnan(quotients)].min()
+        np.testing.assert_array_equal(obj.get(), [np.nan, np.nan, np.nan, clp])
 
 
 def test_copy_reads_all_sources_first(tmp_path, blocks) -> None:
     x = tc.variable("x", 2)
     y = tc.variable("y", 2)
-    code = CSparse()
+    code = Computation()
     code.declare_set(x)
     code.declare_set(y)
     code.declare_copy([x, y], [y, x + y], "swap")
@@ -229,6 +242,36 @@ def test_copy_reads_all_sources_first(tmp_path, blocks) -> None:
     np.testing.assert_allclose(vy, [4.0, 6.0])
 
 
+def test_copies_and_gets_skip_needless_steps(tmp_path, blocks) -> None:
+    """A copy whose sources share no entry with its destinations copies without the buffer (in
+    ``c``; ``c-blocks`` does not clear a buffer that its sources fill), and a get whose pattern
+    covers its output does not clear it first; a sparse get still writes its zeros."""
+    x = tc.variable("x", 3)
+    y = tc.variable("y", 3)
+    code = Computation()
+    code.declare_set(x)
+    code.declare_set(y)
+    code.declare_copy(y, 2 * x, "double_x")
+    code.declare_get(x + y, "dense")
+    code.declare_get(tc.diag(x), "sparse")
+    generated = (generate_c_blocks if blocks else generate_c)(code, "copies")
+    source = generated.source
+    dense = source[source.index("copies_dense(") :]
+    dense = dense[: dense.index("\n}")]
+    assert "memset" not in dense
+    double_x = source[source.index("copies_double_x(") :]
+    double_x = double_x[: double_x.index("\n}")]
+    assert "memset" not in double_x
+    if not blocks:
+        assert "s->copy" not in double_x
+    obj = compile_c(code, "Copies", tmp_path, blocks=blocks)()
+    obj.set_x([1.0, 2.0, 3.0])
+    obj.set_y([0.0, 0.0, 0.0])
+    obj.double_x()
+    np.testing.assert_allclose(obj.dense(), [3.0, 6.0, 9.0])
+    np.testing.assert_allclose(obj.sparse(), np.diag([1.0, 2.0, 3.0]))
+
+
 def test_copy_into_variable_not_set(tmp_path, blocks) -> None:
     check_accumulator(compile_c(accumulator(), "Accumulator", tmp_path, blocks=blocks)())
 
@@ -236,7 +279,7 @@ def test_copy_into_variable_not_set(tmp_path, blocks) -> None:
 def test_lu_pivot_threshold(tmp_path, blocks) -> None:
     """The C code perturbs a zero pivot of the fixed order; refinement recovers the solution."""
     M, b, values, expressions = zero_pivot_case()
-    code = CSparse()
+    code = Computation()
     code.declare_set(M)
     code.declare_set(b)
     code.declare_get(expressions, "get")
@@ -250,7 +293,7 @@ def test_lu_pivot_threshold(tmp_path, blocks) -> None:
 
 def test_cannot_return_a_factorization() -> None:
     S = tc.variable("S", 3, 3)
-    code = CSparse()
+    code = Computation()
     code.declare_set(S)
     code.declare_get(tc.ldl(S), "get")
     with pytest.raises(TypeError, match="factorization"):
@@ -262,10 +305,10 @@ def test_cannot_return_a_factorization() -> None:
 def test_function_size_and_optimization_level(tmp_path) -> None:
     """``max_operands_per_function`` sets the size of the C functions and ``max_operands_for_o1``
     the optimization level; the values do not change."""
-    code = CSparse()
+    code = Computation()
     for variable in (W, w):
         code.declare_set(variable)
-    code.declare_get(tc.mldivide(tc.ldl(W @ W.T + 8 * tc.eye(8)), w), "get")
+    code.declare_get(tc.solve(tc.ldl(W @ W.T + 8 * tc.eye(8)), w), "get")
     rng = np.random.default_rng(3)
     values = {"W": rng.random((8, 8)), "w": rng.random(8)}
 
@@ -297,7 +340,7 @@ def test_loops_give_the_same_values(case, tmp_path) -> None:
     """``min_instructions_for_loop`` writes runs of similar instructions as loops; the values are
     the same, bit for bit, as without loops."""
     expressions, variables, values = CASES[case]
-    code = CSparse()
+    code = Computation()
     for variable in variables:
         code.declare_set(variable)
     for k, expression in enumerate(expressions):
@@ -312,6 +355,30 @@ def test_loops_give_the_same_values(case, tmp_path) -> None:
         results.append([getattr(obj, f"get{k}")() for k in range(len(expressions))])
     for without, with_loops in zip(*results):
         np.testing.assert_array_equal(with_loops, without)
+
+
+def test_c_options() -> None:
+    """The generators take their options as one ``COptions`` or as keywords that change it, with
+    the same code; a keyword that is not an option is refused; the solvers' ``c_*`` options give
+    the ``COptions``."""
+    expressions, variables, _ = CASES["basic"]
+    code = Computation()
+    for variable in variables:
+        code.declare_set(variable)
+    for k, expression in enumerate(expressions):
+        code.declare_get(expression, f"get{k}")
+    options = COptions(min_instructions_for_loop=0, share_local_memory=False)
+    by_options = generate_c(code, "x", options=options).source
+    by_keywords = generate_c(code, "x", min_instructions_for_loop=0, share_local_memory=False)
+    assert by_options == by_keywords.source != generate_c(code, "x").source
+    overridden = generate_c(code, "x", options=COptions(reuse_memory=False), reuse_memory=True)
+    assert overridden.source == generate_c(code, "x").source
+    with pytest.raises(TypeError, match="unknown C options"):
+        generate_c(code, "x", min_instructions=0)
+    with pytest.raises(TypeError, match="unknown C options"):
+        generate_c_blocks(code, "x", fuse=False)
+    solver_options = tc.OptimizeOptions(c_min_instructions_for_loop=3, c_reuse_memory=False)
+    assert solver_options.c_options() == COptions(min_instructions_for_loop=3, reuse_memory=False)
 
 
 def test_segments_of_array_match_list() -> None:
@@ -334,7 +401,7 @@ def test_rebuild_into_the_same_folder(tmp_path) -> None:
     values = []
     instances = []
     for factor in (2.0, 3.0):
-        code = CSparse()
+        code = Computation()
         code.declare_set(y)
         code.declare_get(factor * y, "get")
         instance = compile_c(code, "same", tmp_path)()
@@ -344,3 +411,149 @@ def test_rebuild_into_the_same_folder(tmp_path) -> None:
     np.testing.assert_array_equal(values[0], [2.0, 4.0])
     np.testing.assert_array_equal(values[1], [3.0, 6.0])
     assert len(list(tmp_path.glob(f"same-*{_library_suffix()}"))) == 1
+
+
+def test_code_statistics(tmp_path, blocks) -> None:
+    """The class of a computation has the statistics of its code generation."""
+    A = tc.variable("A", (3, 3))
+    x = tc.variable("x", 3)
+    code = Computation()
+    code.declare_set(A)
+    code.declare_set(x)
+    code.declare_get([A @ x, (A @ x).sum()], "get_y")
+    statistics = compile_c(code, "Stats", tmp_path, blocks=blocks).code_statistics
+    assert statistics["graph"]["nodes"] == sum(statistics["graph"]["nodes_by_kind"].values())
+    assert statistics["memory"]["state_bytes"] >= statistics["memory"]["bytes"]
+    assert {"Stats.c", "Stats.h"} <= set(statistics["files"])
+    assert ("blocks" in statistics) == blocks
+    assert ("scalar" in statistics) != blocks
+    assert statistics["seconds"]["generate"] >= 0
+
+
+def _fusible_chain() -> Computation:
+    """Componentwise steps over one box, each reading the previous one's result: adjacent loop
+    nests that can be fused."""
+    x = tc.variable("x", 40)
+    y = tc.variable("y", 40)
+    z = tc.exp(x * y + 1) / (1 + tc.square(y))
+    code = Computation()
+    code.declare_set(x)
+    code.declare_set(y)
+    code.declare_get([tc.sin(z) * x, tc.sum_squares(z)], "get")
+    return code
+
+
+@pytest.mark.parametrize("name", ["chain", "sls_box", "l2", "l1l2"])
+def test_fused_nests_give_the_same_values(name: str, tmp_path) -> None:
+    """``generate_c_blocks(..., fuse_nests=False)`` writes more loop nests than with fusing, and
+    the two libraries give the same values, bit for bit, for every get, before and after each
+    copy (the benchmarks' solvers at small sizes, from random inputs in [0.5, 1.5])."""
+    from test_block_instructions import _benchmark_at
+
+    code = _fusible_chain() if name == "chain" else _benchmark_at(name, 10)
+    fused = generate_c_blocks(code, "fused")
+    separate = generate_c_blocks(code, "separate", fuse_nests=False)
+    assert fused.loop_nests < separate.loop_nests
+    assert len(fused.nest_texts) < len(separate.nest_texts)
+    assert any(len(i) > 1 for i in fused.nest_instructions)
+    assert all(len(i) == 1 for i in separate.nest_instructions)
+
+    instances = [compile_c(code, "Nests", tmp_path / "fused", blocks=True)()]
+    instances.append(
+        compile_c(code, "Nests", tmp_path / "separate", blocks=True, fuse_nests=False)()
+    )
+    sources = [(tmp_path / folder / "Nests.c").read_text() for folder in ("fused", "separate")]
+    assert sources[0] != sources[1]
+    _assert_same_values(code, instances)
+
+
+def _assert_same_values(code: Computation, instances: list) -> None:
+    """Two instances of a computation give the same values, bit for bit, for every get, before
+    and after each copy, from the same random inputs in [0.5, 1.5]."""
+    rng = np.random.default_rng(1)
+    for declaration in code.sets:
+        value = rng.uniform(0.5, 1.5, size=declaration.variable.shape)
+        for instance in instances:
+            getattr(instance, declaration.name)(value)
+    finite = 0
+
+    def compare() -> None:
+        nonlocal finite
+        for declaration in code.gets:
+            got, expected = (getattr(instance, declaration.name)() for instance in instances)
+            if len(declaration.expressions) == 1:
+                got, expected = [got], [expected]
+            for a, b in zip(got, expected):
+                np.testing.assert_array_equal(a, b, err_msg=declaration.name)
+                finite += int(np.all(np.isfinite(a)))
+
+    compare()
+    for declaration in code.copies:
+        for instance in instances:
+            getattr(instance, declaration.name)()
+        compare()
+    assert finite > 0
+
+
+@pytest.mark.parametrize("name", ["chain", "sls_box", "l1l2"])
+def test_unrolled_loops_give_the_same_values(name: str, tmp_path) -> None:
+    """``unroll_loops`` unrolls the long innermost loops of ``c-blocks`` (3 points per iteration
+    here, so that points are left over) and gives the same values, bit for bit."""
+    from test_block_instructions import _benchmark_at
+
+    code = _fusible_chain() if name == "chain" else _benchmark_at(name, 10)
+    unrolled = generate_c_blocks(code, "unrolled", unroll_loops=3).source
+    assert "k0u+=3" in unrolled
+    assert "k0u" not in generate_c_blocks(code, "unrolled").source
+    instances = [
+        compile_c(code, "Loops", tmp_path / str(unroll), blocks=True, unroll_loops=unroll)()
+        for unroll in (1, 3)
+    ]
+    _assert_same_values(code, instances)
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_single_precision_matches_evaluate(case: str, tmp_path, blocks) -> None:
+    """With ``Computation("single")`` every value is in the state's ``float`` array (with f-suffixed
+    literals and the float functions of <tgmath.h>), the sets and gets take and return float64
+    arrays, and the values match the reference evaluator (in double) to about float32's
+    precision."""
+    expressions, variables, values = CASES[case]
+    if blocks and case == "factor":
+        expressions = expressions[3:]  # as test_matches_evaluate
+    code = Computation("single")
+    for variable in variables:
+        code.declare_set(variable)
+    for k, expression in enumerate(expressions):
+        code.declare_get(expression, f"get{k}")
+    cls = compile_c(code, f"single_{case}", tmp_path, blocks=blocks)
+    source = cls.source_file.read_text()
+    assert "m[" not in source.replace("s->m[i]=NAN", "") and "#include <tgmath.h>" in source
+    header = cls.source_file.with_suffix(".h").read_text()
+    assert "float f[" in header and "double m[1];" in header
+    obj = cls()
+    assert obj._m.size == 0
+    for variable in variables:
+        getattr(obj, f"set_{variable.name}")(values[variable.name])
+    for k, expression in enumerate(expressions):
+        got = getattr(obj, f"get{k}")()
+        reference = tc.evaluate(expression, values)
+        # largest_step without a negative step: the largest number of the type
+        reference = np.where(
+            reference == np.finfo(np.float64).max, np.finfo(np.float32).max, reference
+        )
+        assert got.dtype == np.float64
+        scale = max(1.0, float(np.max(np.abs(reference), initial=0.0)))
+        np.testing.assert_allclose(got, reference, rtol=0, atol=1e-5 * scale, err_msg=str(k))
+
+
+def test_single_precision_source() -> None:
+    """The translation to single precision: types, literals, but not names or indices."""
+    from pytenscalc.codegen.backends.c.c_backend import single_precision_source
+
+    source = "double a=DBL_MAX; m[12]=0.5*m[3]+1e-09-2.0; x1e5=.5; /* doubles */\n#include <math.h>"
+    assert single_precision_source(source) == (
+        "float a=FLT_MAX; m[12]=0.5f*m[3]+1e-09f-2.0f; x1e5=.5f; /* doubles */\n#include <tgmath.h>"
+    )
+    with pytest.raises(ValueError, match="precision"):
+        Computation("half")

@@ -29,12 +29,10 @@ The space of initial states has two regions (the paper's section VI):
   it. The min-max solver converges there to a stationary point that is not a local min-max (lower
   cost, a disturbance that is not a maximum), which ``check_inertia`` (on by default) reports as
   ``WRONG_INERTIA`` (``pytenscalc.debugging.describe_second_order`` shows the disturbance's
-  direction of positive curvature), or, from some starts, to a local saddle whose disturbance is a
-  local but not the global maximum on the sphere, which passes the inertia check (it tests local
-  conditions only). The script tells them apart by computing the global maximum against the
-  solver's controls (:func:`worst_disturbance`, a trust-region subproblem), tries several starts
-  (:func:`solve`), and where none gives a min-max solution (``XL``) applies the paper's result,
-  ``v = 0``.
+  direction of positive curvature), or does not converge. The inertia check tests local conditions
+  only, so the script also computes the global maximum against the solver's controls
+  (:func:`worst_disturbance`, a trust-region subproblem), tries several starts (:func:`solve`), and
+  where none gives a min-max solution (``XL``) applies the paper's result, ``v = 0``.
 
 The script computes ``K`` for scalar systems (the gain that minimizes the H-infinity norm from
 ``w`` to ``z = [Q^(1/2) x; R^(1/2) u] / sqrt(2)``), and prints:
@@ -153,10 +151,12 @@ def build_solver(
     previous = tc.concatenate([x0.reshape(1), x[:-1]], axis=0)  # x(0), ..., x(N-1); shape: (N,)
     u = K * previous + v  # shape: (N,)
     cost = (
-        system.Q * (x0 * x0 + tc.norm2(x[:-1])) + system.R * tc.norm2(u) + system.Pf * x[-1] * x[-1]
+        system.Q * (x0 * x0 + tc.sum_squares(x[:-1]))
+        + system.R * tc.sum_squares(u)
+        + system.Pf * x[-1] * x[-1]
     ) / 2
     dynamics = x == system.A * previous + system.B * u + w
-    bound = tc.norm2(w) == alpha
+    bound = tc.sum_squares(w) == alpha
     name = (
         f"attenuation_{system.N}_{str(system.A).replace('.', '')}_{str(system.Q).replace('.', '')}"
     )
@@ -186,7 +186,7 @@ class Solution:
         v (np.ndarray): the controls added to ``K x``. shape: (N,)
         w (np.ndarray): the disturbances. shape: (N,)
         cost (float): ``V_N``.
-        status (int): the solver's status (0, or ``WRONG_INERTIA`` in ``XL``).
+        reason (tc.ExitReason): why the solver stopped (``WRONG_INERTIA`` in ``XL``).
         iterations (int): the Newton steps.
         verified (bool): the disturbance is the global maximum against ``v``
             (:func:`worst_disturbance`): a min-max solution, not only a local saddle.
@@ -195,9 +195,14 @@ class Solution:
     v: np.ndarray
     w: np.ndarray
     cost: float
-    status: int
+    reason: tc.ExitReason
     iterations: int
     verified: bool = False
+
+    @property
+    def success(self) -> bool:
+        """Whether the solver found a local min-max."""
+        return self.reason == tc.ExitReason.SUCCESS
 
 
 # the starts of the disturbance: w(i) proportional to ratio^i, on the sphere |w|^2 = alpha
@@ -217,7 +222,7 @@ def _solve_from(solver: object, system: System, x0: float, alpha: float, w: np.n
     outputs = solver.get_outputs()
     return Solution(
         np.asarray(outputs["v"]), np.asarray(outputs["w"]), float(outputs["cost"]),
-        int(result.status), int(result.iterations),
+        result.reason, int(result.iterations),
     )  # fmt: skip
 
 
@@ -228,9 +233,8 @@ def solve(
     proportional to ``ratio^i`` for each ratio of ``START_RATIOS`` (all entries equal first), with
     the sign of ``x0`` (pushing the state away from 0), then with the opposite sign. The
     disturbance's problem has several stationary points on the sphere: a start can end at one that
-    is not a maximum (``check_inertia`` reports it: ``WRONG_INERTIA``), at a local maximum that is
-    not the global one (the inertia is right: only :func:`worst_disturbance` tells), or fail to
-    converge (with ``N = 1500``, all entries equal at ``x0 = 3``, decaying ones at ``x0 = 0.1``).
+    is not a maximum (``check_inertia`` reports it: ``WRONG_INERTIA``), or fail to converge (with
+    ``N = 1500``, all entries equal at ``x0 = 3``, decaying ones at ``x0 = 0.1``).
 
     Args:
         solver (object): an instance of a class of :func:`build_solver`.
@@ -252,26 +256,26 @@ def solve(
     solutions = []
     for w in starts:
         solution = _solve_from(solver, system, x0, alpha, w)
-        if solution.status == 0 and not dual:
+        if solution.success and not dual:
             _, worst = worst_disturbance(system, x0, solution.v, alpha)
             solution.verified = solution.cost >= worst - 1e-5 * (1 + abs(worst))
             if solution.verified:
                 return solution
         solutions.append(solution)
     if not dual:  # no min-max solution found: XL
-        wrong = [solution for solution in solutions if solution.status != 0]
+        wrong = [solution for solution in solutions if not solution.success]
         return (wrong or solutions)[-1]
-    successful = [solution for solution in solutions if solution.status == 0]
+    successful = [solution for solution in solutions if solution.success]
     if successful:
         return max(successful, key=lambda solution: solution.cost)
-    wrong = [solution for solution in solutions if solution.status == tc.Status.WRONG_INERTIA]
+    wrong = [solution for solution in solutions if solution.reason == tc.ExitReason.WRONG_INERTIA]
     return (wrong or solutions)[-1]
 
 
 def control(solver: object, system: System, x0: float, alpha: float = ALPHA) -> tuple:
     """The optimal control ``u(0) = K x0 + v(0)``: from the solver in ``XNL``; ``K x0`` (``v = 0``,
     the paper's Proposition 15, exact when ``Pf`` is the H-infinity Riccati solution) when no start
-    gives a min-max solution (``XL``: the solver reports ``WRONG_INERTIA``, or a local saddle).
+    gives a min-max solution (``XL``: the solver reports ``WRONG_INERTIA`` or does not converge).
 
     Returns:
         tuple: the control (float), the region (``"XL"`` or ``"XNL"``) and the solution.
@@ -391,8 +395,8 @@ def run_gap(backend: str, plots: plotting.Plots) -> None:
         # in XL the optimal control is K x0: its worst cost is the min-max value
         minmax = gain_cost if region == "XL" else solution.cost
         dual_solution = solve(dual, SYSTEM_13, x0, dual=True)
-        if dual_solution.status != 0:
-            raise RuntimeError(f"dual at x0 = {x0}: status {dual_solution.status}")
+        if not dual_solution.success:
+            raise RuntimeError(f"dual at x0 = {x0}: {dual_solution.message}")
         return region, minmax, dual_solution.cost, gain_cost
 
     print("Figs. 3 and 6: system (13)\n     x0  region  min-max   max-min   gap      Delta V")

@@ -1,15 +1,14 @@
 """Sparsity patterns and scalar instructions (port of ``computeScalarInstructions.m`` and
 ``sparsity_*.m`` in ``@csparse``).
 
-Each node of a :class:`~pytenscalc.codegen.core.csparse.Graph` gets
+Each node of a :class:`~pytenscalc.codegen.core.computation.Graph` gets
 
 - the *structural nonzeros* of its value, as sorted row-major linear indices
   (``numpy.ravel_multi_index`` order), and
 - for each nonzero, the id of the scalar instruction that computes it.
 
 Entries that are not listed are structurally zero. The instructions live in an
-:class:`InstructionTable` that belongs to one computation (there is no global table, unlike
-``instructionsTableUTHash.c``): identical instructions are stored once, after the operands of
+:class:`InstructionTable` that belongs to one computation: identical instructions are stored once, after the operands of
 commutative instructions are put in a canonical order (``csparse.normalize``). Instruction ids are
 in topological order: an instruction's operands always have smaller ids.
 
@@ -35,7 +34,7 @@ type                     parameters             value
 ``max_abs``              None                   largest absolute value of the operands
 ``all``/``any``          None                   1.0 when all/any of the operands are nonzero, else
                                                 0.0
-``clp``                  None                   operands are pairs ``(x, dx)``: the largest step
+``largest_step``         None                   operands are pairs ``(x, dx)``: the largest step
                                                 ``a <= max float`` with ``x + a dx >= 0``
                                                 (``min(-x/dx)`` over ``dx < 0``)
 ``plus_minus_dot``       None                   ``x[0] - sum(x[1+2k] * x[2+2k])``
@@ -74,8 +73,14 @@ from ...symbolic.affine import expand_index, expand_subscripts
 from ...symbolic.componentwise import function
 from ...symbolic.constructors import constant_array
 from ...symbolic.linalg import lu_thresholds
-from ...symbolic.node import Expression, ExpressionKey
-from .csparse import CSparse, Graph
+from ...symbolic.node import (
+    FACTOR_PARTS,
+    FACTORIZATION_KINDS,
+    FACTORIZATION_USES,
+    Expression,
+    ExpressionKey,
+)
+from .computation import Computation, Graph
 
 INSTRUCTION_TYPES: frozenset[str] = frozenset(
     {
@@ -94,7 +99,7 @@ INSTRUCTION_TYPES: frozenset[str] = frozenset(
         "max_abs",
         "all",
         "any",
-        "clp",
+        "largest_step",
         "plus_minus_dot",
         "minus_dot",
         "plus_minus_dot_div",
@@ -123,28 +128,10 @@ _DOT_TYPES: dict[str, int] = {
 }
 
 # factorizations, and the kinds that use them (codegen/core/factorizations.py)
-_FACTORIZATION_KINDS: frozenset[str] = frozenset(
-    {
-        "ldl",
-        "lu",
-        "lu_sym",
-        "chol",
-        "mldivide",
-        "mrdivide",
-        "inv",
-        "det",
-        "logdet",
-        "traceinv",
-        "ldl_l",
-        "ldl_d",
-        "lu_l",
-        "lu_u",
-        "lu_d",
-    }
-)
+_FACTORIZATION_KINDS: frozenset[str] = FACTORIZATION_KINDS | FACTORIZATION_USES | FACTOR_PARTS
 
 # kinds whose value is that of their only operand
-_ALIAS_KINDS: frozenset[str] = frozenset({"iszero", "ispositive", "ispositivedefinite", "full"})
+_ALIAS_KINDS: frozenset[str] = frozenset({"iszero", "ispositive", "ispositivedefinite", "as_dense"})
 
 
 class InstructionTable:
@@ -280,7 +267,7 @@ def _normalize(type_: str, parameters: Any, operands: tuple[int, ...]) -> tuple[
             tuple(sorted(operands[t * factors : (t + 1) * factors])) for t in range(terms)
         )
         return parameters, tuple(k for product in products for k in product)
-    if type_ == "clp":
+    if type_ == "largest_step":
         pairs = sorted(zip(operands[0::2], operands[1::2]))
         return parameters, tuple(k for pair in pairs for k in pair)
     if type_ in _DOT_TYPES:
@@ -434,7 +421,7 @@ class Scalarization:
 
 
 def scalarize(
-    code: CSparse | Graph,
+    code: Computation | Graph,
     patterns_only: bool = False,
     ldl_ordering: str = "minimum_degree",
     typical_inputs: Mapping[str, Any] | None = None,
@@ -442,7 +429,7 @@ def scalarize(
     """Compute the sparsity and the scalar instructions of every node.
 
     Args:
-        code (CSparse | Graph): a computation, or its graph.
+        code (Computation | Graph): a computation, or its graph.
         patterns_only (bool): compute only the patterns of the nodes whose operands have no
             structural zeros, of the factorizations and of the solves, with ``opaque``
             instructions (see the module's docstring); the instructions cannot then be run.
@@ -456,7 +443,7 @@ def scalarize(
     Returns:
         Scalarization: the instructions and the sparsity of each node.
     """
-    graph = code.graph() if isinstance(code, CSparse) else code
+    graph = code.graph() if isinstance(code, Computation) else code
     result = Scalarization(graph, patterns_only=patterns_only)
     for k, node in enumerate(graph.nodes):
         operands = [result.sparsities[i] for i in graph.operands[k]]
@@ -501,7 +488,7 @@ def _pattern_node(
         return Sparsity(node.shape, np.arange(size, dtype=np.int64), table.add_opaque(size))
     if kind in ("ldl", "lu", "lu_sym"):
         return factorizations.factorize_pattern(kind, args[0], table, ldl_ordering)
-    if kind in ("mldivide", "mrdivide", "inv", "traceinv", "det", "logdet"):
+    if kind in ("solve", "mrdivide", "inv", "traceinv", "det", "logdet"):
         if kind in ("inv", "traceinv", "det", "logdet") and not isinstance(
             args[0], factorizations.FactorSparsity
         ):
@@ -512,7 +499,7 @@ def _pattern_node(
             return factorizations.solve_pattern(
                 args[0], factorizations.identity(args[0].n, table), table
             )
-        if kind == "mldivide":
+        if kind == "solve":
             a, b = args
         else:
             b, y = args
@@ -589,7 +576,7 @@ def _scalarize_node(
         return _rdivide(node, args, table)
     if kind == "componentwise":
         return _componentwise(node, args[0], table)
-    if kind == "norm2":
+    if kind == "sum_squares":
         if args[0].nnz == 0:
             return _sparsity(shape, [], [])
         return _sparsity(shape, [0], [table.add("plus_sqr", None, args[0].instructions)])
@@ -602,7 +589,7 @@ def _scalarize_node(
         return _reduce(node, args[0], table)
     if kind in ("min2", "max2"):
         return _min2_max2(node, args, table)
-    if kind == "clp":
+    if kind == "largest_step":
         return _clp(node, args, table)
     if kind in _FACTORIZATION_KINDS:
         return _factorization(node, args, table, ldl_ordering, typical_inputs)
@@ -620,7 +607,7 @@ def _factorization(
     (:mod:`pytenscalc.codegen.core.factorizations`).
 
     As in ``csparse.m``, ``inv(F)`` is ``F \\ eye`` and ``traceinv(F)`` its trace. A
-    ``mldivide`` whose first operand is a matrix factorizes it with LU, and ``mrdivide(x, y)``
+    ``solve`` whose first operand is a matrix factorizes it with LU, and ``mrdivide(x, y)``
     solves ``y' z = x`` with the LU factorization of ``y'``.
     """
     from . import factorizations
@@ -641,8 +628,8 @@ def _factorization(
         return factorizations.factorize(
             kind, args[0], table, threshold, ldl_ordering=ldl_ordering, typical_values=typical
         )
-    if kind in ("mldivide", "mrdivide"):
-        if kind == "mldivide":
+    if kind in ("solve", "mrdivide"):
+        if kind == "solve":
             a, b = args
         else:
             b, y = args
@@ -925,4 +912,4 @@ def _clp(node: Expression, args: list[Sparsity], table: InstructionTable) -> Spa
             operands += [int(x.instructions[position]), int(step)]
         else:
             operands += [table.add("load", 0.0), int(step)]
-    return _sparsity(node.shape, [0], [table.add("clp", None, tuple(operands))])
+    return _sparsity(node.shape, [0], [table.add("largest_step", None, tuple(operands))])

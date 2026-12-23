@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import numpy as np
 import pytest
 from helpers import random_values
@@ -9,16 +11,17 @@ from test_codegen_python import EXPRESSIONS, VALUES, VARIABLES
 
 import pytenscalc as tc
 from pytenscalc.codegen import (
-    CSparse,
+    Computation,
     InstructionTable,
     Scalarization,
     run_instructions,
     scalarize,
 )
+from pytenscalc.codegen.core.scalar_grouping import memory_slots, scalar_groups
 
 
 def _scalarize(expressions: list[tc.Expression], variables=VARIABLES) -> Scalarization:
-    code = CSparse()
+    code = Computation()
     for variable in variables:
         code.declare_set(variable)
     code.declare_get(expressions, "get")
@@ -66,7 +69,7 @@ MORE_EXPRESSIONS = [
     tc.tprod(tc.variable("M", 3, 3), (-1, -1)),  # trace
     SPARSE @ x,
     SPARSE.T @ y,
-    tc.norm2(SPARSE * A),
+    tc.sum_squares(SPARSE * A),
     tc.transpose(T, (2, 0, 1)),
     T[1, :, ::2],
     T.reshape(6, 4).T,
@@ -82,12 +85,12 @@ MORE_EXPRESSIONS = [
     tc.norminf(A),
     tc.norminf(SPARSE * A),
     tc.cos(SPARSE * A),  # cos(0) = 1: the zeros become nonzeros
-    tc.sqr(SPARSE * A),  # stays sparse
-    (SPARSE * A) / (1 + tc.sqr(A)),
-    s / (1 + tc.sqr(A)),
-    tc.clp(tc.sqr(x) + 1, x),
-    tc.clp(tc.sqr(x) + 1, tc.constant([1.0, 0.0, 2.0])),  # no negative step
-    tc.full(SPARSE),
+    tc.square(SPARSE * A),  # stays sparse
+    (SPARSE * A) / (1 + tc.square(A)),
+    s / (1 + tc.square(A)),
+    tc.largest_step(tc.square(x) + 1, x),
+    tc.largest_step(tc.square(x) + 1, tc.constant([1.0, 0.0, 2.0])),  # no negative step
+    tc.as_dense(SPARSE),
     tc.eye(3) @ x,
     tc.tensor_sum(A, 0),
 ]
@@ -128,7 +131,9 @@ def test_normalize_sorts_commutative_operands() -> None:
     assert table.add("sumprod", (2, 2), (a, b, c, a)) == table.add("sumprod", (2, 2), (a, c, b, a))
     assert table.add("max", None, (c, a)) == table.add("max", None, (a, c))
     assert table.add("div", None, (a, b)) != table.add("div", None, (b, a))
-    assert table.add("clp", None, (a, b, c, a)) == table.add("clp", None, (c, a, a, b))
+    assert table.add("largest_step", None, (a, b, c, a)) == table.add(
+        "largest_step", None, (c, a, a, b)
+    )
     assert table.add("set", ("v", 0)) != a  # sets are never merged
 
 
@@ -152,7 +157,7 @@ ARROW = tc.variable("W", ARROW_SIZE, ARROW_SIZE) * tc.constant(ARROW_MASK) + 20 
 ZERO_DIAGONAL = S * tc.constant([[0.0, 1.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
 
 FACTOR_EXPRESSIONS = [
-    tc.mldivide(tc.lu(ZERO_DIAGONAL), x),
+    tc.solve(tc.lu(ZERO_DIAGONAL), x),
     tc.det(tc.lu(ZERO_DIAGONAL)),
     tc.logdet(tc.lu(ZERO_DIAGONAL)),
     tc.det(tc.ldl(SPD)),
@@ -163,16 +168,16 @@ FACTOR_EXPRESSIONS = [
     tc.traceinv(tc.ldl(SPD)),
     tc.traceinv(tc.lu(S + 4 * tc.eye(3))),
     tc.inv(tc.lu(S + 4 * tc.eye(3))),
-    tc.mldivide(tc.lu(S + 4 * tc.eye(3)), A[:3, :]),
-    tc.mldivide(tc.ldl(SPD), tc.concatenate([x, x]).reshape(3, 2)),
-    tc.mldivide(tc.ldl(SPD), tc.constant([0.0, 1.0, 0.0])),  # sparse right-hand side
-    tc.mldivide(S + 4 * tc.eye(3), x),  # a matrix, not a factorization: LU
+    tc.solve(tc.lu(S + 4 * tc.eye(3)), A[:3, :]),
+    tc.solve(tc.ldl(SPD), tc.concatenate([x, x]).reshape(3, 2)),
+    tc.solve(tc.ldl(SPD), tc.constant([0.0, 1.0, 0.0])),  # sparse right-hand side
+    tc.solve(S + 4 * tc.eye(3), x),  # a matrix, not a factorization: LU
     tc.mrdivide(x, S + 4 * tc.eye(3)),
-    tc.mldivide(tc.ldl(ARROW), tc.variable("w", ARROW_SIZE)),
+    tc.solve(tc.ldl(ARROW), tc.variable("w", ARROW_SIZE)),
     tc.logdet(tc.ldl(ARROW)),
     tc.gradient(tc.det(tc.lu(S + 4 * tc.eye(3))), S),
     tc.gradient(tc.traceinv(tc.ldl(SPD)), S),
-    tc.mldivide(tc.lu(SPD), tc.gradient(SPD, S)),  # a right-hand side with 4 dimensions
+    tc.solve(tc.lu(SPD), tc.gradient(SPD, S)),  # a right-hand side with 4 dimensions
 ]
 
 
@@ -249,7 +254,7 @@ def test_dot_instructions_are_normalized() -> None:
 
 def test_chol_is_not_scalarized() -> None:
     with pytest.raises(NotImplementedError, match="chol"):
-        _scalarize([tc.mldivide(tc.chol(SPD), x)], [S, x])
+        _scalarize([tc.solve(tc.chol(SPD), x)], [S, x])
 
 
 def test_add_sets_matches_add() -> None:
@@ -273,11 +278,11 @@ def zero_pivot_case() -> tuple[tc.Expression, tc.Expression, dict, list[tc.Expre
     solutions of ``M z = b`` without and with perturbed pivots and 2 refinement steps."""
     M = tc.variable("M", 4, 4)
     b = tc.variable("b", 4)
-    plain = tc.mldivide(tc.lu(M), b)
+    plain = tc.solve(tc.lu(M), b)
     guarded = tc.lu(M, pivot_threshold=1e-8)
-    refined = tc.mldivide(guarded, b)
+    refined = tc.solve(guarded, b)
     for _ in range(2):
-        refined = refined + tc.mldivide(guarded, b - M @ refined)
+        refined = refined + tc.solve(guarded, b - M @ refined)
     factor = _scalarize([tc.lu(M)], [M, b]).sparsity_of(tc.lu(M))
     rng = np.random.default_rng(3)
     matrix = rng.normal(size=(4, 4))  # shape: (4, 4)
@@ -297,7 +302,7 @@ def test_lu_pivot_threshold_keeps_large_pivots() -> None:
     """Pivots above the threshold are not changed: same instructions' values as without it."""
     M = tc.variable("M", 3, 3)
     b = tc.variable("b", 3)
-    expressions = [tc.mldivide(tc.lu(M), b), tc.mldivide(tc.lu(M, pivot_threshold=1e-8), b)]
+    expressions = [tc.solve(tc.lu(M), b), tc.solve(tc.lu(M, pivot_threshold=1e-8), b)]
     values = {"M": np.eye(3) * 4 + np.ones((3, 3)), "b": np.arange(3.0)}
     plain, guarded = _values(_scalarize(expressions, [M, b]), expressions, values)
     np.testing.assert_array_equal(plain, guarded)
@@ -312,7 +317,7 @@ def _patterns_agree(expressions: list[tc.Expression], variables: list) -> None:
     """Pattern mode gives every node the pattern (and the orderings) of the full scalarization."""
     from pytenscalc.codegen.core.factorizations import FactorSparsity
 
-    code = CSparse()
+    code = Computation()
     for variable in variables:
         code.declare_set(variable)
     code.declare_get(expressions, "get")
@@ -350,7 +355,7 @@ def test_patterns_only_larger_ldl() -> None:
     matrix = W * tc.constant(mask) + 50 * tc.eye(n)
     w = tc.variable("w", n)
     _patterns_agree(
-        [tc.mldivide(tc.ldl(matrix), w), tc.mldivide(tc.lu(matrix), w), tc.ldl_l(tc.ldl(matrix))],
+        [tc.solve(tc.ldl(matrix), w), tc.solve(tc.lu(matrix), w), tc.ldl_l(tc.ldl(matrix))],
         [W, w],
     )
 
@@ -359,7 +364,7 @@ def test_ldl_with_a_given_ordering() -> None:
     """LDL unrolled in the order of its pattern's factorization (as ``c-blocks`` does with the
     blocks' fallback) gives the same instructions as LDL ordering the matrix itself."""
     from pytenscalc.codegen.core import factorizations
-    from pytenscalc.codegen.core.scalarize import InstructionTable, _sparsity
+    from pytenscalc.codegen.core.scalarization import InstructionTable, _sparsity
 
     n = 30
     rng = np.random.default_rng(4)
@@ -403,7 +408,7 @@ def test_lu_pivots_from_typical_inputs() -> None:
     """With typical inputs, the LU's pivot order comes from the matrix's value there: a diagonal
     entry tiny at the instance is not a pivot, as it is with random values."""
     a = tc.variable("a", 3, 3)
-    code = CSparse()
+    code = Computation()
     code.declare_set(a)
     code.declare_get(tc.lu(a), "factor")
     random = scalarize(code)
@@ -421,3 +426,117 @@ def test_lu_pivots_from_typical_inputs() -> None:
         fallback.sparsity_of(code.gets[0].expressions[0]).row_permutation,
         factors[0].row_permutation,
     )
+
+
+def _separate_gets(expressions: list[tc.Expression], variables: list[tc.Expression]) -> Computation:
+    """A computation with one get per expression (so that groups read each other's values)."""
+    code = Computation()
+    for variable in variables:
+        code.declare_set(variable)
+    for k, expression in enumerate(expressions):
+        code.declare_get(expression, f"get{k}")
+    return code
+
+
+def _slot_computations() -> dict[str, Callable[[], Computation]]:
+    from test_blocks import _benchmark
+    from test_codegen_python import accumulator, lazy_computation
+
+    factor_variables = [*FACTOR_VARIABLES, tc.variable("W", 8, 8), tc.variable("w", 8)]
+    return {
+        "basic": lambda: _separate_gets(EXPRESSIONS, VARIABLES),
+        "more": lambda: _separate_gets(MORE_EXPRESSIONS, [*MORE_VARIABLES, tc.variable("M", 3, 3)]),
+        "factor": lambda: _separate_gets(FACTOR_EXPRESSIONS, factor_variables),
+        "lazy": lazy_computation,
+        "accumulator": accumulator,
+        "l1l2": lambda: _benchmark("l1l2"),
+    }
+
+
+SLOT_COMPUTATIONS = _slot_computations()
+
+
+MEMORY_REUSE = {"none": (False, False), "within": (True, False), "across": (True, True)}
+
+
+@pytest.mark.parametrize("reuse", list(MEMORY_REUSE))
+@pytest.mark.parametrize("name", list(SLOT_COMPUTATIONS))
+def test_memory_slots_keep_live_values(name: str, reuse: str) -> None:
+    """The invariants of ``memory_slots``: a slot for each ``set`` instruction and each
+    instruction of a group, and none for the others; the ``set`` instructions first, in order,
+    each variable's entries in contiguous slots; a value read by another group or output by a
+    get or a copy in a slot of its own; the local values of the groups sharing slots; no
+    instruction in the slot of one of its operands; and, running the groups in order, every
+    operand and every output still in its slot when read (no slot overwritten while its value
+    is live; since the other values have slots of their own, this holds in any order)."""
+    code = SLOT_COMPUTATIONS[name]()
+    groups = scalar_groups(code)
+    slot, slot_count = memory_slots(groups, *MEMORY_REUSE[reuse])
+    table = groups.scalarization.table
+    count = len(table)
+    sets = [k for k in range(count) if table.types[k] == "set"]
+    in_group = np.zeros(count, dtype=bool)
+    for instructions in groups.groups:
+        in_group[instructions] = True
+    computed = in_group.copy()
+    computed[sets] = True
+    assert np.all((slot >= 0) == computed)
+    assert slot.max() < slot_count
+    np.testing.assert_array_equal(slot[sets], np.arange(len(sets)))
+    for name_, ids in groups.set_instructions.items():
+        used = slot[ids[ids >= 0]]  # a variable may have no entry used
+        if len(used):
+            np.testing.assert_array_equal(used, used[0] + np.arange(len(used)), err_msg=name_)
+
+    holders: dict[int, set[int]] = {}
+    for k in np.flatnonzero(computed):
+        holders.setdefault(int(slot[k]), set()).add(int(k))
+
+    outputs = {
+        int(k)
+        for expressions in [d.expressions for d in code.gets] + [d.sources for d in code.copies]
+        for expression in expressions
+        for k in groups.sparsity(expression).instructions
+    }
+    group_of = np.full(count, -1, dtype=np.int64)
+    for g, instructions in enumerate(groups.groups):
+        group_of[instructions] = g
+    shared = set(outputs) | set(sets)
+    for g, instructions in enumerate(groups.groups):
+        for k in instructions:
+            shared.update(j for j in table.operands[k] if group_of[j] != g)
+    for k in shared:
+        assert holders[int(slot[k])] == {k}, "a shared value whose slot is reused"
+
+    held = {int(slot[k]): k for k in sets}  # the value each slot holds
+    for instructions in groups.groups:
+        for k in instructions:
+            for j in table.operands[k]:
+                assert held[int(slot[j])] == j, "an operand overwritten before it is read"
+            assert slot[k] not in {slot[j] for j in table.operands[k]}
+            held[int(slot[k])] = k
+    for k in outputs:
+        assert held[int(slot[k])] == k, "an output overwritten"
+    if reuse == "none":
+        assert slot_count == computed.sum()  # a slot per value
+        return
+    if name in ("basic", "factor", "l1l2"):
+        assert slot_count < computed.sum()  # slots are reused
+    # the local slots shared across groups, or not
+    local = computed.copy()
+    local[list(shared)] = False
+    users: dict[int, set[int]] = {}
+    for k in np.flatnonzero(local):
+        users.setdefault(int(slot[k]), set()).add(int(group_of[k]))
+    across = any(len(g) > 1 for g in users.values())
+    if reuse == "within":
+        assert not across, "a local slot shared across groups"
+    elif name == "l1l2":
+        assert across, "no local slot shared across groups"
+
+
+def test_sharing_local_memory_saves_slots() -> None:
+    """Fewer slots with each level of reuse, on ``l1l2``."""
+    groups = scalar_groups(SLOT_COMPUTATIONS["l1l2"]())
+    counts = [memory_slots(groups, *MEMORY_REUSE[reuse])[1] for reuse in MEMORY_REUSE]
+    assert counts[0] > counts[1] > counts[2]

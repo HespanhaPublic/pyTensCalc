@@ -77,8 +77,7 @@ Minmax = tc.minmax(
     outputs=outputs,
     options=tc.MinmaxOptions(
         scale_cost=0,
-        add_eye_to_hessian=True,
-        adjust_add_eye_to_hessian=True,
+        regularization="inertia_refinement",
         scale_inequalities=False,
         verbose_level=3,  # TensCalc's level 4; pytenscalc's most verbose level is 3
     ),
@@ -91,8 +90,8 @@ solver.set(a=3.0, u=0.1, d=0.1)
 if with_x:
     solver.set(x=0.1)
 
-result = solver.solve(mu0=1.0, max_iter=30, add_eye_to_hessian=(1e-9, 1e-9, 1e-9))
-print(f"status {int(result.status)} ({result.message}), {result.iterations} iterations")
+result = solver.solve(mu0=1.0, max_iter=30, initial_regularization=(1e-9, 1e-9, 1e-9))
+print(f"{result.reason.name} ({result.message}), {result.iterations} iterations")
 
 out = solver.get_outputs()
 np.set_printoptions(precision=4, linewidth=100, suppress=False)

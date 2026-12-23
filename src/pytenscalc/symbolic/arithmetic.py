@@ -32,7 +32,7 @@ def _plus(terms: list[tuple[Expression, int]], shape: Shape) -> Expression:
         else:
             flat.append((term, sign))
     # plus before minus, then by hash (deterministic order helps to find identical sums)
-    flat.sort(key=lambda pair: (-pair[1], pair[0].structural_hash))
+    flat.sort(key=lambda pair: (-pair[1], pair[0].order_hash, pair[0].structural_hash))
     if not flat:
         return zeros(shape)
     if len(flat) == 1 and flat[0][1] > 0:
@@ -234,7 +234,7 @@ def maximum(x: Any, y: Any) -> Expression:
     return Expression("max2", x.shape, None, (x, y))
 
 
-def norm2(x: Any, weight: Any = None) -> Expression:
+def sum_squares(x: Any, weight: Any = None) -> Expression:
     """Sum of the squares of all entries, or the quadratic form ``x' S x``.
 
     Args:
@@ -250,26 +250,13 @@ def norm2(x: Any, weight: Any = None) -> Expression:
     if weight is None:
         if x.kind == "zeros":
             return zeros(())
-        return Expression("norm2", (), None, (x,))
+        return Expression("sum_squares", (), None, (x,))
     weight = as_expression(weight)
     if x.ndim != 1 or weight.shape != (x.shape[0], x.shape[0]):
         raise ValueError(
-            f"norm2(x, S) needs a vector and a square matrix: {x.shape}, {weight.shape}"
+            f"sum_squares(x, S) needs a vector and a square matrix: {x.shape}, {weight.shape}"
         )
     return tprod(x, (-1,), tprod(weight, (1, -1), x, (-1,)), (-1,))
-
-
-def sum_squares(x: Any) -> Expression:
-    """Sum of the squares of all entries, CVXPY's name for :func:`norm2` without a weight (the
-    same expression).
-
-    Args:
-        x (Any): the tensor.
-
-    Returns:
-        Expression: a scalar.
-    """
-    return norm2(x)
 
 
 def norm1(x: Any) -> Expression:
@@ -306,13 +293,13 @@ def norm(x: Any, order: Any = 2) -> Expression:
     if x.kind == "zeros":
         return zeros(())
     if order == "fro":
-        return componentwise(norm2(x), "sqrt")
+        return componentwise(sum_squares(x), "sqrt")
     if x.ndim == 0:
         return componentwise(x, "abs")
     if order == 2:
         if x.ndim != 1:
             raise ValueError("2-norm only for vectors")
-        return componentwise(norm2(x), "sqrt")
+        return componentwise(sum_squares(x), "sqrt")
     if order == 1:
         if x.ndim == 1:
             return tensor_sum(componentwise(x, "abs"))
@@ -342,7 +329,7 @@ def power(x: Any, exponent: Any) -> Expression:
     if exponent == 1:
         return x
     if exponent == 2:
-        return componentwise(x, "sqr")
+        return componentwise(x, "square")
     if exponent == 3:
         return componentwise(x, "cube")
     if exponent == 0.5:
@@ -350,18 +337,18 @@ def power(x: Any, exponent: Any) -> Expression:
     return componentwise(x, "power", exponent)
 
 
-def clp(x: Any, dx: Any) -> Expression:
+def largest_step(x: Any, dx: Any) -> Expression:
     """Largest step ``max {alpha > 0 : x + alpha dx >= 0}`` for ``x >= 0`` (interior point step)."""
     x = as_expression(x)
     dx = as_expression(dx)
     if x.shape != dx.shape:
-        raise ValueError(f"clp: operands of different shapes {x.shape} and {dx.shape}")
-    return Expression("clp", (), None, (x, dx))
+        raise ValueError(f"largest_step: operands of different shapes {x.shape} and {dx.shape}")
+    return Expression("largest_step", (), None, (x, dx))
 
 
-def full(x: Any) -> Expression:
+def as_dense(x: Any) -> Expression:
     """Mark a tensor to be stored as a full (not sparse) array; same values."""
     x = as_expression(x)
-    if x.kind == "full":
+    if x.kind == "as_dense":
         return x
-    return Expression("full", x.shape, None, (x,))
+    return Expression("as_dense", x.shape, None, (x,))

@@ -8,11 +8,11 @@ Example::
     b = tc.variable("b", 20)
     x = tc.variable("x", 5)
     Solver = tc.optimize(
-        objective=tc.norm2(A @ x - b),
+        objective=tc.sum_squares(A @ x - b),
         variables=[x],
         constraints=[x >= 0, x <= 0.05],
         parameters=[A, b],
-        outputs={"J": tc.norm2(A @ x - b), "x": x},
+        outputs={"J": tc.sum_squares(A @ x - b), "x": x},
     )
     solver = Solver()
     solver.set_A(A0)
@@ -29,7 +29,8 @@ import functools
 import importlib.metadata
 import json
 import os
-from collections.abc import Callable, Mapping, Sequence
+import time
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -37,16 +38,22 @@ import numpy as np
 import pedigrees
 
 from ..codegen.backends.c import build_c, load_c
+from ..codegen.backends.c.c_backend import generate_c
+from ..codegen.backends.c.c_blocks import generate_c_blocks
 from ..codegen.backends.python import VALUE_FORMATS, load_python, write_python
-from ..codegen.core.csparse import CSparse
+from ..codegen.backends.python.python_backend import generate_python
+from ..codegen.core.computation import Computation
+from ..codegen.core.rewrites import OBJECTIVES
+from ..codegen.core.statistics import file_statistics
 from ..symbolic.constructors import as_expression, variable, zeros
 from ..symbolic.node import Expression
 from ..symbolic.substitute import substitute
 from .cache import cache_folder, versions
+from .convexity import Convexity, prove_convex
 from .ipm_build import declare_ipm
-from .ipm_solver import ADD_EYE_DEFAULT, SolveResult, ipm_solve
+from .ipm_solver import ADD_EYE_DEFAULT, ADD_EYE_DEFAULT_SINGLE, ipm_solve
 from .ipm_solver_c import generate_ipm_loop, make_c_solve, verbose_flags
-from .options import OptimizeOptions
+from .options import MEASURED_OBJECTIVES, OptimizeOptions
 from .problem import (
     pack_expressions,
     pack_variables,
@@ -54,6 +61,8 @@ from .problem import (
     unpack,
     variables_in,
 )
+from .progress import current_build, end_build, start_build
+from .result import SolveResult
 from .structure import Player, check_structure
 
 # the Python backend's value formats, the JAX backend (the Python backend's class with JAX arrays,
@@ -92,6 +101,17 @@ class OptimizerMixin:
         blocks (dict[str, int] | None): for a min-max or an equilibrium, the sizes of the
             blocks of the Newton matrix (the variables and constraints of each player), for
             :func:`pytenscalc.debugging.second_order_directions`; ``None`` for an optimization.
+        convexity (Convexity | None): for an optimization, whether the solver treats it as convex,
+            and if not, what the rules could not prove (:mod:`~pytenscalc.solvers.convexity`).
+        nonnegative_parameters (tuple[str, ...]): the parameters declared with ``nonneg=True``.
+        value_names (tuple[str, ...]): the variables and parameters, whose values must be set
+            before a solve.
+        code_statistics (dict[str, Any]): what the code generation did
+            (:mod:`pytenscalc.codegen.core.statistics`): the graph (nodes by operation, entries,
+            dependency groups, the rules of the e-graph used), on the C backends the instructions
+            by type, the sparsity patterns or the block program, the memory, the sizes of the
+            files (source, header, library) and the times to generate and compile; kept in the
+            cache with the code.
     """
 
     options: OptimizeOptions
@@ -103,6 +123,10 @@ class OptimizerMixin:
     expressions: dict[str, Any]
     cache_entry: Path | None
     blocks: dict[str, int] | None = None
+    convexity: Convexity | None = None
+    nonnegative_parameters: tuple[str, ...] = ()
+    value_names: tuple[str, ...] = ()
+    code_statistics: dict[str, Any]
     variant: str = "optimize"
     _last_solve: dict[str, Any] | None = None
 
@@ -123,11 +147,29 @@ class OptimizerMixin:
                 raise TypeError(f"{name!r} is not a parameter or variable of the problem")
             setter(value)
 
+    def _check_all_set(self, given: Collection[str] = ()) -> None:
+        """Refuse to solve while a parameter or an initial value has no value.
+
+        Args:
+            given (Collection[str]): names whose values come with the call instead.
+
+        Raises:
+            ValueError: if a value was never set, with the names.
+        """
+        names_set = self.__dict__.get("_names_set", ())
+        missing = [n for n in self.value_names if n not in names_set and n not in given]
+        if missing:
+            calls = ", ".join(f"{name}=..." for name in missing)
+            raise ValueError(
+                f"no value was set for {', '.join(missing)}: call solver.set({calls}) before solving"
+                " (parameters and initial values have no default)"
+            )
+
     def solve(
         self,
         mu0: float = 1.0,
         max_iter: int = 200,
-        add_eye_to_hessian: float | tuple[float, ...] = ADD_EYE_DEFAULT,
+        initial_regularization: float | tuple[float, ...] | None = None,
         loop: str | None = None,
     ) -> SolveResult:
         """Solve the optimization from the values set for the parameters and variables.
@@ -138,8 +180,12 @@ class OptimizerMixin:
         Args:
             mu0 (float): initial barrier parameter.
             max_iter (int): maximum number of iterations.
-            add_eye_to_hessian (float | tuple[float, ...]): initial multiples of the identity
-                added to the Hessian(s) and to the equality block.
+            initial_regularization (float | tuple[float, ...] | None): initial multiples of the
+                identity added to the Hessian(s) and to the equality block; default 1e-9, or
+                1e-6 with ``precision="single"`` or ``"mixed"``, whose factors in single
+                precision lose 1e-9. With
+                ``regularization="inertia_refinement"``, used only before the first step: that
+                rule then chooses its own.
             loop (str | None): ``"c"`` runs the whole loop in one call to the generated C function
                 ``<classname>_solve`` (C backend only); ``"jax"`` runs it in one jitted JAX
                 function (JAX backend only; :mod:`pytenscalc.solvers.ipm_solver_jax`, compiled at
@@ -149,39 +195,56 @@ class OptimizerMixin:
                 take the same steps (on the JAX backend, up to rounding).
 
         Returns:
-            SolveResult: status (``Status.SUCCESS``, 0, on success), iterations and time.
+            SolveResult: why the solver stopped (``success``, ``reason``), the iterations, the
+                time, and the values that the exit tests compare with their tolerances.
 
         Raises:
-            ValueError: if ``loop`` is not ``"c"``, ``"python"``, ``"jax"`` or ``None``, or is
-                ``"c"`` or ``"jax"`` on another backend.
+            ValueError: if a parameter or an initial value was never set, or if ``loop`` is not
+                ``"c"``, ``"python"``, ``"jax"`` or ``None``, or is ``"c"`` or ``"jax"`` on another
+                backend.
         """
         has_c_loop = hasattr(self, "_solve_c")
         if loop is None:
             loop = "c" if has_c_loop else "jax" if self.backend == "jax" else "python"
         if loop not in LOOPS:
             raise ValueError(f"loop must be one of {LOOPS} (not {loop!r})")
+        if loop == "c" and not has_c_loop:
+            raise ValueError('loop="c" needs the C backend')
+        if loop == "jax" and self.backend != "jax":
+            raise ValueError('loop="jax" needs the JAX backend')
+        self._check_all_set()
+        if initial_regularization is None:
+            initial_regularization = self._add_eye_default()
         self._last_solve = {
             "mu0": float(mu0),
             "max_iter": int(max_iter),
-            "add_eye_to_hessian": (
-                float(add_eye_to_hessian)
-                if isinstance(add_eye_to_hessian, (int, float))
-                else [float(v) for v in add_eye_to_hessian]
+            "initial_regularization": (
+                float(initial_regularization)
+                if isinstance(initial_regularization, (int, float))
+                else [float(v) for v in initial_regularization]
             ),
             "loop": loop,
         }
+        result = self._run_loop(loop, mu0, max_iter, initial_regularization)
+        convex = None if self.convexity is None else self.convexity.convex
+        return dataclasses.replace(result, convex=convex)
+
+    def _run_loop(
+        self,
+        loop: str,
+        mu0: float,
+        max_iter: int,
+        initial_regularization: float | tuple[float, ...],
+    ) -> SolveResult:
+        """Run the solver's loop that :meth:`solve` chose."""
         if loop == "c":
-            if not has_c_loop:
-                raise ValueError('loop="c" needs the C backend')
-            return self._solve_c(mu0, max_iter, add_eye_to_hessian)
+            return self._solve_c(mu0, max_iter, initial_regularization)
         if loop == "jax":
-            if self.backend != "jax":
-                raise ValueError('loop="jax" needs the JAX backend')
             from .ipm_solver_jax import ipm_solve_jax
 
-            return ipm_solve_jax(self, mu0, max_iter, add_eye_to_hessian, self.variant)
+            return ipm_solve_jax(self, mu0, max_iter, initial_regularization, self.variant)
         return ipm_solve(
-            self, self.options, self.sizes, mu0, max_iter, add_eye_to_hessian, self.variant
+            self, self.options, self.sizes, mu0, max_iter, initial_regularization, self.variant
         )
 
     def solve_batch(
@@ -189,7 +252,7 @@ class OptimizerMixin:
         values: Mapping[str, Any],
         mu0: float = 1.0,
         max_iter: int = 200,
-        add_eye_to_hessian: float | tuple[float, ...] = ADD_EYE_DEFAULT,
+        initial_regularization: float | tuple[float, ...] | None = None,
         devices: list[Any] | None = None,
     ) -> dict[str, Any]:
         """Solve a batch of problems at once with the JAX loop under ``jax.vmap`` (JAX backend
@@ -203,36 +266,48 @@ class OptimizerMixin:
                 a leading batch dimension, by name.
             mu0 (float): initial barrier parameter.
             max_iter (int): maximum number of iterations.
-            add_eye_to_hessian (float | tuple[float, ...]): initial multiples of the identity.
+            initial_regularization (float | tuple[float, ...] | None): initial multiples of the
+                identity; default as for :meth:`solve`.
             devices (list[Any] | None): JAX devices over which to split the batch; default all.
                 On the CPU, JAX has several devices only if the environment variable
                 ``XLA_FLAGS`` holds ``--xla_force_host_platform_device_count=<n>`` when JAX is
                 imported.
 
         Returns:
-            dict[str, Any]: ``status`` and ``iterations`` (one entry per problem; a status is a
-            :class:`Status` value), ``outputs`` (by name, with the batch dimension first) and
+            dict[str, Any]: arrays with one entry per problem, ``success``, ``reason`` (the values of
+            :class:`~pytenscalc.solvers.result.ExitReason`), ``iterations`` and the values of the
+            exit tests (:data:`~pytenscalc.solvers.result.VALUES`); ``outputs`` (by name, with the batch dimension first) and
             ``time`` (seconds of the call, compilation included on the first call).
 
         Raises:
-            ValueError: on a backend other than JAX.
+            ValueError: on a backend other than JAX, or if a parameter or an initial value was
+                neither set nor given in ``values``.
         """
         if self.backend != "jax":
             raise ValueError("solve_batch needs the JAX backend")
+        self._check_all_set(values)
+        for name in self.nonnegative_parameters:
+            check_nonnegative(name, values.get(name, 0.0))
+        if initial_regularization is None:
+            initial_regularization = self._add_eye_default()
         from .ipm_solver_jax import ipm_solve_batch
 
         return ipm_solve_batch(
-            self, dict(values), mu0, max_iter, add_eye_to_hessian, self.variant, devices
+            self, dict(values), mu0, max_iter, initial_regularization, self.variant, devices
         )
+
+    def _add_eye_default(self) -> float:
+        """The default of the initial multiples of the identity."""
+        return ADD_EYE_DEFAULT if self.options.precision == "double" else ADD_EYE_DEFAULT_SINGLE
 
     def get_parameters(self) -> dict[str, Any]:
         """Everything that defines a run of this solver, as a dictionary of plain values (for
-        logging, e.g. with ``track_results``): the generator, backend and version, the options,
-        the sizes, the shapes of the variables and parameters, the names of the outputs, the
-        problem's expressions (by their structural hashes, so that two problems with the same
-        shapes differ), how the C code was built, and the arguments of the last ``solve``, its
-        defaults included (``None`` before the first). The values of the parameters are not
-        included.
+        logging, e.g. with ``track_results``): the generator, backend and version, the options, the
+        sizes, the shapes of the variables and parameters, the names of the outputs, what was found
+        about the problem's convexity, the problem's expressions (by their structural hashes, so
+        that two problems with the same shapes differ), how the C code was built, and the arguments
+        of the last ``solve``, its defaults included (``None`` before the first). The values of the
+        parameters are not included.
 
         Returns:
             dict[str, Any]: the parameters (nested dictionaries, lists, strings, numbers, booleans
@@ -244,10 +319,14 @@ class OptimizerMixin:
             "classname": type(self).__name__,
             "version": _version(),
             "backend": self.backend,
-            "options": dataclasses.asdict(self.options),
+            "options": {
+                name: list(value) if isinstance(value, tuple) else value
+                for name, value in dataclasses.asdict(self.options).items()
+            },
             "sizes": {"primal": nU, "equalities": nG, "inequalities": nF},
             **{group: dict(shapes) for group, shapes in self.problem.items()},
             "outputs": list(self.output_names),
+            "convexity": None if self.convexity is None else dataclasses.asdict(self.convexity),
             "expressions": self.expressions,
         }
         build = getattr(self, "build", None)
@@ -339,7 +418,7 @@ def _cache_folder_of(arguments: dict[str, Any]) -> Path | None:
 
 
 def write_solver(
-    code: CSparse,
+    code: Computation,
     backend: str,
     classname: str,
     folder: Path,
@@ -353,7 +432,7 @@ def write_solver(
     which holds what :func:`load_solver` needs besides the code.
 
     Args:
-        code (CSparse): the declarations.
+        code (Computation): the declarations.
         backend (str): a value format of the Python backend (``"python"``, ``"python-sparse"``,
             ``"python-scipy"``), ``"jax"``, ``"c"`` or ``"c-blocks"``.
         classname (str): name of the class (and of the files).
@@ -363,15 +442,27 @@ def write_solver(
         info (dict[str, Any]): plain data: ``sizes`` (numbers of primal variables, equality
             constraints and inequality constraints), ``problem`` (shapes of the variables and
             parameters, by group and name), ``output_names``, ``doc`` (the class's docstring),
-            for a min-max or an optimization with matrix inequalities ``inertia_desired``, and for a min-max or an equilibrium ``blocks``
-            (the sizes of the blocks of the Newton matrix).
+            for a min-max or an optimization with matrix inequalities ``inertia_desired``,
+            ``matrix_inequalities`` (the sum of their sizes, when there are some), and for a
+            min-max or an equilibrium ``blocks`` (the sizes of the blocks of the Newton matrix).
         compiler (str | None): the C compiler, for the C backend; default ``"cc"``.
         typical (dict[str, np.ndarray] | None): see :func:`write_code`.
     """
-    write_code(
+    progress = current_build(classname)
+    if progress is not None:
+        nU, nG, nF = info["sizes"]
+        work = "writing and compiling" if backend in C_BACKENDS else "writing"
+        progress.info(
+            f"{nU} variables, {nG} equalities, {nF} inequalities; derivatives and Newton system done"
+            f" in {progress.seconds:.2f} s; {work} the code"
+        )
+    start = time.perf_counter()
+    statistics = write_code(
         code, backend, classname, folder, variant, options, info["sizes"],
         info.get("inertia_desired"), compiler, typical,
     )  # fmt: skip
+    statistics.setdefault("seconds", {})["write_code"] = time.perf_counter() - start
+    info = {**info, "code_statistics": statistics}
     (folder / SOLVER_FILE).write_text(json.dumps(info, indent=1) + "\n")
 
 
@@ -396,6 +487,9 @@ def load_solver(
     """
     info = json.loads((folder / SOLVER_FILE).read_text())
     options = arguments["options"]
+    convexity = None if info.get("convexity") is None else Convexity(**info["convexity"])
+    if convexity is not None and convexity.convex:
+        options = convex_options(options)
     backend = arguments["backend"]
     classname = arguments["classname"]
     generated = load_code(folder, backend, classname, variant, options)
@@ -411,11 +505,52 @@ def load_solver(
         "cache_entry": None if entry is None else entry.folder,
         "__doc__": info["doc"],
     }
+    namespace["convexity"] = convexity
+    nonnegative = tuple(p.name for p in arguments["parameters"] if p.nonneg)
+    namespace["nonnegative_parameters"] = nonnegative
+    names = tuple(name for shapes in info["problem"].values() for name in shapes)
+    namespace["value_names"] = names
+    for name in names:
+        namespace[f"set_{name}"] = _recording_setter(generated, name, name in nonnegative)
     if info.get("inertia_desired") is not None:
         namespace["inertia_desired"] = tuple(info["inertia_desired"])
     if info.get("blocks") is not None:
         namespace["blocks"] = {name: int(size) for name, size in info["blocks"].items()}
+    statistics = dict(info.get("code_statistics", {}))
+    # the C library adds the bytes of its state, known once loaded
+    memory = getattr(generated, "code_statistics", {}).get("memory")
+    if memory is not None:
+        statistics["memory"] = memory
+    namespace["code_statistics"] = statistics
+    end_build(folder, classname, options, convexity)
     return type(classname, (mixin, generated), namespace)
+
+
+def convex_options(options: OptimizeOptions) -> OptimizeOptions:
+    """The options of the solver of a convex problem, which leaves out the inertia."""
+    return dataclasses.replace(options, convexity="assume", check_inertia=False)
+
+
+def check_nonnegative(name: str, value: Any) -> None:
+    """Refuse a negative value of a parameter declared with ``nonneg=True``."""
+    if np.any(np.asarray(value) < 0):
+        raise ValueError(f"{name} was declared with nonneg=True, but a value is negative")
+
+
+def _recording_setter(generated: type, name: str, nonnegative: bool) -> Callable[[Any, Any], None]:
+    """The method ``set_<name>`` of a parameter or variable, which records that it was called (for
+    :meth:`OptimizerMixin.solve` to name the values never set) and, for a parameter declared
+    nonnegative, checks its values."""
+    setter = getattr(generated, f"set_{name}")
+
+    @functools.wraps(setter)
+    def recorded(self: Any, value: Any) -> None:
+        if nonnegative:
+            check_nonnegative(name, value)
+        setter(self, value)
+        self.__dict__.setdefault("_names_set", set()).add(name)
+
+    return recorded
 
 
 @solver_generator("optimize", OptimizerMixin)
@@ -456,7 +591,7 @@ def optimize(
         variables (Sequence[Expression]): the optimization variables.
         constraints (Sequence[Expression]): constraints built with ``==``, ``>=`` and ``<=``,
             and matrix inequalities built with ``matrix_ge`` and ``matrix_le`` (symmetric
-            matrices; a log-det barrier, not in TensCalc's solvers, needs ``skip_affine=True``).
+            matrices; a log-det barrier, not in TensCalc's solvers).
         parameters (Sequence[Expression]): variables whose values are given before solving.
         outputs (Mapping[str, Any] | None): output expressions, by name.
         options (OptimizeOptions): solver options.
@@ -472,7 +607,7 @@ def optimize(
             up in the cache nor saved there; default an entry of the cache.
         cache (bool | str | Path): the cache folder: ``True`` for the default one
             (``PYTENSCALC_CACHE``, else ``.pytenscalc-cache`` next to the virtual environment;
-            outside one, an error), a path for another, ``False``
+            outside one, a folder of the user), a path for another, ``False``
             for no cache (the files go to a temporary folder).
 
     Returns:
@@ -481,11 +616,12 @@ def optimize(
     """
     compiler = c_compiler(compiler, backend)
     folder = pedigrees.checkpoint(compiler=compiler).folder
+    progress = start_build(classname, backend, options)
     objective = _scalar(objective, "objective")
     variables = list(variables)
     parameters = list(parameters)
     outputs = {name: as_expression(e) for name, e in (outputs or {}).items()}
-    code = start_code(backend, [variables, parameters])
+    code = start_code(backend, [variables, parameters], options)
     output_expressions = list(outputs.values())
 
     parsed = parse_constraints(constraints)
@@ -494,6 +630,17 @@ def optimize(
         {"constraints": list(constraints)},
         [Player(objective, ["variables"], ["constraints"])],
     )
+    convexity = None  # with convexity="ignore"
+    if options.convexity == "assume":
+        convexity = Convexity(True, proved=False)
+    elif options.convexity == "detect":
+        convexity = prove_convex(
+            objective, variables, parsed.equalities, parsed.inequalities, parsed.matrix_inequalities
+        )
+    if convexity is not None:
+        progress.info(convexity.describe())
+        if convexity.convex:
+            options = convex_options(options)
     G = pack_expressions(parsed.equalities)
     F = pack_expressions(parsed.inequalities)
 
@@ -523,6 +670,7 @@ def optimize(
         "sizes": [nU, nG, nF + nM],
         "problem": describe(variables=variables, parameters=parameters),
         "output_names": list(outputs),
+        "convexity": None if convexity is None else dataclasses.asdict(convexity),
         "doc": (
             f"Solver generated by pytenscalc.optimize ({backend} backend): "
             f"{special['nU']} primal variables, {special['nG']} equality constraints, "
@@ -536,6 +684,7 @@ def optimize(
     if nM > 0:
         # the inertia of the Newton matrix, which does not count the matrix inequalities
         info["inertia_desired"] = [nU, nF + nG]
+        info["matrix_inequalities"] = nM
     write_solver(code, backend, classname, Path(folder), "optimize", options, info, compiler)
 
 
@@ -568,29 +717,50 @@ def _scalar(expression: Any, what: str) -> Expression:
     return expression
 
 
-def start_code(backend: str, groups: list[list[Expression]]) -> CSparse:
+def start_code(
+    backend: str, groups: list[list[Expression]], options: OptimizeOptions
+) -> Computation:
     """Check the backend and the variables and parameters, and declare their sets.
 
     Args:
         backend (str): the backend.
         groups (list[list[Expression]]): groups of variables, then the parameters; each gets a
             ``set_<name>`` method.
+        options (OptimizeOptions): the options (their rules of the e-graph go to the code).
 
     Returns:
-        CSparse: the declarations.
+        Computation: the declarations.
+
+    Raises:
+        NotImplementedError: for ``precision="single"`` or ``"mixed"`` on the JAX backend.
     """
     if backend not in BACKENDS:
         raise ValueError(f"backend must be one of {BACKENDS} (not {backend!r})")
+    if backend == "jax" and options.precision != "double":
+        raise NotImplementedError(
+            "the JAX backend runs in double precision only (it switches on JAX's float64); "
+            'use precision="single" with "c", "c-blocks" or a Python backend'
+        )
     everything = [v for group in groups for v in group]
     for v in everything:
         if not isinstance(v, Expression) or v.kind != "variable":
             raise TypeError(f"variables and parameters must be variables (not {v!r})")
         if v.name.endswith("_"):
             raise ValueError(f"names ending in '_' are reserved for the solver ({v.name})")
+    for v in (v for group in groups[:-1] for v in group):
+        if v.nonneg:
+            raise ValueError(
+                f"{v.name} is a variable to optimize: write the constraint {v.name} >= 0 instead of"
+                " declaring it with nonneg=True"
+            )
     names = [v.name for v in everything]
     if len(set(names)) != len(names):
         raise ValueError("a name appears twice among the variables and parameters")
-    code = CSparse()
+    code = Computation(options.code_precision)
+    code.rewrite_rules = options.rewrite_rules
+    code.rewrite_rounds = options.rewrite_rounds
+    if options.rewrite_objective not in MEASURED_OBJECTIVES:
+        code.rewrite_objective = options.rewrite_objective
     for v in everything:
         code.declare_set(v, f"set_{v.name}")
     return code
@@ -600,7 +770,7 @@ def dual_vector(
     name: str,
     constraints: list[Expression],
     placeholders: list[Expression],
-    code: CSparse,
+    code: Computation,
     outputs: list[Expression],
 ) -> Expression:
     """Vector of the dual variables of constraints, set by the solver; its pieces replace the
@@ -610,7 +780,7 @@ def dual_vector(
         name (str): name of the vector variable.
         constraints (list[Expression]): the constraints, in order.
         placeholders (list[Expression]): their placeholders.
-        code (CSparse): where the set is declared.
+        code (Computation): where the set is declared.
         outputs (list[Expression]): the output expressions.
 
     Returns:
@@ -680,11 +850,11 @@ def replace_placeholders(outputs: list[Expression], special: dict[str, Any]) -> 
 
 
 def typical_inputs(
-    code: CSparse,
+    code: Computation,
     instance: Mapping[str, Any],
     options: OptimizeOptions,
     mu0: float = 1.0,
-    add_eye_to_hessian: float = ADD_EYE_DEFAULT,
+    initial_regularization: float = ADD_EYE_DEFAULT,
 ) -> dict[str, np.ndarray]:
     """The values of the input variables of a solver's computations at the start of a solve from
     a typical instance: the solver loop's initialization (:func:`~pytenscalc.solvers.ipm_solver.
@@ -693,12 +863,12 @@ def typical_inputs(
     sources of its copies.
 
     Args:
-        code (CSparse): the declarations of the solver.
+        code (Computation): the declarations of the solver.
         instance (Mapping[str, Any]): values of the parameters and of the variables (the start),
             by name.
         options (OptimizeOptions): the options.
         mu0 (float): the initial barrier parameter.
-        add_eye_to_hessian (float): the initial multiples of the identity.
+        initial_regularization (float): the initial multiples of the identity.
 
     Returns:
         dict[str, np.ndarray]: the values, by the name of the variable.
@@ -734,12 +904,12 @@ def typical_inputs(
     copy("_init_dual_equalities")
     for name in ("_set_add_eye_u", "_set_add_eye_d", "_set_add_eye_eq"):
         if name in sets:
-            values[sets[name].name] = np.asarray(add_eye_to_hessian)
+            values[sets[name].name] = np.asarray(initial_regularization)
     return values
 
 
 def write_code(
-    code: CSparse,
+    code: Computation,
     backend: str,
     classname: str,
     folder: Path,
@@ -749,12 +919,12 @@ def write_code(
     inertia_desired: tuple[int, int] | list[int] | None = None,
     compiler: str | None = None,
     typical: dict[str, np.ndarray] | None = None,
-) -> None:
+) -> dict[str, Any]:
     """Generate the code of the computations into a folder, without loading it; on the C
     backend, with the solver loop in C (:mod:`pytenscalc.solvers.ipm_solver_c`), compiled.
 
     Args:
-        code (CSparse): the declarations.
+        code (Computation): the declarations.
         backend (str): a value format of the Python backend (``"python"``, ``"python-sparse"``,
             ``"python-scipy"``), ``"jax"``, ``"c"`` or ``"c-blocks"``.
         classname (str): name of the class (and of the files).
@@ -769,15 +939,28 @@ def write_code(
         typical (dict[str, np.ndarray] | None): on the backend ``c``, the values of the input
             variables at a typical instance (:func:`typical_inputs`), from which the pivot orders
             of the LU factorizations come; default random values.
+
+    Returns:
+        dict[str, Any]: the statistics of the code generation
+        (:mod:`~pytenscalc.codegen.core.statistics`): those of ``code.statistics``, and the
+        ``files``; on the C backend, those of :func:`~pytenscalc.codegen.backends.c.build_c`.
+        With a measured ``rewrite_objective``, also ``rewrite_choice``
+        (:func:`choose_rewrite_objective`).
     """
     folder.mkdir(parents=True, exist_ok=True)
+    choice = {}
+    if options.rewrite_objective in MEASURED_OBJECTIVES:
+        choice = {"rewrite_choice": choose_rewrite_objective(code, backend, options, typical)}
     if backend in VALUE_FORMATS or backend == "jax":
-        write_python(code, classname, folder / f"{classname}.py", _value_format(backend))
-        return
+        path = folder / f"{classname}.py"
+        write_python(code, classname, path, _value_format(backend))
+        files = file_statistics([path, path.with_suffix(".pkl")])
+        return {**code.statistics, "files": files, **choice}
     sizes = tuple(sizes)
     inertia = None if inertia_desired is None else tuple(inertia_desired)
-    loop, prototype = generate_ipm_loop(classname, variant, options, sizes, inertia)
-    build_c(
+    dual_matrices = any(d.name == "_get_min_dual_matrices" for d in code.gets)
+    loop, prototype = generate_ipm_loop(classname, variant, options, sizes, inertia, dual_matrices)
+    interface = build_c(
         code,
         classname,
         folder,
@@ -786,13 +969,56 @@ def write_code(
         extra_source=loop,
         extra_header=prototype,
         extra_flags=verbose_flags(classname, options),
-        max_operands_per_function=options.c_max_operands_per_function,
-        max_operands_for_o1=options.c_max_operands_for_o1,
-        min_instructions_for_loop=options.c_min_instructions_for_loop,
         blocks=backend == "c-blocks",
-        ldl_ordering=options.c_ldl_ordering,
         typical_inputs=typical,
+        options=options.c_options(),
     )
+    return {**interface["statistics"], **choice}
+
+
+def choose_rewrite_objective(
+    code: Computation,
+    backend: str,
+    options: OptimizeOptions,
+    typical: dict[str, np.ndarray] | None = None,
+) -> dict[str, Any]:
+    """Generate the code of a computation with each estimate the e-graph can minimize
+    (:data:`~pytenscalc.codegen.core.rewrites.OBJECTIVES`), and set ``code.rewrite_objective`` to
+    the one whose code is best by the measure of ``options.rewrite_objective``:
+    ``"smallest_memory"`` (memory slots on the C backends, entries of the graph on the Python
+    ones) or ``"shortest_code"`` (bytes of the source). Ties go to the first estimate
+    (``"operations"``).
+
+    Args:
+        code (Computation): the declarations; its ``rewrite_objective`` is set.
+        backend (str): the backend, as in :func:`write_code`.
+        options (OptimizeOptions): the options (the measure, and those of the C generators).
+        typical (dict[str, np.ndarray] | None): see :func:`write_code`.
+
+    Returns:
+        dict[str, Any]: ``measure`` (the option), ``candidates`` (for each estimate, its
+        ``memory`` and ``source_bytes``) and ``chosen``.
+    """
+    candidates: dict[str, dict[str, int]] = {}
+    for objective in OBJECTIVES:
+        code.rewrite_objective = objective
+        if backend in VALUE_FORMATS or backend == "jax":
+            source = generate_python(code, "Measure", _value_format(backend))
+            memory = int(code.statistics["graph"]["entries"])
+        else:
+            if backend == "c-blocks":
+                generated = generate_c_blocks(code, "measure", options=options.c_options())
+            else:
+                generated = generate_c(
+                    code, "measure", typical_inputs=typical, options=options.c_options()
+                )
+            source = generated.source
+            memory = int(generated.slot_count + generated.single_count)
+        candidates[objective] = {"memory": memory, "source_bytes": len(source.encode())}
+    key = "memory" if options.rewrite_objective == "smallest_memory" else "source_bytes"
+    chosen = min(OBJECTIVES, key=lambda objective: candidates[objective][key])
+    code.rewrite_objective = chosen
+    return {"measure": options.rewrite_objective, "candidates": candidates, "chosen": chosen}
 
 
 def load_code(

@@ -34,7 +34,7 @@ from pathlib import Path
 import numpy as np
 
 import pytenscalc as tc
-from pytenscalc.codegen import CSparse, compile_c
+from pytenscalc.codegen import Computation, compile_c
 from pytenscalc.solvers.cache import cache_entries, clear_cache
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -97,7 +97,7 @@ def check_computation(compiler: str, blocks: bool = False) -> str:
     M = tc.variable("M", 3, 3)
     y = tc.variable("y", 3)
     f = ((M @ y) ** 2).sum()
-    code = CSparse()
+    code = Computation()
     code.declare_set(M)
     code.declare_set(y)
     code.declare_get(f, "get_f")
@@ -148,7 +148,7 @@ def check_minmax(compiler: str) -> str:
         objective, [u], [d, w], [u > -2, u < 2], [d > -1, d < 1, w == u + d],
         outputs={"u": u, "d": d, "J": objective},
         options=tc.MinmaxOptions(
-            verbose_level=0, adjust_add_eye_to_hessian=True, scale_inequalities=False
+            verbose_level=0, regularization="inertia_refinement", scale_inequalities=False
         ),
         backend="c", classname="minmax", folder=FOLDER / "minmax",
     )  # fmt: skip

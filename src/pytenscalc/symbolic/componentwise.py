@@ -155,6 +155,14 @@ def _lngamma(x: np.ndarray) -> np.ndarray:
     return np.vectorize(lgamma, otypes=[float])(x)
 
 
+def _to_single(x: np.ndarray) -> np.ndarray:
+    return np.asarray(x).astype(np.float32)[()]
+
+
+def _to_double(x: np.ndarray) -> np.ndarray:
+    return np.asarray(x).astype(np.float64)[()]
+
+
 _BUILTINS: list[tuple[str, Callable[..., np.ndarray], str, Callable[..., Expression] | None]] = [
     ("exp", np.exp, "exp(%s)", lambda x: componentwise(x, "exp")),
     ("log", np.log, "log(%s)", lambda x: 1 / x),
@@ -174,43 +182,44 @@ _BUILTINS: list[tuple[str, Callable[..., np.ndarray], str, Callable[..., Express
         "datan",
         lambda x: 1 / (1 + x**2),
         "1/(1+%s*%s)",
-        lambda x: -2 * x * componentwise(componentwise(x, "datan"), "sqr"),
+        lambda x: -2 * x * componentwise(componentwise(x, "datan"), "square"),
     ),
     (
         "ddatan",
         lambda x: -2 * x / (1 + x**2) ** 2,
         "-2*%s/((1+%s*%s)*(1+%s*%s))",
         lambda x: (
-            (6 * componentwise(x, "sqr") - 2) * componentwise(componentwise(x, "datan"), "cube")
+            (6 * componentwise(x, "square") - 2) * componentwise(componentwise(x, "datan"), "cube")
         ),
     ),
-    ("sqr", lambda x: x**2, "%s*%s", lambda x: 2 * x),
-    ("cube", lambda x: x**3, "%s*%s*%s", lambda x: 3 * componentwise(x, "sqr")),
+    ("square", lambda x: x**2, "%s*%s", lambda x: 2 * x),
+    ("cube", lambda x: x**3, "%s*%s*%s", lambda x: 3 * componentwise(x, "square")),
     ("sqrt", np.sqrt, "sqrt(%s)", lambda x: 0.5 / componentwise(x, "sqrt")),
     ("round", np.round, "round(%s)", _zero_derivative),
     ("ceil", np.ceil, "ceil(%s)", _zero_derivative),
     ("floor", np.floor, "floor(%s)", _zero_derivative),
     ("abs", np.abs, "fabs(%s)", lambda x: componentwise(x, "sign")),
-    ("sign", np.sign, "(%s>0)?1:((%s<0)?-1:0)", _zero_derivative),
-    ("heaviside", _heaviside, "(%s>0)?1:((%s<0)?0:.5)", _zero_derivative),
-    ("relu", lambda x: np.maximum(x, 0), "(%s>0)?%s:0", lambda x: componentwise(x, "heaviside")),
+    ("sign", np.sign, "(%s>0)?1:((%s<0)?-1:%s)", _zero_derivative),
+    # 0 at NaN in C, on purpose: the solvers count pivots with it, and a NaN pivot counts as missing
+    ("heaviside", _heaviside, ".5*((%s>0)+(%s>=0))", _zero_derivative),
+    ("relu", lambda x: np.maximum(x, 0), "(%s<=0)?0:%s", lambda x: componentwise(x, "heaviside")),
     (
-        "srelu",
+        "softplus",
         lambda x: np.logaddexp(0, x),
         "log(1+exp(%s))",
-        lambda x: componentwise(x, "sheaviside"),
+        lambda x: componentwise(x, "sigmoid"),
     ),
     (
-        "sheaviside",
+        "sigmoid",
         lambda x: 1 / (1 + np.exp(-x)),
         "1/(1+exp(-%s))",
-        lambda x: componentwise(x, "dsheaviside"),
+        lambda x: componentwise(x, "dsigmoid"),
     ),
     (
-        "dsheaviside",
+        "dsigmoid",
         lambda x: 1 / (2 + np.exp(x) + np.exp(-x)),
         "1/(2+exp(%s)+exp(-%s))",
-        lambda x: componentwise(x, "dsheaviside") * (1 - 2 * componentwise(x, "sheaviside")),
+        lambda x: componentwise(x, "dsigmoid") * (1 - 2 * componentwise(x, "sigmoid")),
     ),
     (
         "normpdf",
@@ -219,6 +228,9 @@ _BUILTINS: list[tuple[str, Callable[..., np.ndarray], str, Callable[..., Express
         lambda x: -x * componentwise(x, "normpdf"),
     ),
     ("lngamma", _lngamma, "lgamma(%s)", None),
+    # conversions between precisions: the values computed from single ones are single
+    ("single", _to_single, "(float)%s", lambda x: ones(x.shape)),
+    ("double", _to_double, "(double)%s", lambda x: ones(x.shape)),
 ]
 
 
@@ -253,11 +265,13 @@ _JAX_BUILTINS: dict[str, Callable[..., Any]] = {
     "sign": lambda x: _jnp().sign(x),
     "heaviside": lambda x: _jnp().heaviside(x, 0.5),
     "relu": lambda x: _jnp().maximum(x, 0),
-    "srelu": lambda x: _jnp().logaddexp(0, x),
-    "sheaviside": lambda x: 1 / (1 + _jnp().exp(-x)),
-    "dsheaviside": lambda x: 1 / (2 + _jnp().exp(x) + _jnp().exp(-x)),
+    "softplus": lambda x: _jnp().logaddexp(0, x),
+    "sigmoid": lambda x: 1 / (1 + _jnp().exp(-x)),
+    "dsigmoid": lambda x: 1 / (2 + _jnp().exp(x) + _jnp().exp(-x)),
     "normpdf": lambda x: _jnp().exp(-(x**2) / 2) / math.sqrt(2 * math.pi),
     "lngamma": _gammaln,
+    "single": lambda x: _jnp().asarray(x, dtype="float32"),
+    "double": lambda x: _jnp().asarray(x, dtype="float64"),
 }
 
 for _name, _numpy_function, _template, _derivative in _BUILTINS:
@@ -267,7 +281,7 @@ for _name, _numpy_function, _template, _derivative in _BUILTINS:
         _c(_template),
         _derivative,
         bool(_with_errors_ignored(_numpy_function)(np.zeros(())) == 0),
-        # the others (datan, ddatan, sqr, cube) are arithmetic, so their numpy version works
+        # the others (datan, ddatan, square, cube) are arithmetic, so their numpy version works
         _JAX_BUILTINS.get(_name, _numpy_function),
     )
 
@@ -296,7 +310,7 @@ sin = _make_function("sin")
 cos = _make_function("cos")
 tan = _make_function("tan")
 atan = _make_function("atan")
-sqr = _make_function("sqr")
+square = _make_function("square")
 cube = _make_function("cube")
 sqrt = _make_function("sqrt")
 round = _make_function("round")
@@ -306,7 +320,38 @@ abs = _make_function("abs")
 sign = _make_function("sign")
 heaviside = _make_function("heaviside")
 relu = _make_function("relu")
-srelu = _make_function("srelu")
-sheaviside = _make_function("sheaviside")
+softplus = _make_function("softplus")
+sigmoid = _make_function("sigmoid")
 normpdf = _make_function("normpdf")
 lngamma = _make_function("lngamma")
+
+
+def single(x: Any) -> Expression:
+    """The tensor rounded to single precision (float32), as the start of a part of a computation in
+    single precision.
+
+    An operation whose tensors are all single (constants aside) is computed in single precision;
+    one with a double operand, in double. So ``tc.double(tc.solve(tc.ldl(tc.single(A)),
+    tc.single(b)))`` factors ``A`` and solves in single, whatever computes ``A`` and ``b``. The sets
+    and gets stay in double. The derivative of the conversion is 1.
+
+    Args:
+        x (Any): the tensor.
+
+    Returns:
+        Expression: tensor with the shape of ``x``.
+    """
+    return componentwise(x, "single")
+
+
+def double(x: Any) -> Expression:
+    """The tensor in double precision: ends a part of a computation in single precision
+    (:func:`single`).
+
+    Args:
+        x (Any): the tensor.
+
+    Returns:
+        Expression: tensor with the shape of ``x``.
+    """
+    return componentwise(x, "double")

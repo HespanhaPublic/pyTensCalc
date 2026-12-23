@@ -92,7 +92,7 @@ def main() -> None:
     b = tc.variable("b", N)
     x = tc.variable("x", n)
     y = A @ x - b
-    J = tc.norm2(y) / N
+    J = tc.sum_squares(y) / N
 
     stream = np.random.RandomState(5489)  # MATLAB's RandStream('mt19937ar','Seed',0)
     this_A = matlab_rand(stream, N, n)  # shape: (N, n)
@@ -129,8 +129,8 @@ def main() -> None:
     result = results[-1]
     outputs = solver.get_outputs()
     Ju_star, xu_star = outputs["J"], outputs["x"]
-    print(f"status = {result.status}, iterations = {result.iterations}, cost = {Ju_star:g}")
-    assert result.status == tc.Status.SUCCESS
+    print(f"{result.reason.name}, iterations = {result.iterations}, cost = {Ju_star:g}")
+    assert result.success
     np.testing.assert_allclose(xu_star, xm, atol=1e-6)
 
     # unconstrained minimization with a slack variable
@@ -156,8 +156,8 @@ def main() -> None:
     result = results[-1]
     outputs = solver.get_outputs()
     Ju_star, xu_star = outputs["J"], outputs["x"]
-    print(f"status = {result.status}, iterations = {result.iterations}, J = {Ju_star:g}")
-    assert result.status == tc.Status.SUCCESS
+    print(f"{result.reason.name}, iterations = {result.iterations}, J = {Ju_star:g}")
+    assert result.success
     assert abs(Ju_star - least_squares_cost) < 1e-4
 
     # constrained minimization: 0 <= x <= 0.05
@@ -181,8 +181,8 @@ def main() -> None:
     result = results[-1]
     outputs = solver.get_outputs()
     Jc_star, xc_star = outputs["J"], outputs["x"]
-    print(f"status = {result.status}, iterations = {result.iterations}, cost = {Jc_star:g}")
-    assert result.status == tc.Status.SUCCESS
+    print(f"{result.reason.name}, iterations = {result.iterations}, cost = {Jc_star:g}")
+    assert result.success
 
     # constrained minimization with SciPy (in place of MATLAB's quadprog)
     print("\nConstrained minimization using scipy.optimize.lsq_linear (quadprog)")

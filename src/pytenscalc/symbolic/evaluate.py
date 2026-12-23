@@ -27,6 +27,25 @@ from .node import Expression, ExpressionKey
 _LETTERS = string.ascii_letters
 
 
+def real_type(*values: Any) -> np.dtype:
+    """The floating type of the result of an operation on some values: that of their floating
+    arrays (float32 when all are float32, the values of the solvers in single precision), else
+    float64.
+
+    Args:
+        *values (Any): the values (arrays, sparse arrays, numbers or other objects).
+
+    Returns:
+        np.dtype: the type.
+    """
+    types = [
+        value.dtype
+        for value in values
+        if isinstance(getattr(value, "dtype", None), np.dtype) and value.dtype.kind == "f"
+    ]
+    return np.result_type(*types) if types else np.dtype(np.float64)
+
+
 @dataclass
 class Factorization:
     """Numeric value of an ``ldl``/``lu``/``lu_sym``/``chol`` node: the factorized matrix.
@@ -56,8 +75,8 @@ def _ldl(matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         tuple[np.ndarray, np.ndarray]: unit lower-triangular ``L`` and diagonal ``d``.
     """
     n = matrix.shape[0]
-    lower = np.eye(n)  # shape: (n, n)
-    diagonal = np.zeros(n)  # shape: (n,)
+    lower = np.eye(n, dtype=real_type(matrix))  # shape: (n, n)
+    diagonal = np.zeros(n, dtype=real_type(matrix))  # shape: (n,)
     # left-looking: column j from the columns before it, one matrix-vector product per column
     for j in range(n):
         row_times_d = lower[j, :j] * diagonal[:j]  # shape: (j,)
@@ -78,7 +97,7 @@ def _lu(matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """
     import scipy.linalg
 
-    permutation, lower, upper = scipy.linalg.lu(np.asarray(matrix, dtype=float))
+    permutation, lower, upper = scipy.linalg.lu(np.asarray(matrix, dtype=real_type(matrix)))
     return permutation @ lower, upper
 
 
@@ -178,21 +197,22 @@ def _evaluate_node(node: Expression, args: list[Any], values: dict[str, np.ndarr
             product = array
         return product.reshape(shape)
     if kind == "plus":
-        return sum(sign * arg for sign, arg in zip(node.op_parameters, args)) + np.zeros(shape)
+        total = sum(sign * arg for sign, arg in zip(node.op_parameters, args))
+        return total + np.zeros(shape, dtype=real_type(*args))
     if kind == "subsref":
         return args[0][np.ix_(*[expand_index(s) for s in node.parameters])]
     if kind == "reshape":
         return args[0].reshape(shape)
     if kind == "vec2tensor":
         axis, new_dims, subscripts = node.parameters
-        result = np.zeros(shape)
+        result = np.zeros(shape, dtype=real_type(args[0]))
         subs = expand_subscripts(subscripts, len(new_dims))
         index = (slice(None),) * axis + tuple(subs.T)
         result[index] = args[0]
         return result
     if kind == "cat":
         return np.concatenate(args, axis=node.parameters)
-    if kind == "full":
+    if kind == "as_dense":
         return args[0]
     if kind == "ctranspose":
         return args[0].T
@@ -201,25 +221,26 @@ def _evaluate_node(node: Expression, args: list[Any], values: dict[str, np.ndarr
         return function(name).numpy_function(args[0], *parameters)
     if kind == "rdivide":
         with np.errstate(divide="ignore", invalid="ignore"):
-            return args[0] / args[1] + np.zeros(shape)
+            return args[0] / args[1] + np.zeros(shape, dtype=real_type(*args))
     if kind == "mrdivide":
         return np.linalg.solve(args[1].T, args[0].reshape(args[0].shape[0], -1)).reshape(shape)
-    if kind in ("norm2",):
+    if kind in ("sum_squares",):
         return np.sum(args[0] ** 2)
     if kind == "norminf":
-        return np.max(np.abs(args[0])) if args[0].size else np.zeros(())
+        return np.max(np.abs(args[0])) if args[0].size else np.zeros((), real_type(args[0]))
     if kind in ("min", "max", "all", "any"):
         reducer = {"min": np.min, "max": np.max, "all": np.all, "any": np.any}[kind]
-        return np.asarray(reducer(args[0], axis=tuple(node.parameters)), dtype=float)
+        reduced = reducer(args[0], axis=tuple(node.parameters))
+        return np.asarray(reduced, dtype=real_type(args[0]))
     if kind == "min2":
         return np.minimum(args[0], args[1])
     if kind == "max2":
         return np.maximum(args[0], args[1])
-    if kind == "clp":
+    if kind == "largest_step":
         x, dx = args
         negative = dx < 0
         if not np.any(negative):
-            return np.array(np.finfo(float).max)
+            return np.array(np.finfo(real_type(x, dx)).max)
         return np.array(np.min(-x[negative] / dx[negative]))
     if kind in ("iszero", "ispositive", "ispositivedefinite"):
         return args[0]
@@ -228,7 +249,7 @@ def _evaluate_node(node: Expression, args: list[Any], values: dict[str, np.ndarr
         return Factorization(kind, matrix)
     if kind in ("lu", "chol"):
         return Factorization(kind, args[0])
-    if kind == "mldivide":
+    if kind == "solve":
         a, b = args
         factorization = a if isinstance(a, Factorization) else Factorization("lu", a)
         return factorization.solve(b)

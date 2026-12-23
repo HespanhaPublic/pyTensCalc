@@ -42,7 +42,7 @@ x0 = 0.02 * RNG.random(n)
 A = tc.variable("A", N, n)
 b = tc.variable("b", N)
 x = tc.variable("x", n)
-J = tc.norm2(A @ x - b) / N
+J = tc.sum_squares(A @ x - b) / N
 
 
 def _solver(backend: str, tmp_path, name: str, **kwargs) -> object:
@@ -67,7 +67,7 @@ def test_sls_unconstrained(backend, tmp_path):
     solver.set_b(b0)
     solver.set_x(x0)
     result = solver.solve(max_iter=30)
-    assert result.status == 0
+    assert result.success
     outputs = solver.get_outputs()
     np.testing.assert_allclose(outputs["x"], _least_squares(), atol=1e-7)
     # solving again restarts from the same initial values
@@ -75,7 +75,7 @@ def test_sls_unconstrained(backend, tmp_path):
     assert again.iterations == result.iterations
     # set several values at once
     solver.set(A=2 * A0, b=2 * b0, x=x0)
-    assert solver.solve(max_iter=30).status == tc.Status.SUCCESS
+    assert solver.solve(max_iter=30).success
     np.testing.assert_allclose(solver.get_outputs()["x"], _least_squares(), atol=1e-7)
     with pytest.raises(TypeError, match="'y' is not a parameter or variable"):
         solver.set(y=x0)
@@ -95,14 +95,14 @@ def test_sls_slack_variable(backend, tmp_path):
     solver.set_x(x0)
     solver.set_v(np.linalg.norm(A0 @ x0 - b0) ** 2 / N + 1)
     result = solver.solve(max_iter=30)
-    assert result.status == 0
+    assert result.success
     np.testing.assert_allclose(solver.get_outputs()["x"], _least_squares(), atol=1e-5)
 
 
-@pytest.mark.parametrize("skip_affine", [True, False])
+@pytest.mark.parametrize("affine_step", [False, True])
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_sls_box_constraints(backend, skip_affine, tmp_path):
-    if backend == "jax" and not skip_affine:
+def test_sls_box_constraints(backend, affine_step, tmp_path):
+    if backend == "jax" and affine_step:
         pytest.skip("the JAX loop has no affine step")
     lambda1 = tc.variable("lambda1_", n)
     lambda2 = tc.variable("lambda2_", n)
@@ -111,14 +111,14 @@ def test_sls_box_constraints(backend, skip_affine, tmp_path):
         parameters=[A, b], outputs={"J": J, "x": x, "lambda1": lambda1, "lambda2": lambda2,
         "gradient": tc.gradient(J, x)},
         options=tc.OptimizeOptions(
-            verbose_level=0, scale_inequalities=False, skip_affine=skip_affine
+            verbose_level=0, scale_inequalities=False, affine_step=affine_step
         ),
     )  # fmt: skip
     solver.set_A(A0)
     solver.set_b(b0)
     solver.set_x(x0)
     result = solver.solve(max_iter=30)
-    assert result.status == 0
+    assert result.success
     outputs = solver.get_outputs()
     reference = scipy.optimize.lsq_linear(A0, b0, bounds=(0, 0.05), tol=1e-12)
     np.testing.assert_allclose(outputs["x"], reference.x, atol=1e-4)
@@ -158,7 +158,7 @@ def test_slseq_equality_constraints(backend, tmp_path):
     solver.set_d(d0)
     solver.set_x(x0)
     result = solver.solve(max_iter=100)
-    assert result.status == 0
+    assert result.success
     outputs = solver.get_outputs()
     solution, duals = _equality_constrained()
     np.testing.assert_allclose(outputs["x"], solution, atol=1e-5)
@@ -168,13 +168,13 @@ def test_slseq_equality_constraints(backend, tmp_path):
 
 
 y = tc.variable("y")
-# name -> (objective, variables, constraints, check_inertia, expected status)
+# name -> (objective, variables, constraints, check_inertia, expected reason)
 INERTIA_CASES = {
-    "maximum": (y**4 / 4 - y**2 / 2, [y], [], True, tc.Status.WRONG_INERTIA),
-    "maximum, unchecked": (y**4 / 4 - y**2 / 2, [y], [], False, tc.Status.SUCCESS),
-    "minimum": (y**4 / 4 + y**2 / 2, [y], [], True, tc.Status.SUCCESS),
-    "box": (J, [x], [x >= 0, x <= 0.05], True, tc.Status.SUCCESS),
-    "equality": (J, [x], [C @ x == d], True, tc.Status.SUCCESS),
+    "maximum": (y**4 / 4 - y**2 / 2, [y], [], True, tc.ExitReason.WRONG_INERTIA),
+    "maximum, unchecked": (y**4 / 4 - y**2 / 2, [y], [], False, tc.ExitReason.SUCCESS),
+    "minimum": (y**4 / 4 + y**2 / 2, [y], [], True, tc.ExitReason.SUCCESS),
+    "box": (J, [x], [x >= 0, x <= 0.05], True, tc.ExitReason.SUCCESS),
+    "equality": (J, [x], [C @ x == d], True, tc.ExitReason.SUCCESS),
 }
 
 
@@ -185,7 +185,7 @@ def test_check_inertia(backend, case, tmp_path):
     the check, the local maximum of ``y^4/4 - y^2/2`` is ``WRONG_INERTIA`` and the minimum of
     ``y^4/4 + y^2/2`` a success, without it both are a success (TensCalc). The convex least
     squares with bounds or equalities pass the check (not in TensCalc)."""
-    objective, variables, constraints, check, status = INERTIA_CASES[case]
+    objective, variables, constraints, check, reason = INERTIA_CASES[case]
     solver = _solver(
         backend, tmp_path, f"inertia_{case.replace(', ', '_')}", objective=objective,
         variables=variables, constraints=constraints, parameters=[A, b, C, d],
@@ -196,26 +196,45 @@ def test_check_inertia(backend, case, tmp_path):
         solver.set_y(0.0)
     else:
         solver.set_x(x0)
-    assert solver.solve(max_iter=100).status == status
+    assert solver.solve(max_iter=100).reason == reason
 
 
-@pytest.mark.parametrize("skip_affine", [True, False])
+@pytest.mark.filterwarnings("ignore::pytenscalc.StructureWarning")
+@pytest.mark.parametrize("regularization", ["inertia_refinement", "curvature"])
+@pytest.mark.parametrize("curvature", [-0.1, 0.1])
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_simplex_projection(backend, skip_affine, tmp_path):
+def test_check_inertia_large_pivot(backend, curvature, regularization, tmp_path):
+    """The equality on a variable without curvature gives a pivot of 1 / (the multiple of the
+    identity) = 1e9, next to which the negative curvature of ``v[1]`` must not count as 0. The start is
+    stationary, so the check reads the matrix before the rule has chosen a multiple."""
+    v = tc.variable("v", 3)
+    solver = _solver(
+        backend, tmp_path, "inertia_large_pivot", objective=v[0] ** 2 + curvature * v[1] ** 2,
+        variables=[v], constraints=[v[0] + v[2] == 0],
+        options=tc.OptimizeOptions(verbose_level=0, regularization=regularization),
+    )  # fmt: skip
+    solver.set_v(np.zeros(3))
+    expected = tc.ExitReason.SUCCESS if curvature > 0 else tc.ExitReason.WRONG_INERTIA
+    assert solver.solve(max_iter=100).reason == expected
+
+
+@pytest.mark.parametrize("affine_step", [False, True])
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_simplex_projection(backend, affine_step, tmp_path):
     """Equalities and inequalities: Euclidean projection onto the probability simplex."""
-    if backend == "jax" and not skip_affine:
+    if backend == "jax" and affine_step:
         pytest.skip("the JAX loop has no affine step")
     c = tc.variable("c", n)
     c0 = np.array([0.9, -0.3, 0.4, 0.1, 1.2, -1.0, 0.0, 0.3])
     solver = _solver(
-        backend, tmp_path, "simplex", objective=tc.norm2(x - c), variables=[x],
+        backend, tmp_path, "simplex", objective=tc.sum_squares(x - c), variables=[x],
         constraints=[tc.sum(x) == 1, x >= 0], parameters=[c], outputs={"x": x},
-        options=tc.OptimizeOptions(verbose_level=0, skip_affine=skip_affine),
+        options=tc.OptimizeOptions(verbose_level=0, affine_step=affine_step),
     )  # fmt: skip
     solver.set_c(c0)
     solver.set_x(np.full(n, 1 / n))
     result = solver.solve()
-    assert result.status == 0
+    assert result.success
     # closed form: x = max(c - t, 0) with sum(x) = 1
     t = scipy.optimize.brentq(lambda t: np.maximum(c0 - t, 0).sum() - 1, -10, 10)
     np.testing.assert_allclose(solver.get_outputs()["x"], np.maximum(c0 - t, 0), atol=1e-4)
@@ -226,7 +245,7 @@ def test_start_on_boundary(backend, tmp_path):
     """A start on an inequality's boundary, or outside it, returns VIOLATED_CONSTRAINTS at once."""
     c = tc.variable("c", n)
     solver = _solver(
-        backend, tmp_path, "boundary", objective=tc.norm2(x - c), variables=[x],
+        backend, tmp_path, "boundary", objective=tc.sum_squares(x - c), variables=[x],
         constraints=[tc.sum(x) == 1, x >= 0], parameters=[c], outputs={"x": x},
     )  # fmt: skip
     solver.set_c(np.zeros(n))
@@ -234,7 +253,7 @@ def test_start_on_boundary(backend, tmp_path):
         solver.set_x(start)
         with np.errstate(all="raise"):
             result = solver.solve()
-        assert result.status == tc.Status.VIOLATED_CONSTRAINTS
+        assert result.reason == tc.ExitReason.VIOLATED_INEQUALITIES
         assert result.iterations == 0
 
 
@@ -247,7 +266,7 @@ def test_mls_matrix_variable(backend, tmp_path):
     Am = tc.variable("A", rows, columns)
     Bm = tc.variable("B", rows, outputs_count)
     X = tc.variable("X", columns, outputs_count)
-    cost = tc.norm2(Am @ X - Bm) / rows
+    cost = tc.sum_squares(Am @ X - Bm) / rows
     solver = _solver(
         backend, tmp_path, "mls", objective=cost, variables=[X], constraints=[X >= 0, X <= 0.05],
         parameters=[Am, Bm], outputs={"X": X},
@@ -256,7 +275,7 @@ def test_mls_matrix_variable(backend, tmp_path):
     solver.set_B(B1)
     solver.set_X(X0)
     result = solver.solve(max_iter=100)
-    assert result.status == 0
+    assert result.success
     reference = np.stack(
         [
             scipy.optimize.lsq_linear(A1, B1[:, j], bounds=(0, 0.05), tol=1e-12).x
@@ -267,7 +286,7 @@ def test_mls_matrix_variable(backend, tmp_path):
     np.testing.assert_allclose(solver.get_outputs()["X"], reference, atol=1e-4)
 
 
-def test_solver_outputs_and_status(tmp_path):
+def test_solver_outputs_and_result(tmp_path):
     hess = tc.variable("Hess_", n + 2 * n, n + 2 * n)
     solver = _solver(
         "python", tmp_path, "outputs", objective=J, variables=[x],
@@ -279,8 +298,10 @@ def test_solver_outputs_and_status(tmp_path):
     solver.set_x(x0)
     result = solver.solve(max_iter=2)
     # gap and barrier parameter still too large
-    assert result.status == tc.Status.MAX_ITERATIONS | tc.Status.LARGE_GAP | tc.Status.LARGE_BARRIER
-    assert result.status == 8 | 64 | 128
+    assert result.reason == tc.ExitReason.MAX_ITERATIONS and not result.success
+    assert result.unmet == ("gap",) and result.gap > result.gap_tolerance
+    assert result.equalities is None and result.regularization_max is None
+    assert "gap" in result.message
     assert result.iterations == 2
     outputs = solver.get_outputs()
     np.testing.assert_allclose(outputs["Hess"], outputs["Hess"].T, atol=1e-12)
@@ -293,27 +314,29 @@ def test_optimize_errors():
     with pytest.raises(ValueError, match="scalar"):
         tc.optimize(A @ x, [x], parameters=[A])
     with pytest.raises(ValueError, match="reserved"):
-        tc.optimize(tc.norm2(tc.variable("y_", 2)), [tc.variable("y_", 2)])
+        tc.optimize(tc.sum_squares(tc.variable("y_", 2)), [tc.variable("y_", 2)])
     with pytest.raises(ValueError, match="neither set nor a solver placeholder"):
         tc.optimize(J, [x], parameters=[A, b], outputs={"z": tc.variable("zz_", 2)})
     with pytest.raises(ValueError, match="shape"):
         tc.optimize(J, [x], parameters=[A, b], outputs={"H": tc.variable("Hess_", 2, 2)})
     with pytest.raises(NotImplementedError):
-        tc.OptimizeOptions(smaller_newton_matrix=True)
+        tc.OptimizeOptions(factorization="lu")
+    with pytest.raises(ValueError, match="factorization must be one of"):
+        tc.MinmaxOptions(factorization="normal_equations")
 
 
-@pytest.mark.parametrize("use_inertia", [False, True])
+@pytest.mark.parametrize("regularization", ["curvature", "inertia"])
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_rosenbrock_nonconvex(backend, use_inertia, tmp_path):
+def test_rosenbrock_nonconvex(backend, regularization, tmp_path):
     z = tc.variable("z", 2)
     cost = (1 - z[0]) ** 2 + 100 * (z[1] - z[0] ** 2) ** 2
     solver = _solver(
         backend, tmp_path, "rosenbrock", objective=cost, variables=[z], outputs={"z": z},
-        options=tc.OptimizeOptions(verbose_level=0, use_inertia=use_inertia),
+        options=tc.OptimizeOptions(verbose_level=0, regularization=regularization),
     )  # fmt: skip
     solver.set_z([-1.2, 1.0])
     result = solver.solve()
-    assert result.status == 0
+    assert result.success
     np.testing.assert_allclose(solver.get_outputs()["z"], [1.0, 1.0], atol=1e-4)
 
 
@@ -328,7 +351,7 @@ def test_scaling_is_transparent(backend, tmp_path):
     m = 3
     c = tc.variable("c", m)
     x = tc.variable("x", m)
-    J = tc.norm2(x - c)
+    J = tc.sum_squares(x - c)
     weights = np.array([1.0, 2.0, 0.0])
     placeholders = {
         "lambda1": tc.variable("lambda1_", m),
@@ -349,8 +372,8 @@ def test_scaling_is_transparent(backend, tmp_path):
                 verbose_level=0,
                 scale_cost=scale_cost,
                 scale_inequalities=scale_inequalities,
-                grad_tolerance=1e-10,
-                desired_duality_gap=1e-10,
+                gradient_tolerance=1e-10,
+                gap_tolerance=1e-10,
             )
             name = f"scaling_{len(results)}"
             solver = _solver(
@@ -361,7 +384,7 @@ def test_scaling_is_transparent(backend, tmp_path):
             solver.set_c(c0)
             solver.set_x(np.array([0.2, 0.2, 0.6]))  # strictly inside the inequalities
             result = solver.solve(max_iter=100)
-            assert result.status == 0, (scale_cost, scale_inequalities)
+            assert result.success, (scale_cost, scale_inequalities)
             outputs = solver.get_outputs()
             x1, lambda1, lambda2, nu1 = (outputs[k] for k in ("x", "lambda1", "lambda2", "nu1"))
             # the outputs of each solve are consistent with the problem as written
@@ -391,3 +414,72 @@ def test_scaling_is_transparent(backend, tmp_path):
         np.testing.assert_allclose(outputs["x"], expected["x"], atol=1e-7)
         for key in ("J", "lambda1", "lambda2", "nu1", "F", "G", "lambda", "nu"):
             np.testing.assert_allclose(outputs[key], expected[key], atol=1e-6, err_msg=key)
+
+
+def _logarithmic_constraint(backend: str, **options):
+    """``min x`` subject to ``log(x) >= -1``: the solution is ``exp(-1)``, and the constraint is
+    NaN for ``x < 0``."""
+    z = tc.variable("z")
+    return tc.optimize(
+        objective=z, variables=[z], constraints=[tc.log(z) >= -1], outputs={"z": z},
+        options=tc.OptimizeOptions(verbose_level=0, **options), backend=backend,
+        classname="LogarithmicConstraint", cache=False,
+    )  # fmt: skip
+
+
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+@pytest.mark.parametrize("same_step", [True, False])
+@pytest.mark.parametrize("affine_step", [False, True])
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "python",
+        pytest.param(
+            "c", marks=pytest.mark.skipif(shutil.which("cc") is None, reason="needs a C compiler")
+        ),
+    ],
+)
+def test_nan_in_the_line_search_shortens_the_step(
+    backend: str, affine_step: bool, same_step: bool
+) -> None:
+    """A trial point where an inequality is NaN counts as outside (it stopped the solver)."""
+    solver = _logarithmic_constraint(backend, affine_step=affine_step, same_step=same_step)()
+    solver.set_z(5.0)
+    assert solver.solve(max_iter=100).success
+    np.testing.assert_allclose(solver.get_outputs()["z"], np.exp(-1), atol=1e-4)
+
+
+def test_nan_at_the_smallest_step_stops_the_solver() -> None:
+    """NaN at every trial point, as from a NaN direction, still stops the solver."""
+
+    class AlwaysNaN(_logarithmic_constraint("python")):
+        def _get_min_inequality(self) -> float:
+            return np.nan
+
+    solver = AlwaysNaN()
+    solver.set_z(1.0)
+    result = solver.solve(max_iter=100)
+    assert result.reason == tc.ExitReason.NAN
+    assert result.iterations == 0
+
+
+def test_values_never_set_are_named() -> None:
+    x = tc.variable("x", 2)
+    a = tc.variable("a", 2)
+    b = tc.variable("b", nonneg=True)
+    solver = tc.optimize(
+        tc.sum_squares(x - a),
+        [x],
+        [x >= b],
+        parameters=[a, b],
+        classname="NeverSet",
+        backend="python",
+    )()
+    solver.set_a(np.ones(2))
+    with pytest.raises(ValueError, match=r"no value was set for x, b: .*set\(x=\.\.\., b=\.\.\.\)"):
+        solver.solve()
+    solver.set(x=np.full(2, 3.0), b=0.5)
+    assert solver.solve().success
+    other = type(solver)()  # another instance has values of its own
+    with pytest.raises(ValueError, match="no value was set for x, a, b"):
+        other.solve()

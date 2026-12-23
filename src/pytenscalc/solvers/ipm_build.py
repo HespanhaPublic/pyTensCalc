@@ -7,12 +7,12 @@ Newton system, with the Lagrangian ``L = f - lambda'F + nu'G``, is (``tenscalc/d
     [ G_u           -aE I       0                 ] [dNu    ] = [ -G               ]
     [ -diag(lambda) F_u  0     -diag(F lambda)    ] [dLambda]   [ lambda F - mu    ]
 
-where ``aU`` and ``aE`` are the small constants of ``add_eye_to_hessian``. The update of ``lambda``
-is multiplicative: ``lambda (1 + alpha dLambda)``. With ``skip_affine=False``, an affine direction
+where ``aU`` and ``aE`` are the small constants of ``initial_regularization``. The update of ``lambda``
+is multiplicative: ``lambda (1 + alpha dLambda)``. With ``affine_step=True``, an affine direction
 (the same system with ``mu = 0``) comes first: the solver loop sets ``mu`` from the gap it would
 reach, and the right-hand side of the combined direction adds Mehrotra's correction
 ``(F_u dU_a) lambda dLambda_a`` to the last block (``ipmPD_CS.m``). :func:`declare_ipm` declares, in a
-:class:`~pytenscalc.codegen.core.csparse.CSparse`, the sets, gets and copies that the solver loop
+:class:`~pytenscalc.codegen.core.computation.Computation`, the sets, gets and copies that the solver loop
 (:mod:`pytenscalc.solvers.ipm_solver`) calls. Their names start with ``_`` and follow TensCalc's
 (``setMu__`` is ``_set_mu``).
 
@@ -30,74 +30,100 @@ of ``M`` in ``u_i``) and the first block of the right-hand side gets
 ``mu tr(inv(M) M_i) - tr(Lambda M_i)``. The duality gap adds ``tr(Lambda M)``. No closed form gives
 the largest step that keeps ``M`` and ``Lambda`` positive definite: the line search halves the step
 until the smallest pivot of their LDL factorizations, part of the smallest inequality, is positive
-(the duals take the primal step, ``coupled_alphas=True``). The solver loop counts an ``n`` by
-``n`` matrix inequality as ``n`` inequalities.
+(the duals take the primal step with ``same_step=True``; with ``False``, the loop halves their
+own step until the pivots of ``Lambda`` are positive, ``_get_min_dual_matrices``). The solver loop
+counts an ``n`` by ``n`` matrix inequality as ``n`` inequalities. With ``affine_step=True``, the
+affine direction is the HKM direction with ``mu = 0`` (``dLambda_a = -Lambda - sym(inv(M) dM_a
+Lambda)``), the gap
+after the affine step adds ``tr(M Lambda)`` at the new point, and Mehrotra's correction
+``C = sym(inv(M) dM_a dLambda_a)`` enters the first block of the right-hand side as
+``-tr(C M_i)`` and the step of ``Lambda`` as ``-C``.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
-from ..codegen.core.csparse import CSparse
-from ..symbolic.arithmetic import clp, norminf, tensor_min, tensor_sum
+from ..codegen.core.computation import Computation
+from ..symbolic.arithmetic import largest_step, maximum, minimum, norminf, tensor_min, tensor_sum
 from ..symbolic.componentwise import abs as tc_abs
-from ..symbolic.componentwise import heaviside
+from ..symbolic.componentwise import double, heaviside, single
 from ..symbolic.constructors import constant, eye, ones, variable, zeros
 from ..symbolic.gradient import gradient
-from ..symbolic.linalg import ldl, ldl_d, ldl_l, mldivide
+from ..symbolic.linalg import ldl, ldl_d, ldl_l, solve
 from ..symbolic.node import Expression
 from ..symbolic.shaping import concatenate, diag, repmat, reshape
 from ..symbolic.substitute import substitute
 from ..symbolic.tprod import tprod
-from .options import OptimizeOptions
+from .options import TINY, OptimizeOptions
 
-INERTIA_TOLERANCE = 1e-9  # pivots within this times the largest are neither positive nor negative
+# pivots within this times the largest entry of the matrix are neither positive nor negative
+# (wrong_inertia)
+INERTIA_TOLERANCE = 1e-9
+LARGEST_PIVOT = 1e30  # check_inertia takes larger pivots, or NaN, as a factorization that failed
 NO_STEP_LIMIT = 1e10  # largest step along the direction when no scalar inequality limits it
 
 
-def wrong_inertia(diagonal: Expression, positive_max: int, negative_max: int) -> Expression:
+def wrong_inertia(
+    diagonal: Expression,
+    blocks: list[Expression],
+    positive_max: int,
+    negative_max: int,
+    tolerance: float = INERTIA_TOLERANCE,
+) -> Expression:
     """Whether an LDL factorization's diagonal has more clearly positive or more clearly negative
     entries than a local solution allows (``check_inertia``).
 
+    Flat directions of convex problems give pivots that are 0 but for rounding, so pivots small
+    with respect to the entries of the matrix count as neither sign. The entries, not the pivots,
+    set the scale: eliminating an equality first leaves a pivot of ``1 / delta_G`` (1e9 with the
+    default multiple), next to which wrong pivots of the order of the Hessian would look small.
+
+    A pivot within the tolerance of 0 counts as neither sign, since rounding may have chosen it: the
+    flat directions of a convex problem. But the pivot of an equality eliminated first is its
+    multiple, as small as those, with a sign that means something: ``[[t, a], [a, b]]`` with a small
+    ``t`` has one positive and one negative eigenvalue, and its pivots are ``t`` and about
+    ``-a^2 / t``, huge and of the opposite sign. So as many small pivots of a sign count as there are
+    huge ones of the other.
+
     Args:
         diagonal (Expression): the diagonal of the factorization, a vector.
+        blocks (list[Expression]): the entries of the matrix that set the scale: the diagonals of
+            the Hessians (the largest entries of a semidefinite one) and the constraints' Jacobians
+            (a linear program has nothing else). The min-max solver's diagonal of the inequalities
+            (``F / lambda``) must not be there: it grows without bound for inactive ones. Whole
+            blocks, not slices of the matrix, for which ``c-blocks`` would write one instruction per
+            entry.
         positive_max (int): the number of positive eigenvalues at a local solution.
         negative_max (int): the number of negative eigenvalues at a local solution.
+        tolerance (float): pivots within this times the largest absolute entry of
+            ``blocks`` count as neither sign (default ``INERTIA_TOLERANCE``, for double precision; the solvers pass
+            ``options.threshold(INERTIA_TOLERANCE)``).
 
     Returns:
-        Expression: a scalar, positive when the inertia is wrong and 0 otherwise. Entries within
-        ``INERTIA_TOLERANCE`` times the largest absolute entry count as neither sign.
+        Expression: a scalar, positive when the inertia is wrong, 0 when it is right, and negative
+        (in Python, NaN) when the factorization failed, which shows neither.
     """
     n = diagonal.size
-    threshold = repmat(reshape(INERTIA_TOLERANCE * norminf(diagonal), (1,)), (n,))
-    positive = tensor_sum(heaviside(diagonal - threshold))
-    negative = tensor_sum(heaviside(-diagonal - threshold))
-    return heaviside(positive - (positive_max + 0.5)) + heaviside(negative - (negative_max + 0.5))
+    size = norminf(_stack([reshape(norminf(b), (1,)) for b in blocks if b.size > 0]))
+    threshold = repmat(reshape(tolerance * size, (1,)), (n,))
+    huge = repmat(reshape(size / math.sqrt(tolerance), (1,)), (n,))
 
+    above = tensor_sum(heaviside(diagonal))  # pivots above 0; one that is 0 counts as 1/2
 
-def declare_affine_gets(
-    code: CSparse,
-    max_alphas: list[Expression],
-    new_inequalities: Expression,
-    new_duals: Expression,
-    gap: Expression,
-) -> None:
-    """Declare the gets of the affine step (``skip_affine=False``, ``ipmPD_CS.m``), which the
-    solver loop calls before the combined step.
+    def excess(pivots: Expression, right_sign: Expression, most: int) -> Expression:
+        """Whether more than ``most`` of ``pivots`` are positive: the clear ones, and the small ones
+        with a partner. ``right_sign`` is the number above 0."""
+        clear = tensor_sum(heaviside(pivots - threshold))
+        partners = tensor_sum(heaviside(-pivots - huge))
+        # 0.75: a pivot that is 0 adds 1/2 at most
+        return heaviside(clear + minimum(right_sign - clear, partners) - (most + 0.75))
 
-    Args:
-        code (CSparse): where the declarations go.
-        max_alphas (list[Expression]): the largest primal and dual steps along the affine
-            direction that keep the inequalities and their duals positive (``getMaxAlphas_a__``).
-        new_inequalities (Expression): the inequalities after a step of ``alpha_primal`` along the
-            affine direction.
-        new_duals (Expression): their duals after a step of ``alpha_dual_ineq``.
-        gap (Expression): the duality gap ``lambda'F`` at the current point.
-    """
-    code.declare_get(max_alphas, "_get_max_alphas_affine")
-    code.declare_get(tensor_min(new_inequalities), "_get_min_inequality_affine")
-    # rho: the gap after the affine step relative to the current gap; sigma = rho ** delta
-    code.declare_get(tensor_sum(new_inequalities * new_duals) / gap, "_get_rho")
+    # a factorization that failed (NaN or infinite pivots) shows nothing: negative (in Python, NaN)
+    failed = 1 - heaviside(LARGEST_PIVOT - norminf(diagonal))
+    wrong = excess(diagonal, above, positive_max) + excess(-diagonal, n - above, negative_max)
+    return wrong - 10 * failed
 
 
 def smallest_inequality(F: Expression, matrices: list[Expression]) -> Expression:
@@ -114,6 +140,186 @@ def smallest_inequality(F: Expression, matrices: list[Expression]) -> Expression
     return tensor_min(_stack([F] + [ldl_d(ldl(m)) for m in matrices]))
 
 
+def hkm_newton_terms(
+    factor_m: Expression, m_u: Expression, dual: Expression
+) -> tuple[Expression, Expression, Expression]:
+    """Terms of the HKM direction of a matrix inequality ``M`` positive definite in the Newton
+    system, once its dual step is eliminated (module's docstring).
+
+    Args:
+        factor_m (Expression): the LDL factorization of ``M`` (``n`` by ``n``).
+        m_u (Expression): the derivatives ``M_i`` of ``M`` in the variables, shape ``(n, n, nU)``.
+        dual (Expression): the dual matrix ``Lambda``, shape ``(n, n)``.
+
+    Returns:
+        tuple[Expression, Expression, Expression]: ``K`` (``K_ij = tr(M_i inv(M) M_j Lambda)``,
+        symmetrized, shape ``(nU, nU)``), ``g`` (``g_i = tr(inv(M) M_i)``, shape ``(nU,)``) and
+        ``tr(Lambda M_i)`` (shape ``(nU,)``).
+    """
+    n = factor_m.shape[0]
+    inv_m_m_u = solve(factor_m, m_u)  # inv(M) M_j, shape: (n, n, nU)
+    times_dual = tprod(inv_m_m_u, (1, -1, 3), dual, (-1, 2))  # inv(M) M_j Lambda
+    coupling = tprod(m_u, (-2, -1, 1), times_dual, (-1, -2, 2))  # shape: (nU, nU)
+    trace_inv_m_m_u = tprod(inv_m_m_u, (-1, -2, 1), eye(n, n), (-1, -2))  # shape: (nU,)
+    trace_dual_m_u = tprod(dual, (-1, -2), m_u, (-1, -2, 1))  # shape: (nU,)
+    return (coupling + coupling.T) / 2, trace_inv_m_m_u, trace_dual_m_u
+
+
+def hkm_dual_step(
+    factor_m: Expression,
+    m_u: Expression,
+    dual: Expression,
+    du: Expression,
+    mu: Expression | None,
+) -> tuple[Expression, Expression]:
+    """The HKM step of a dual matrix, ``mu inv(M) - Lambda - sym(inv(M) dM Lambda)`` with
+    ``dM = M_u du`` (module's docstring).
+
+    Args:
+        factor_m (Expression): the LDL factorization of ``M`` (``n`` by ``n``).
+        m_u (Expression): the derivatives of ``M`` in the variables, shape ``(n, n, nU)``.
+        dual (Expression): the dual matrix ``Lambda``, shape ``(n, n)``.
+        du (Expression): the step of the variables, shape ``(nU,)``.
+        mu (Expression | None): the barrier parameter; ``None`` for ``mu = 0`` (the affine
+            direction).
+
+    Returns:
+        tuple[Expression, Expression]: the step of ``Lambda`` and ``inv(M) dM``, both of shape
+        ``(n, n)``.
+    """
+    n = factor_m.shape[0]
+    m_du = tprod(m_u, (1, 2, -1), du, (-1,))  # dM, shape: (n, n)
+    inv_m_dm = solve(factor_m, m_du)  # inv(M) dM, shape: (n, n)
+    product = inv_m_dm @ dual  # inv(M) dM Lambda
+    if mu is None:
+        return -dual - (product + product.T) / 2, inv_m_dm
+    return mu * solve(factor_m, eye(n, n)) - dual - (product + product.T) / 2, inv_m_dm
+
+
+def direction_error(
+    matrix: Expression, dx: Expression, right: Expression, options: OptimizeOptions
+) -> Expression:
+    """The error of the Newton direction that the solver's loop tests (option
+    ``relative_direction_error``).
+
+    Args:
+        matrix (Expression): the Newton matrix ``W``, shape (n, n).
+        dx (Expression): the direction, shape (n,).
+        right (Expression): the right-hand side ``b``, shape (n,).
+        options (OptimizeOptions): the options.
+
+    Returns:
+        Expression: ``|W dx - b|`` (infinity norm), or, with ``relative_direction_error``, that
+        norm over ``| |W| |dx| | + |b|``; a scalar.
+    """
+    error = norminf(matrix @ dx - right)
+    if not options.relative_direction_error:
+        return error
+    size = norminf(tc_abs(matrix) @ tc_abs(dx)) + norminf(right)
+    return error / maximum(size, TINY[options.precision])
+
+
+def equalities_block(
+    add_eye_eq: Expression, jacobian: Expression, options: OptimizeOptions
+) -> Expression:
+    """The equalities' diagonal block of the Newton matrix: minus a multiple of the identity,
+    scaled per row with ``regularization="inertia_refinement"``. The min-max solver negates the multiple of the
+    maximizer's equalities, since their pivots are positive.
+
+    Args:
+        add_eye_eq (Expression): the multiple, a scalar.
+        jacobian (Expression): the equalities' Jacobian, shape (nG, n).
+        options (OptimizeOptions): the options.
+
+    Returns:
+        Expression: ``-add_eye_eq * I``, or, with ``regularization="inertia_refinement"``, the
+        diagonal matrix of ``-add_eye_eq`` times the sum of the squares of each row of ``jacobian``; shape
+        (nG, nG).
+    """
+    rows = jacobian.shape[0]
+    if not options.inertia_refinement:
+        return -add_eye_eq * eye(rows, rows)
+    row_sizes = tprod(jacobian * jacobian, (1, -1))  # shape: (nG,)
+    return diag(-add_eye_eq * maximum(row_sizes, TINY[options.precision]))
+
+
+def pivot_counts(diagonal: Expression, strict: bool) -> list[Expression]:
+    """The numbers of positive and of negative pivots of an LDL factorization, which the solver's
+    loop compares with the desired inertia.
+
+    ``heaviside`` counts a zero pivot as one half in both numbers, so a factorization that failed
+    can have the desired ones. With ``strict``, zeros count in neither number, so that the multiples
+    grow. NaN counts in neither in C, and makes the numbers NaN in Python.
+
+    Args:
+        diagonal (Expression): the diagonal of the factorization, shape (n,).
+        strict (bool): whether zeros and NaN count in neither number (the min-max solver, and
+            ``regularization="inertia_refinement"``, whose multiples start at 0).
+
+    Returns:
+        list[Expression]: the two numbers, scalars.
+    """
+    smallest = 1e-30 if strict else 0.0  # so that heaviside(0 - smallest) is 0, not 1/2
+    signs = [heaviside(pivots - smallest) for pivots in (diagonal, -diagonal)]
+    return [tensor_sum(sign) for sign in signs]
+
+
+def newton_operand(x: Expression, options: OptimizeOptions) -> Expression:
+    """A matrix to factor, or a right-hand side, of the Newton system: in single precision with
+    ``precision="mixed"``, else unchanged."""
+    return single(x) if options.precision == "mixed" else x
+
+
+def newton_solve(factor: Expression, right: Expression, options: OptimizeOptions) -> Expression:
+    """The solution of the Newton system: solved in single precision with ``precision="mixed"``,
+    and returned in double.
+
+    Args:
+        factor (Expression): the factorization of the Newton matrix (of its
+            :func:`newton_operand`).
+        right (Expression): the right-hand side, shape (n,).
+        options (OptimizeOptions): the options.
+
+    Returns:
+        Expression: the solution, shape (n,).
+    """
+    solution = solve(factor, newton_operand(right, options))
+    return double(solution) if options.precision == "mixed" else solution
+
+
+def declare_refined_direction(
+    code: Computation,
+    newton_matrix: Expression,
+    factor: Expression,
+    right: Expression,
+    options: OptimizeOptions,
+) -> Expression:
+    """Declare the Newton direction as a variable, so that the solver's loop decides when to refine
+    it (``regularization="inertia_refinement"``): the copies ``_compute_direction`` and ``_refine_direction``
+    and the get ``_get_relative_direction_error``.
+
+    Args:
+        code (Computation): where the declarations go.
+        newton_matrix (Expression): the Newton matrix ``W``, shape (n, n).
+        factor (Expression): its LDL factorization.
+        right (Expression): the right-hand side ``b``, shape (n,).
+        options (OptimizeOptions): the options.
+
+    Returns:
+        Expression: the direction, a variable of shape (n,).
+    """
+    dx = variable("dx__", newton_matrix.shape[0])
+    code.declare_copy(dx, newton_solve(factor, right, options), "_compute_direction")
+    residual = right - newton_matrix @ dx
+    # one step of iterative refinement, with the same factors
+    code.declare_copy(dx, dx + newton_solve(factor, residual, options), "_refine_direction")
+    code.declare_get(
+        norminf(residual) / maximum(norminf(right), TINY[options.precision]),
+        "_get_relative_direction_error",
+    )
+    return dx
+
+
 def _block_matrix(rows: list[list[Expression]]) -> Expression:
     """Matrix from blocks (no block may have size 0)."""
     stacked = [row[0] if len(row) == 1 else concatenate(row, axis=1) for row in rows]
@@ -127,7 +333,7 @@ def _stack(pieces: list[Expression]) -> Expression:
 
 
 def declare_ipm(
-    code: CSparse,
+    code: Computation,
     u: Expression,
     objective: Expression,
     equalities: Expression,
@@ -140,7 +346,7 @@ def declare_ipm(
     """Declare the computations of the interior-point method (``ipmPD_CStimesLambda.m``).
 
     Args:
-        code (CSparse): where the declarations go; the sets of ``u``, ``nu`` and ``lambda_`` must
+        code (Computation): where the declarations go; the sets of ``u``, ``nu`` and ``lambda_`` must
             already be declared when they are not empty.
         u (Expression): vector of primal variables (a variable).
         objective (Expression): the scalar cost, as a function of ``u``.
@@ -167,14 +373,6 @@ def declare_ipm(
     M = [(m + m.T) / 2 for m in matrix_inequalities or []]
     nU, nG, nF = u.size, G.size, F.size
     nM = sum(m.shape[0] for m in M)
-    if nM > 0 and not options.skip_affine:
-        raise NotImplementedError(
-            "matrix inequalities need skip_affine=True (no affine step with the log-det barrier)"
-        )
-    if nM > 0 and not options.coupled_alphas:
-        raise NotImplementedError(
-            "matrix inequalities need coupled_alphas=True (their duals take the primal step)"
-        )
     # duals of the matrix inequalities
     duals_M: list[Expression] = []
     for k, m in enumerate(M):
@@ -215,7 +413,7 @@ def declare_ipm(
         code.declare_get(scale_cost, "_get_scale_cost")
 
     # multiples of the identity added to the Newton matrix
-    if options.add_eye_to_hessian:
+    if options.adds_multiples:
         add_eye_u = variable("addEye2HessianU__")
         add_eye_eq = variable("addEye2HessianEq__")
         code.declare_set(add_eye_u, "_set_add_eye_u")
@@ -223,6 +421,8 @@ def declare_ipm(
     else:
         add_eye_u = zeros(())
         add_eye_eq = zeros(())
+    if options.adds_multiples:
+        code.declare_get([add_eye_u], "_get_hessian_multiples")
     out["addEye2HessianU"] = add_eye_u
     out["addEye2HessianEq"] = add_eye_eq
 
@@ -266,7 +466,7 @@ def declare_ipm(
         mu_ones = zeros(0)
     for m, dual in zip(M, duals_M):
         init_destinations.append(dual)
-        init_sources.append(mldivide(ldl(m), mu * eye(*m.shape)))
+        init_sources.append(solve(ldl(m), mu * eye(*m.shape)))
     if nF + nM > 0:
         code.declare_copy(init_destinations, init_sources, "_init_dual_inequalities")
         full_gap = (gap if nF > 0 else zeros(())) + gap_M
@@ -290,9 +490,10 @@ def declare_ipm(
     if nG > 0:
         code.declare_copy(nu, ones(nG), "_init_dual_equalities")
         # least-squares estimate of nu
-        matrix0 = _block_matrix([[eye(nU, nU), G_u.T], [G_u, -add_eye_eq * eye(nG, nG)]])
+        block_eq = equalities_block(add_eye_eq, G_u, options)  # shape: (nG, nG)
+        matrix0 = _block_matrix([[eye(nU, nU), G_u.T], [G_u, block_eq]])
         right0 = -f_u if nF == 0 else F_u.T @ lambda_ - f_u
-        solution0 = mldivide(ldl(matrix0), _stack([right0, zeros(nG)]))
+        solution0 = solve(ldl(matrix0), _stack([right0, zeros(nG)]))
         code.declare_copy(nu, solution0[nU:], "_init_dual_equalities_least_squares")
         code.declare_get(norminf(G), "_get_norminf_equalities")
 
@@ -303,28 +504,30 @@ def declare_ipm(
     code.declare_set(alpha_primal, "_set_alpha_primal")
     code.declare_set(alpha_dual_eq, "_set_alpha_dual_equalities")
     code.declare_set(alpha_dual_ineq, "_set_alpha_dual_inequalities")
+    # the weight of Mehrotra's correction (option weight_correction): the affine step
+    weight: Expression | None = None
+    if options.weight_correction and options.affine_step:
+        weight = variable("correctionWeight__")
+        code.declare_set(weight, "_set_correction_weight")
 
     # Newton step
     hessian_block = lagrangian_uu + add_eye_u * eye(nU, nU)
     right_u = -lagrangian_u
+    affine_right_u = -lagrangian_u  # the right side with mu = 0, for the affine direction
     matrix_steps: list[tuple[Expression, Expression, Expression, Expression]] = []
     for m, dual in zip(M, duals_M):
         # HKM direction of the log-det barrier (module's docstring)
-        n = m.shape[0]
         factor_m = ldl(m)
         m_u = gradient(m, u)  # shape: (n, n, nU)
-        inv_m_m_u = mldivide(factor_m, m_u)  # inv(M) M_j, shape: (n, n, nU)
-        times_dual = tprod(inv_m_m_u, (1, -1, 3), dual, (-1, 2))  # inv(M) M_j Lambda
-        coupling = tprod(m_u, (-2, -1, 1), times_dual, (-1, -2, 2))  # shape: (nU, nU)
-        hessian_block = hessian_block + (coupling + coupling.T) / 2
-        trace_inv_m_m_u = tprod(inv_m_m_u, (-1, -2, 1), eye(n, n), (-1, -2))  # shape: (nU,)
-        trace_dual_m_u = tprod(dual, (-1, -2), m_u, (-1, -2, 1))  # shape: (nU,)
+        coupling, trace_inv_m_m_u, trace_dual_m_u = hkm_newton_terms(factor_m, m_u, dual)
+        hessian_block = hessian_block + coupling
         right_u = right_u + mu * trace_inv_m_m_u - trace_dual_m_u
+        affine_right_u = affine_right_u - trace_dual_m_u  # mu = 0
         matrix_steps.append((m, dual, factor_m, m_u))
     rows = [[hessian_block]]
     if nG > 0:
         rows[0].append(G_u.T)
-        rows.append([G_u, -add_eye_eq * eye(nG, nG)])
+        rows.append([G_u, block_eq])
     if nF > 0:
         F_u_lambda = diag(lambda_) @ F_u  # shape: (nF, nU)
         rows[0].append(-F_u_lambda.T)
@@ -335,41 +538,90 @@ def declare_ipm(
             rows.append([-F_u_lambda, -diag(F * lambda_)])
     newton_matrix = _block_matrix(rows)
     out["Hess"] = newton_matrix
-    factor = ldl(newton_matrix)
+    factor = ldl(newton_operand(newton_matrix, options))
     out["dHess"] = ldl_d(factor)
     out["lHess"] = ldl_l(factor)
-    code.declare_get(
-        [tensor_sum(heaviside(out["dHess"])), tensor_sum(heaviside(-out["dHess"]))],
-        "_get_hessian_inertia",
-    )
+    if not options.skips_inertia:
+        counts = pivot_counts(out["dHess"], options.inertia_refinement)
+        code.declare_get(counts, "_get_hessian_inertia")
     if options.check_inertia:
-        code.declare_get(wrong_inertia(out["dHess"], nU, nF + nG), "_get_wrong_inertia")
+        code.declare_get(
+            wrong_inertia(
+                out["dHess"],
+                [diag(hessian_block), G_u, F_u_lambda if nF > 0 else F_u],
+                nU,
+                nF + nG,
+                options.threshold(INERTIA_TOLERANCE),
+            ),
+            "_get_wrong_inertia",
+        )
     pieces = [right_u]
     if nG > 0:
         pieces.append(-G)
     if nF > 0:
         pieces.append(lambda_ * F - mu_ones)
-    if nF > 0 and not options.skip_affine:
-        # affine direction: the Newton direction with mu = 0 (ipmPD_CS.m)
-        dx_affine = mldivide(factor, _stack(pieces[:-1] + [lambda_ * F]))
+    corrections: list[Expression] = []  # Mehrotra's corrections of the dual matrices' steps
+    if nF + nM > 0 and options.affine_step:
+        # affine direction: the Newton direction with mu = 0 (ipmPD_CS.m; for the matrix
+        # inequalities, the HKM direction with mu = 0, as in the report)
+        affine_pieces = [affine_right_u]
+        if nG > 0:
+            affine_pieces.append(-G)
+        if nF > 0:
+            affine_pieces.append(lambda_ * F)
+        dx_affine = newton_solve(factor, _stack(affine_pieces), options)
         du_affine = dx_affine[:nU]
-        dlambda_affine = dx_affine[nU + nG :]  # relative, as dlambda below
-        new_F_affine = substitute(F, u, u + alpha_primal * du_affine)
-        new_lambda_affine = lambda_ * (ones(nF) + alpha_dual_ineq * dlambda_affine)
-        declare_affine_gets(
-            code,
-            [clp(F, F_u @ du_affine), clp(ones(nF), dlambda_affine)],
-            new_F_affine,
-            new_lambda_affine,
-            gap,
+        max_alphas_affine: list[Expression] = [constant(NO_STEP_LIMIT), constant(NO_STEP_LIMIT)]
+        new_inequalities_affine: list[Expression] = []
+        new_gap_affine: Expression = zeros(())
+        if nF > 0:
+            dlambda_affine = dx_affine[nU + nG :]  # relative, as dlambda below
+            new_F_affine = substitute(F, u, u + alpha_primal * du_affine)
+            new_lambda_affine = lambda_ * (ones(nF) + alpha_dual_ineq * dlambda_affine)
+            max_alphas_affine = [
+                largest_step(F, F_u @ du_affine),
+                largest_step(ones(nF), dlambda_affine),
+            ]
+            new_inequalities_affine.append(new_F_affine)
+            new_gap_affine = tensor_sum(new_F_affine * new_lambda_affine)
+            # Mehrotra's correction: the product of the affine changes of F and lambda
+            mehrotra = (F_u @ du_affine) * lambda_ * dlambda_affine
+            pieces[-1] = pieces[-1] + (mehrotra if weight is None else weight * mehrotra)
+        new_matrices_affine: list[Expression] = []
+        for m, dual, factor_m, m_u in matrix_steps:
+            ddual_affine, inv_m_dm = hkm_dual_step(factor_m, m_u, dual, du_affine, None)
+            new_m = substitute(m, u, u + alpha_primal * du_affine)
+            new_dual = dual + alpha_dual_ineq * ddual_affine
+            new_gap_affine = new_gap_affine + tensor_sum(new_m * new_dual)
+            # the duals take the primal step (same_step), as in the combined step
+            new_matrices_affine += [new_m, dual + alpha_primal * ddual_affine]
+            # Mehrotra's correction C = sym(inv(M) dM dLambda), of the affine changes; it
+            # enters the right side as -tr(C M_j) and the step of the dual as -C
+            correction = inv_m_dm @ ddual_affine
+            correction = (correction + correction.T) / 2
+            if weight is not None:
+                correction = weight * correction
+            right_u = right_u - tprod(correction, (-1, -2), m_u, (-1, -2, 1))
+            corrections.append(correction)
+        pieces[0] = right_u
+        code.declare_get(max_alphas_affine, "_get_max_alphas_affine")
+        code.declare_get(
+            smallest_inequality(
+                _stack(new_inequalities_affine) if nF > 0 else zeros(0), new_matrices_affine
+            ),
+            "_get_min_inequality_affine",
         )
-        # Mehrotra's correction: the product of the affine changes of F and lambda
-        pieces[-1] = pieces[-1] + (F_u @ du_affine) * lambda_ * dlambda_affine
+        # rho: the gap after the affine step relative to the current gap;
+        # sigma = rho ** affine_exponent
+        code.declare_get(new_gap_affine / full_gap, "_get_rho")
     right = _stack(pieces)
-    dx = mldivide(factor, right)
+    if options.inertia_refinement:
+        dx = declare_refined_direction(code, newton_matrix, factor, right, options)
+    else:
+        dx = newton_solve(factor, right, options)
     out["b"] = right
     out["dx"] = dx
-    code.declare_get(norminf(newton_matrix @ dx - right), "_get_direction_error")
+    code.declare_get(direction_error(newton_matrix, dx, right, options), "_get_direction_error")
 
     # update of the primal and dual variables
     du = dx[:nU]
@@ -384,24 +636,31 @@ def declare_ipm(
         dlambda = dx[nU + nG :]
         destinations.append(lambda_)
         sources.append(lambda_ * (ones(nF) + alpha_dual_ineq * dlambda))
-        code.declare_get([clp(F, F_u @ du), clp(ones(nF), dlambda)], "_get_max_alphas")
+        code.declare_get(
+            [largest_step(F, F_u @ du), largest_step(ones(nF), dlambda)], "_get_max_alphas"
+        )
     elif nM > 0:
         # no closed form for the matrix inequalities: the line search halves the step
         code.declare_get([constant(NO_STEP_LIMIT), constant(NO_STEP_LIMIT)], "_get_max_alphas")
     new_matrices: list[Expression] = []
-    for m, dual, factor_m, m_u in matrix_steps:
-        n = m.shape[0]
-        m_du = tprod(m_u, (1, 2, -1), du, (-1,))  # dM, shape: (n, n)
-        product = mldivide(factor_m, m_du) @ dual  # inv(M) dM Lambda
-        ddual = mu * mldivide(factor_m, eye(n, n)) - dual - (product + product.T) / 2
+    new_duals: list[Expression] = []
+    for k, (m, dual, factor_m, m_u) in enumerate(matrix_steps):
+        ddual, _ = hkm_dual_step(factor_m, m_u, dual, du, mu)
+        if corrections:
+            ddual = ddual - corrections[k]
         destinations.append(dual)
         sources.append(dual + alpha_dual_ineq * ddual)
-        # the duals take the primal step (coupled_alphas)
-        new_matrices += [substitute(m, u, new_u), dual + alpha_primal * ddual]
+        new_matrices.append(substitute(m, u, new_u))
+        if options.same_step:  # the duals take the primal step
+            new_matrices.append(dual + alpha_primal * ddual)
+        else:  # their own step, searched by the loop (_get_min_dual_matrices)
+            new_duals.append(dual + alpha_dual_ineq * ddual)
     if nF + nM > 0:
         code.declare_get(
             smallest_inequality(substitute(F, u, new_u), new_matrices), "_get_min_inequality"
         )
+    if new_duals:
+        code.declare_get(smallest_inequality(zeros(0), new_duals), "_get_min_dual_matrices")
     code.declare_copy(destinations, sources, "_update_primal_dual")
 
     out.update(nU=nU, nG=nG, nF=nF, nM=nM)

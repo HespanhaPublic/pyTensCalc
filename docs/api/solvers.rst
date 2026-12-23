@@ -7,22 +7,27 @@ Solvers
 Optimization
 ------------
 
-.. automodule:: pytenscalc.solvers.optimize
+.. automodule:: pytenscalc.solvers.optimize_solver
 
 Nash equilibria
 ---------------
 
-.. automodule:: pytenscalc.solvers.equilibrium
+.. automodule:: pytenscalc.solvers.equilibrium_solver
 
 Min-max problems
 ----------------
 
-.. automodule:: pytenscalc.solvers.minmax
+.. automodule:: pytenscalc.solvers.minmax_solver
 
 Options
 -------
 
 .. automodule:: pytenscalc.solvers.options
+
+Convexity
+---------
+
+.. automodule:: pytenscalc.solvers.convexity
 
 Constraints and packing of variables
 ------------------------------------
@@ -42,6 +47,8 @@ Interior-point method: symbolic part
 
 Interior-point method: the loop
 -------------------------------
+
+.. automodule:: pytenscalc.solvers.result
 
 .. automodule:: pytenscalc.solvers.ipm_solver
 

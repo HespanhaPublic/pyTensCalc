@@ -2,7 +2,8 @@
 computation, so that the C backend's solver is one standalone C function.
 
 :func:`generate_ipm_loop` writes ``int <prefix>_solve(<prefix>_state *s, double mu0, int max_iter,
-..., int *iterations)``, which returns the status (:class:`Status`) and the number of Newton steps.
+..., <prefix>_result *result)``, which returns why it stopped and fills the struct
+(:mod:`~pytenscalc.solvers.result`).
 The sizes and the options are fixed at generation, so the branches that do not apply are left out.
 The arithmetic is the Python loop's, operation by operation (``tc_min``/``tc_max`` follow Python's
 ``min``/``max``), so both loops on the same generated computation take the same steps.
@@ -30,23 +31,40 @@ from .ipm_solver import (
     ADD_EYE_EQ_MAX,
     ADD_EYE_MIN,
     ADD_EYE_U_MAX,
-    EQUILIBRIUM_ADD_EYE_MAX,
-    EQUILIBRIUM_MAX_DIRECTION_ERROR,
+    AFFINE_BISECTIONS,
+    DELTA_G_FLOOR,
+    DELTA_G_GROWTH,
+    DELTA_G_MU,
+    DELTA_G_TRIES,
+    DELTA_U_FIRST_GROWTH,
+    DELTA_U_GROWTH,
+    DELTA_U_MAX,
+    DELTA_U_MIN,
+    DELTA_U_SHRINK,
+    DELTA_U_START,
+    INERTIA_TRIES,
     MAX_DIRECTION_ERROR,
+    MAX_REFINED_ERROR,
     MINMAX_INERTIA_TRIES,
+    MINMAX_SEPARATE_TRIES,
+    REPEL_FRACTION,
+    REPEL_FRACTION_MIN,
+    REPEL_GROWTH,
     STEP_BACK,
+    UNCHECKED_INERTIA,
     VARIANTS,
     WRONG_INERTIA_HINT,
-    SolveResult,
-    Status,
+    _pivots_desired,
     add_eye_values,
+    smallest_multiple,
 )
 from .options import OptimizeOptions
+from .result import VALUES, CResult, ExitReason, SolveResult, c_declarations, c_reason, make_result
 
 
 def _add_eye_arguments(variant: str, options: OptimizeOptions) -> list[str]:
     """Names of the arguments of ``solve`` with the initial multiples of the identity."""
-    if not options.add_eye_to_hessian:
+    if not options.adds_multiples:
         return []
     if variant == "minmax":
         return ["add_eye_u0", "add_eye_d0", "add_eye_eq0"]
@@ -57,9 +75,173 @@ def solve_signature(prefix: str, variant: str, options: OptimizeOptions) -> str:
     """C signature of ``<prefix>_solve``."""
     arguments = "".join(f", double {name}" for name in _add_eye_arguments(variant, options))
     return (
-        f"int {prefix}_solve({prefix}_state *s, double mu0, int max_iter{arguments}, "
-        "int *iterations)"
+        f"{prefix}_reason {prefix}_solve({prefix}_state *s, double mu0, int max_iter{arguments}, "
+        f"{prefix}_result *result)"
     )
+
+
+def _inertia_helpers(P: str, options: OptimizeOptions, desired: tuple[int, ...]) -> list[str]:
+    """C functions of ``regularization="inertia_refinement"``: translations of
+    :func:`ipm_solver._refined_direction` and :func:`ipm_solver._inertia_refinement`.
+
+    Args:
+        P (str): prefix of the computation's C names.
+        options (OptimizeOptions): the options.
+        desired (tuple[int, ...]): the numbers of positive and negative pivots of a minimum; for a
+            min-max, those of the Newton matrix and then those of the maximizer's block.
+
+    Returns:
+        list[str]: the lines.
+    """
+    n = _number
+    error = f"get_scalar({P}__get_relative_direction_error, s)"
+    floor = n(options.threshold(DELTA_G_FLOOR))
+    minmax = len(desired) == 4
+    # the smallest multiples of the Hessians: 0, but in a min-max (ipm_solver.MINMAX_DELTA_FLOOR)
+    # and, without the inertia, in a convex problem
+    convex = options.skips_inertia
+    positive_floor = minmax or convex
+    smallest = smallest_multiple(options, minmax)
+    kept, none = n(max(DELTA_U_MIN, smallest)), n(smallest)
+    is_none = f"<= {none}" if positive_floor else "== 0"
+    grow_equalities = [
+        f"        delta_g*={n(DELTA_G_GROWTH)};",
+        f"        set_scalar({P}__set_add_eye_eq, s, delta_g);",
+    ]
+
+    def grow_hessian(which: str, count: str) -> list[str]:
+        # the translation of ipm_solver._larger_multiple
+        last = "last" if which == "u" else "last_d"
+        smaller = "smaller" if which == "u" else "smaller_d"
+        return [
+            f"        if (delta_{which} {is_none}) delta_{which}=tc_max({smaller}, {n(DELTA_U_START)});",
+            (
+                f"        else delta_{which}*={count} == 1 && {last} {is_none} "
+                f"? {n(DELTA_U_FIRST_GROWTH)} : {n(DELTA_U_GROWTH)};"
+            ),
+            f"        {count}++;",
+            f"        set_scalar({P}__set_add_eye_{which}, s, delta_{which});",
+        ]
+
+    maximizer: dict[str, list[str]] = {"start": [], "set": [], "test": [], "end": []}
+    if minmax:
+        maximizer = {
+            "start": [
+                "  const double last_d=*add_eye_d;",
+                f"  const double smaller_d=last_d/{n(DELTA_U_SHRINK)};",
+                f"  double delta_d=smaller_d >= {kept} ? smaller_d : {none};",
+                "  int growths_d=0;",
+            ],
+            "set": [f"  set_scalar({P}__set_add_eye_d, s, delta_d);"],
+            "test": [
+                f"      {P}__get_hessian_d_inertia(s, &positive, &negative);",
+                f"      if ((int)negative < {desired[3]} && delta_d < {n(DELTA_U_MAX)}) {{",
+                *grow_hessian("d", "growths_d"),
+                "        continue;",
+                "      }",
+                f"      if ((int)positive < {desired[2]} && delta_g < {n(ADD_EYE_EQ_MAX)}) {{",
+                *grow_equalities,
+                "        continue;",
+                "      }",
+            ],
+            "end": ["  *add_eye_d=delta_d;"],
+        }
+    inertia = [
+        f"    for (int k=0; k<{MINMAX_SEPARATE_TRIES if minmax else INERTIA_TRIES}; k++) {{",
+        "      double positive, negative;",
+        *maximizer["test"],
+        f"      {P}__get_hessian_inertia(s, &positive, &negative);",
+        f"      if ((int)positive < {desired[0]} && delta_u < {n(DELTA_U_MAX)}) {{",
+        *grow_hessian("u", "growths"),
+        f"      }} else if ((int)negative < {desired[1]} && delta_g < {n(ADD_EYE_EQ_MAX)}) {{",
+        *grow_equalities,
+        "      } else break;",
+        "    }",
+    ]
+    # translation of ipm_solver._repel_wrong_inertia; whether the Newton matrix has its number of
+    # positive pivots is bit 0 of the result of right_inertia, the maximizer's block enough negative ones bit 1
+    repel = [
+        f"static int right_inertia({P}_state *s, double delta_u, double delta_d)",
+        "{",
+        "  double positive, negative;",
+        "  int right;",
+        f"  set_scalar({P}__set_add_eye_u, s, tc_max(delta_u, {none}));",
+        f"  set_scalar({P}__set_add_eye_d, s, tc_max(delta_d, {none}));",
+        f"  {P}__get_hessian_inertia(s, &positive, &negative);",
+        f"  right=(int)positive == {desired[0]};",
+        f"  {P}__get_hessian_d_inertia(s, &positive, &negative);",
+        f"  return right+2*((int)negative >= {desired[-1]});",
+        "}",
+        "/* the minimizer's multiple grows until a wrong stationary point repels the iterates */",
+        f"static void repel_wrong_inertia({P}_state *s, double *add_eye_u, double delta_d)",
+        "{",
+        "  double delta_u=*add_eye_u;",
+        "  if (right_inertia(s, 0.0, 0.0) == 1) {",
+        f"    double fraction={n(REPEL_FRACTION)};",
+        f"    while (fraction > {n(REPEL_FRACTION_MIN)}",
+        "           && (right_inertia(s, fraction*delta_u, fraction*delta_d) & 2))",
+        f"      fraction*={n(REPEL_FRACTION)};",
+        f"    while (delta_u < {n(DELTA_U_MAX)}",
+        "           && (right_inertia(s, fraction*delta_u, fraction*delta_d) & 1))",
+        f"      delta_u=tc_max({n(REPEL_GROWTH)}*delta_u, {n(DELTA_U_START)});",
+        "  }",
+        f"  set_scalar({P}__set_add_eye_u, s, delta_u);",
+        f"  set_scalar({P}__set_add_eye_d, s, delta_d);",
+        "  refined_direction(s);",
+        "  *add_eye_u=delta_u;",
+        "}",
+    ]
+    return [
+        f"static double refined_direction({P}_state *s)",
+        "{",
+        f"  {P}__compute_direction(s);",
+        f"  double error={error};",
+        f"  for (int k=0; k<{options.refinement_steps}; k++) {{",
+        f"    if (error <= {n(options.threshold(options.refinement_tolerance))}) break;",
+        f"    {P}__refine_direction(s);",
+        f"    error={error};",
+        "  }",
+        "  return error;",
+        "}",
+        *(repel if minmax and options.repel_wrong_inertia else []),
+        "/* the Hessian's multiple from the inertia, the equalities' from mu and the accuracy */",
+        (
+            f"static void inertia_refinement({P}_state *s, double mu, double *add_eye_u, "
+            f"{'double *add_eye_d, ' if minmax else ''}double *add_eye_eq)"
+        ),
+        "{",
+        "  const double last=*add_eye_u;",
+        f"  const double smaller=last/{n(DELTA_U_SHRINK)};",
+        f"  double delta_u=smaller >= {kept} ? smaller : {none if positive_floor else '0.0'};",
+        f"  double delta_g=tc_max({n(DELTA_G_MU)}*mu, {floor});",
+        "  int growths=0;",
+        *maximizer["start"],
+        f"  set_scalar({P}__set_add_eye_u, s, delta_u);",
+        *maximizer["set"],
+        f"  set_scalar({P}__set_add_eye_eq, s, delta_g);",
+        f"  for (int retry=0; retry<={DELTA_G_TRIES}; retry++) {{",
+        *([] if convex else inertia),
+        "    const double error=refined_direction(s);",
+        (
+            f"    if (error <= {n(options.threshold(MAX_REFINED_ERROR))} "
+            f"|| retry == {DELTA_G_TRIES} || delta_g >= {n(ADD_EYE_EQ_MAX)}) break;"
+        ),
+        # a zero pivot, that the counts would have shown
+        *(["    if (isnan(error)) {", *grow_hessian("u", "growths"), "    }"] if convex else []),
+        f"    delta_g*={n(DELTA_G_GROWTH)};",
+        f"    set_scalar({P}__set_add_eye_eq, s, delta_g);",
+        "  }",
+        "  *add_eye_u=delta_u;",
+        *maximizer["end"],
+        "  *add_eye_eq=delta_g;",
+        *(
+            [f"  if (delta_d > {none}) repel_wrong_inertia(s, add_eye_u, delta_d);"]
+            if minmax and options.repel_wrong_inertia
+            else []
+        ),
+        "}",
+        "",
+    ]
 
 
 def generate_ipm_loop(
@@ -67,7 +249,8 @@ def generate_ipm_loop(
     variant: str,
     options: OptimizeOptions,
     sizes: tuple[int, int, int],
-    inertia_desired: tuple[int, int] | None = None,
+    inertia_desired: tuple[int, ...] | None = None,
+    dual_matrices: bool = False,
 ) -> tuple[str, str]:
     """C code of the interior-point loop (:func:`ipm_solve`) for a generated computation.
 
@@ -77,11 +260,15 @@ def generate_ipm_loop(
         options (OptimizeOptions): the options used to generate the computation.
         sizes (tuple[int, int, int]): numbers of primal variables, equality constraints and
             inequality constraints (``nU``, ``nG``, ``nF``).
-        inertia_desired (tuple[int, int] | None): for a min-max, the numbers of positive
-            eigenvalues of the Newton matrix and of negative ones of the maximizer's block; for an
+        inertia_desired (tuple[int, ...] | None): for a min-max, the numbers of positive
+            eigenvalues of the Newton matrix and of negative ones of the maximizer's block (and,
+            with ``regularization="inertia_refinement"``, the other two: negative and positive); for an
             optimization with matrix inequalities (which ``nF`` counts, ``n`` for an ``n`` by
             ``n`` matrix, but the Newton matrix does not), those of the Newton matrix; ``None``
             for ``(nU, nF + nG)``.
+        dual_matrices (bool): whether the duals of the matrix inequalities take a step of their
+            own (``same_step=False`` with matrix inequalities: the computation has the get
+            ``_get_min_dual_matrices``), searched as in :func:`ipm_solver._dual_matrix_step`.
 
     Returns:
         tuple[str, str]: the source of the loop (for ``generate_c``'s ``extra_source``) and its
@@ -92,20 +279,29 @@ def generate_ipm_loop(
     equilibrium = variant == "equilibrium"
     minmax = variant == "minmax"
     nU, nG, nF = sizes
-    set_add_eye = options.add_eye_to_hessian
-    adjust_add_eye = set_add_eye and options.adjust_add_eye_to_hessian
-    use_inertia = options.use_inertia
-    tolerance_d = getattr(options, "add_eye_to_hessian_d_tolerance", float("inf"))
-    positive_desired, negative_desired = inertia_desired or (nU, nF + nG)
+    set_add_eye = options.adds_multiples
+    adjust_add_eye = options.adjusts_multiples
+    use_inertia = options.regularization == "inertia"
+    inertia_refinement = options.inertia_refinement
+    tolerance_d = getattr(options, "regularization_tolerance_max", float("inf"))
+    positive_desired, negative_desired = (inertia_desired or (nU, nF + nG))[:2]
+    # an iteration whose affine step is too short to set mu from sigma updates mu by the rules of
+    # affine_step=False (as the Python loop; TensCalc leaves mu unchanged, and can stall)
+    affine_fallback = nF > 0 and options.affine_step
     P = prefix
     V = f"{prefix.upper()}_VERBOSE"
     T = f"{prefix.upper()}_ITERATION_TIMES"
     n = _number
-    alpha_min = n(options.alpha_min)
-    alpha_max = n(options.alpha_max)
+    alpha_min = n(options.min_step)
+    alpha_max = n(options.max_step)
+    # the thresholds on rounding errors, in the computation's precision (unchanged in double)
+    max_direction_error = options.threshold(MAX_DIRECTION_ERROR)
 
     def call(name: str, *arguments: str) -> str:
         return f"{P}_{name}(s{''.join(', ' + a for a in arguments)});"
+
+    def stop(reason: ExitReason) -> str:
+        return f"reason={c_reason(P, reason)};"
 
     def set_(name: str, value: str) -> str:
         return f"set_scalar({P}_{name}, s, {value});"
@@ -163,16 +359,23 @@ def generate_ipm_loop(
         "/* min and max as Python's: the first argument unless the second is smaller (larger) */",
         "static double tc_min(double a, double b) { return b < a ? b : a; }",
         "static double tc_max(double a, double b) { return b > a ? b : a; }",
-        f"static void set_scalar(void (*f)({P}_state *, const double *), {P}_state *s, double v)",
-        "{",
-        "  f(s, &v);",
-        "}",
-        f"static double get_scalar(void (*f)({P}_state *, double *), {P}_state *s)",
-        "{",
-        "  double v;",
-        "  f(s, &v);",
-        "  return v;",
-        "}",
+        *(
+            [
+                (
+                    f"static void set_scalar(void (*f)({P}_state *, const double *), {P}_state *s, "
+                    "double v)"
+                ),
+                "{",
+                "  f(s, &v);",
+                "}",
+                f"static double get_scalar(void (*f)({P}_state *, double *), {P}_state *s)",
+                "{",
+                "  double v;",
+                "  f(s, &v);",
+                "  return v;",
+                "}",
+            ]
+        ),
         "",
         f"TC_EXPORT {solve_signature(prefix, variant, options)}",
         "{",
@@ -183,7 +386,8 @@ def generate_ipm_loop(
         "  double norminf_grad=NAN, norminf_eq=NAN, gap=NAN, ineq=NAN, ineq1=NAN, dual=NAN;",
         "  double direction_error=NAN, curvature=NAN, first=NAN, second=NAN;",
         "  double factor_u=0.0, factor_eq=0.0;",
-        "  int status=0, iteration=0, tries=0, change=0, positive=-1, negative=-1;",
+        f"  {P}_reason reason={c_reason(P, ExitReason.SUCCESS)};",
+        "  int iteration=0, tries=0, change=0, positive=-1, negative=-1;",
         "  int small_grad=0, small_eq=0, violated=0;",
         "  (void)add_eye_d; (void)update_add_eye_d; (void)update_add_eye_eq;",
         "  (void)update_add_eye_u; (void)mu_min; (void)alpha_largest; (void)norminf_eq;",
@@ -191,6 +395,7 @@ def generate_ipm_loop(
         "  (void)curvature; (void)first; (void)second; (void)factor_u; (void)factor_eq;",
         "  (void)tries; (void)change; (void)positive; (void)negative; (void)small_grad;",
         "  (void)small_eq; (void)tc_min; (void)tc_max; (void)set_scalar;",
+        *(["  int sigma_set=0;"] if affine_fallback else []),
         "  RESET_STAMPS();",
         "  STAMP();",
         "",
@@ -205,7 +410,7 @@ def generate_ipm_loop(
         ]
         if options.refines_direction:
             error = f"get_scalar({P}__get_relative_direction_error, s)"
-            tolerance = n(options.lu_refinement_tolerance)
+            tolerance = n(options.threshold(options.lu_refinement_tolerance))
             helper += [
                 f"  for (int k=0; k<{options.lu_refinement_steps}; k++) {{",
                 f"    if ({error} <= {tolerance}) break;",
@@ -214,6 +419,13 @@ def generate_ipm_loop(
             ]
         helper += ["}", ""]
         lines[index:index] = helper
+    if inertia_refinement:
+        index = lines.index(f"TC_EXPORT {solve_signature(prefix, variant, options)}")
+        desired = (positive_desired, negative_desired)
+        if minmax:
+            assert inertia_desired is not None
+            desired = _pivots_desired(inertia_desired)
+        lines[index:index] = _inertia_helpers(P, options, desired)
     body: list[str] = []
     w = body.append
 
@@ -225,6 +437,11 @@ def generate_ipm_loop(
             w(set_("_set_add_eye_d", "add_eye_d"))
         w(set_("_set_add_eye_u", "add_eye_u"))
         w(set_("_set_add_eye_eq", "add_eye_eq"))
+        if inertia_refinement:
+            # the rule starts from 0; the matrix keeps the values given until the first step
+            w("add_eye_u=0.0;")
+            if minmax:
+                w("add_eye_d=0.0;")
 
     w("/* primal variables and scaling */")
     w(call("_init_primal"))
@@ -232,14 +449,16 @@ def generate_ipm_loop(
         # a start outside the inequalities or on their boundary stops at once, before the scaling
         # and the dual start divide by the inequalities
         w(f"violated=!({get('_get_min_inequality_unscaled')} > 0);")
-    w(f"desired_gap={n(options.desired_duality_gap)};")
+    w(f"desired_gap={n(options.gap_tolerance)};")
     if options.scale_cost:
         w(call("_scale_cost"))
-        w(f"desired_gap={get('_get_scale_cost')}*{n(options.desired_duality_gap)};")
+        w(f"desired_gap={get('_get_scale_cost')}*{n(options.gap_tolerance)};")
     if nF > 0:
         if options.scale_inequalities:
             w("if (!violated) " + call("_scale_inequalities"))
         w(set_("_set_mu", "mu"))
+        if options.affine_step and options.weight_correction:
+            w(set_("_set_correction_weight", "0.0"))  # see ipm_solve
         w(f"mu_min=desired_gap/{nF}.0/2.0;")
 
     w("/* dual variables */")
@@ -257,16 +476,15 @@ def generate_ipm_loop(
     w("}")
 
     w(
-        f'PRINT2("{P}_solve (coupled_alphas={options.coupled_alphas:d}, '
-        f"add_eye_to_hessian={set_add_eye:d}, adjust={options.adjust_add_eye_to_hessian:d}, "
-        f"use_inertia={use_inertia:d}): {nU} primal variables, {nG} equality constraints, "
+        f'PRINT2("{P}_solve (same_step={options.same_step:d}, '
+        f"regularization={options.regularization}): {nU} primal variables, {nG} equality constraints, "
         f'{nF} inequality constraints\\n");'
     )
     w('PRINT3("Iter       cost   |grad|    |eq|   ineq.    dual     gap  l(mu)  l(Hp)  l(H=)\\n");')
 
     w("if (violated) {")
     w('PRINT2("  -> (primal) variables violate constraints at the start\\n");')
-    w("status=1;")
+    w(stop(ExitReason.VIOLATED_INEQUALITIES))
     w("iteration=1;")
     w("} else for (;;) {")
     w("iteration++;")
@@ -275,7 +493,7 @@ def generate_ipm_loop(
     w("/* exit conditions */")
     w("if (iteration > max_iter) {")
     w('PRINT3("maximum # iterations (%d) reached.\\n", max_iter);')
-    w("status=8;")
+    w(stop(ExitReason.MAX_ITERATIONS))
     w("break;")
     w("}")
     w(f"#if {V} >= 3")
@@ -289,7 +507,7 @@ def generate_ipm_loop(
     w('PRINT3("%8.1e", norminf_grad);')
     w("if (isnan(norminf_grad)) {")
     w('PRINT2("  -> failed to invert hessian\\n");')
-    w("status=4;")
+    w(stop(ExitReason.NAN))
     w("break;")
     w("}")
     if nG > 0:
@@ -302,34 +520,44 @@ def generate_ipm_loop(
         w('PRINT3("%8.1e%8.1e%8.1e", ineq, dual, gap);')
         w("if (ineq <= 0) {")
         w('PRINT2("  -> (primal) variables violate constraints\\n");')
-        w("status=1;")
+        w(stop(ExitReason.VIOLATED_INEQUALITIES))
         w("break;")
         w("}")
         w("if (dual <= 0) {")
         w('PRINT2("  -> negative value for dual variables\\n");')
-        w("status=2;")
+        w(stop(ExitReason.NEGATIVE_DUAL))
         w("break;")
         w("}")
     else:
         w('PRINT3(" -ineq-  -dual-   -gap- ");')
-    conditions = [f"norminf_grad <= {n(options.grad_tolerance)}"]
+    conditions = [f"norminf_grad <= {n(options.gradient_tolerance)}"]
     if nF > 0:
         conditions.append("gap <= desired_gap")
     if nG > 0:
-        conditions.append(f"norminf_eq <= {n(options.equal_tolerance)}")
+        conditions.append(f"norminf_eq <= {n(options.equalities_tolerance)}")
     if adjust_add_eye:
-        conditions.append(f"add_eye_u <= {n(options.add_eye_to_hessian_tolerance)}")
+        conditions.append(f"add_eye_u <= {n(options.regularization_tolerance)}")
         if minmax:
             conditions.append(f"add_eye_d <= {n(tolerance_d)}")
     w(f"if ({' && '.join(conditions)}) {{")
     w('PRINT2("  -> clean exit\\n");')
-    w("status=0;")
+    w(stop(ExitReason.SUCCESS))
     w("break;")
     w("}")
     w('PRINT3("%6.1f", log10(mu));' if nF > 0 else 'PRINT3(" -mu- ");')
 
     w("/* adjust the multiples of the identity added to the Hessian */")
-    if adjust_add_eye and minmax:
+    if inertia_refinement:
+        multiples = "&add_eye_u, &add_eye_d, &add_eye_eq" if minmax else "&add_eye_u, &add_eye_eq"
+        w(f"inertia_refinement(s, {'mu' if nF > 0 else '0.0'}, {multiples});")
+        if minmax:
+            w(
+                'PRINT3("%6.1f%6.1f%6.1f", log10(tc_max(add_eye_u, 1e-99)), '
+                "log10(tc_max(add_eye_d, 1e-99)), log10(add_eye_eq));"
+            )
+        else:
+            w('PRINT3("%6.1f%6.1f", log10(tc_max(add_eye_u, 1e-99)), log10(add_eye_eq));')
+    elif adjust_add_eye and minmax:
         for which in ("u", "d", "eq"):
             w(f"if (update_add_eye_{which}) {{")
             w(set_(f"_set_add_eye_{which}", f"add_eye_{which}"))
@@ -343,7 +571,7 @@ def generate_ipm_loop(
         w("positive=(int)first;")
         w(
             f"if (positive == {positive_desired} && negative == {negative_desired} "
-            f"&& direction_error <= {n(MAX_DIRECTION_ERROR)}) {{"
+            f"&& direction_error <= {n(max_direction_error)}) {{"
         )
         for which in ("eq", "u", "d"):
             w(f"add_eye_{which}=tc_max(0.75*add_eye_{which}, {n(ADD_EYE_MIN)});")
@@ -354,7 +582,7 @@ def generate_ipm_loop(
         for which, condition, maximum in (
             ("u", f"positive < {positive_desired}", ADD_EYE_U_MAX),
             ("d", f"negative < {negative_desired}", ADD_EYE_U_MAX),
-            ("eq", f"direction_error > {n(MAX_DIRECTION_ERROR)}", ADD_EYE_EQ_MAX),
+            ("eq", f"!(direction_error <= {n(max_direction_error)})", ADD_EYE_EQ_MAX),  # or NaN
         ):
             w(f"if ({condition} && add_eye_{which} < {n(maximum)}) {{")
             w(f"add_eye_{which}=tc_min(10*add_eye_{which}, {n(maximum)});")
@@ -364,34 +592,6 @@ def generate_ipm_loop(
         w("if (!change) break;")
         w("}")
         w('PRINT3("%6.1f%6.1f%6.1f", log10(add_eye_u), log10(add_eye_d), log10(add_eye_eq));')
-    elif adjust_add_eye and equilibrium:
-        w("if (update_add_eye_eq) {")
-        w(set_("_set_add_eye_eq", "add_eye_eq"))
-        w("update_add_eye_eq=0;")
-        w("}")
-        w("compute_direction(s);")
-        w(f"direction_error={get('_get_direction_error')};")
-        w(f"if (direction_error < {n(EQUILIBRIUM_MAX_DIRECTION_ERROR)}) {{")
-        w(f"if (add_eye_eq > {n(ADD_EYE_MIN)}) {{")
-        w(f"add_eye_eq=tc_max(0.75*add_eye_eq, {n(ADD_EYE_MIN)});")
-        w("update_add_eye_eq=1;")
-        w("}")
-        w("} else {")
-        w("for (tries=0; tries<20; tries++) {")
-        w(
-            f"if (direction_error < {n(EQUILIBRIUM_MAX_DIRECTION_ERROR)} "
-            f"|| add_eye_eq >= {n(EQUILIBRIUM_ADD_EYE_MAX)}) break;"
-        )
-        w(
-            f"add_eye_eq=tc_min(2*tc_max(add_eye_eq, {n(ADD_EYE_MIN)}), "
-            f"{n(EQUILIBRIUM_ADD_EYE_MAX)});"
-        )
-        w(set_("_set_add_eye_eq", "add_eye_eq"))
-        w("compute_direction(s);")
-        w(f"direction_error={get('_get_direction_error')};")
-        w("}")
-        w("}")
-        w('PRINT3("%6.1f%6.1f", log10(add_eye_u), log10(add_eye_eq));')
     elif adjust_add_eye:
         for which in ("u", "eq"):
             w(f"if (update_add_eye_{which}) {{")
@@ -413,7 +613,7 @@ def generate_ipm_loop(
             else ""
         )
         w(f"if (curvature > 0{inertia_ok}) {{")
-        error = n(MAX_DIRECTION_ERROR)
+        error = n(max_direction_error)
         for which in ("u", "eq"):
             w(f"if (add_eye_{which} > {n(ADD_EYE_MIN)} && direction_error < {error}) {{")
             w(f"add_eye_{which}=tc_max(0.75*add_eye_{which}, {n(ADD_EYE_MIN)});")
@@ -424,14 +624,16 @@ def generate_ipm_loop(
             w(f"add_eye_{which}=tc_min(10*add_eye_{which}, {n(maximum)});")
             w(f"update_add_eye_{which}=1;")
             w("}")
-        w("} else if (curvature < 0) {")
+        w("} else if (curvature < 0 || isnan(curvature)) {")
         w("/* factors by which to grow the multiples */")
         w("factor_u=factor_eq=0.0;")
         if not use_inertia:
             w("factor_u=10.0;")
             w("factor_eq=10.0;")
         else:
-            w(f"if (positive < {positive_desired}) {{")
+            w("if (isnan(curvature)) {")
+            w("factor_u=factor_eq=10.0;")
+            w(f"}} else if (positive < {positive_desired}) {{")
             w("factor_u=10.0;")
             w("factor_eq=2.0;")
             w(f"}} else if (negative < {negative_desired}) {{")
@@ -450,14 +652,26 @@ def generate_ipm_loop(
             )
             w(set_(f"_set_add_eye_{which}", f"add_eye_{which}"))
             w("}")
+        # ipm_solver._raise_while_nan: a zero pivot makes the curvature NaN
+        w(
+            f"while ((add_eye_u < {n(ADD_EYE_U_MAX)} || add_eye_eq < {n(ADD_EYE_EQ_MAX)}) "
+            f"&& isnan({get('_get_curvature')})) {{"
+        )
+        for which, maximum in (("u", ADD_EYE_U_MAX), ("eq", ADD_EYE_EQ_MAX)):
+            w(
+                f"add_eye_{which}=tc_min(10*tc_max(add_eye_{which}, {n(ADD_EYE_MIN)}), "
+                f"{n(maximum)});"
+            )
+            w(set_(f"_set_add_eye_{which}", f"add_eye_{which}"))
+        w("}")
         w("}")
         w("}")
         w('PRINT3("%6.1f%6.1f", log10(add_eye_u), log10(add_eye_eq));')
     elif set_add_eye:
         w('PRINT3("%6.1f%6.1f", log10(add_eye_u), log10(add_eye_eq));')
 
-    affine = nF > 0 and not options.skip_affine
-    if equilibrium and not adjust_add_eye and not affine:
+    affine = nF > 0 and options.affine_step
+    if equilibrium and not affine:
         w("compute_direction(s);")
     if nF == 0:
         w(set_("_set_alpha_primal", alpha_max))
@@ -476,7 +690,7 @@ def generate_ipm_loop(
             w("alpha_primal=alpha_largest;")
             w(set_alpha)
             w(f"ineq={min_affine}")
-            w("if (ineq < 0) {")
+            w("if (!(ineq >= 0)) {")  # NaN: outside, as a negative value
             w(f"alpha_primal={alpha_min};")
             w(set_alpha)
             w(f"ineq={min_affine}")
@@ -491,6 +705,17 @@ def generate_ipm_loop(
             w(f"if (alpha_primal < {alpha_min}) {{")
             w("alpha_primal=0.0;")
             w(set_alpha)
+            if options.weight_correction:
+                w("} else if (alpha_primal < 0.9*alpha_largest) {")
+                w("double inside=alpha_primal, outside=2*alpha_primal;")
+                w(f"for (int k_affine=0; k_affine<{AFFINE_BISECTIONS}; k_affine++) {{")
+                w("alpha_primal=(inside+outside)/2;")
+                w(set_alpha)
+                w(f"ineq={min_affine}")
+                w("if (ineq >= 0) inside=alpha_primal; else outside=alpha_primal;")
+                w("}")
+                w("alpha_primal=inside;")
+                w(set_alpha)
             w("}")
             w("} else {")
             w("alpha_primal=0.0;")
@@ -502,18 +727,27 @@ def generate_ipm_loop(
             w(set_alpha)
             w("}")
             w(set_("_set_alpha_dual_inequalities", "alpha_primal"))
+            if options.weight_correction:
+                w(set_("_set_correction_weight", "alpha_primal"))
             w('PRINT3("%8.1e", alpha_primal);')
             w("/* barrier parameter from the gap after the affine step */")
             if nG > 0:
                 w(
                     f"small_eq=norminf_eq <= 1e-3 || "
-                    f"norminf_eq <= {n(1e2 * options.equal_tolerance)};"
+                    f"norminf_eq <= {n(1e2 * options.equalities_tolerance)};"
                 )
             else:
                 w("small_eq=1;")
-            w(f"if (alpha_primal > {n(options.alpha_max / 2)} && small_eq) {{")
+            sigma_test = f"alpha_primal > {n(options.max_step / 2)} && small_eq"
+            if options.affine_gradient_condition:
+                largest = max(1e-4 if variant == "optimize" else 1e-3, options.gradient_tolerance)
+                sigma_test += f" && norminf_grad <= {n(largest)}"
+            if affine_fallback:
+                w(f"sigma_set={sigma_test};")
+                sigma_test = "sigma_set"
+            w(f"if ({sigma_test}) {{")
             w(f"first=tc_min(tc_max({get('_get_rho')}, 0.0), 1.0);")
-            w("first=" + "*".join(["first"] * options.delta) + ";")
+            w("first=" + "*".join(["first"] * options.affine_exponent) + ";")
             w('PRINT3("%8.1e", first);')
             w(f"mu=tc_max(first*gap/{nF}.0, mu_min);")
             w(set_("_set_mu", "mu"))
@@ -522,10 +756,12 @@ def generate_ipm_loop(
             w("}")
             if equilibrium:
                 w("compute_direction(s);")
+            elif inertia_refinement:
+                w("refined_direction(s);")
         w("/* line search */")
         min_inequality = f"{get('_get_min_inequality')};"
         w(call("_get_max_alphas", "&alpha_primal", "&alpha_dual_ineq"))
-        if options.coupled_alphas:
+        if options.same_step:
             w("if (alpha_dual_ineq < alpha_primal) alpha_primal=alpha_dual_ineq;")
         w(f"alpha_primal={n(STEP_BACK)}*alpha_primal;")
         w(f"alpha_largest=tc_min(alpha_primal, {alpha_max});")
@@ -533,20 +769,20 @@ def generate_ipm_loop(
         w(f"alpha_primal=alpha_largest/{n(STEP_BACK)};")
         w(set_alpha)
         w(f"ineq={min_inequality}")
-        w("if (isnan(ineq)) {")
-        w("status=4;")
-        w("break;")
-        w("}")
         w("ineq1=NAN;")
         w("if (ineq > 0) {")
         w(f"alpha_primal={n(STEP_BACK)}*alpha_primal;")
         w(set_alpha)
         w(f"ineq1={min_inequality}")
         w("}")
-        w("if (ineq <= 0 || ineq1 <= ineq/10) {")
+        w("if (!(ineq > 0 && ineq1 > ineq/10)) {")  # NaN: outside, as a negative value
         w(f"alpha_primal={alpha_min}/{n(STEP_BACK)};")
         w(set_alpha)
         w(f"ineq={min_inequality}")
+        w("if (isnan(ineq)) {")  # even at the smallest step: a NaN direction
+        w(stop(ExitReason.NAN))
+        w("break;")
+        w("}")
         w("if (ineq > 0) {")
         w("alpha_primal=alpha_largest*0.95;")
         w(f"while (alpha_primal >= {alpha_min}) {{")
@@ -573,10 +809,21 @@ def generate_ipm_loop(
         w("alpha_primal=0.0;")
         w(set_alpha)
         w("}")
-        if options.coupled_alphas:
+        if options.same_step:
             w("alpha_dual_eq=alpha_dual_ineq=alpha_primal;")
         else:
             w(f"alpha_dual_ineq=tc_min({n(STEP_BACK)}*alpha_dual_ineq, {alpha_max});")
+            if dual_matrices:
+                w("/* the step of the dual matrices: halved until they are positive definite */")
+                w("dual=alpha_dual_ineq;")
+                w(f"while (alpha_dual_ineq >= {alpha_min}) {{")
+                w(set_("_set_alpha_dual_inequalities", "alpha_dual_ineq"))
+                w(f"if ({get('_get_min_dual_matrices')} > 0) break;")
+                w("alpha_dual_ineq=alpha_dual_ineq/2;")
+                w("}")
+                w(f"if (alpha_dual_ineq < {alpha_min}) alpha_dual_ineq=0.0;")
+                w("else if (alpha_dual_ineq < dual)")
+                w(f"alpha_dual_ineq={n(STEP_BACK)}*alpha_dual_ineq;")
             w(f"alpha_dual_eq={alpha_max if equilibrium else 'alpha_dual_ineq'};")
         if nG > 0:
             w(set_("_set_alpha_dual_equalities", "alpha_dual_eq"))
@@ -584,17 +831,19 @@ def generate_ipm_loop(
         w(call("_update_primal_dual"))
         w('PRINT3("%8.1e%8.1e%8.1e", alpha_primal, alpha_dual_ineq, alpha_dual_eq);')
 
-        if not affine:
+        if not affine or affine_fallback:
             # with the affine step, mu was set from sigma before the line search
-            small_grad = max(1e-4 if variant == "optimize" else 1e-3, options.grad_tolerance)
+            if affine_fallback:
+                w("if (!sigma_set) {")
+            small_grad = max(1e-4 if variant == "optimize" else 1e-3, options.gradient_tolerance)
             w("/* update of the barrier parameter (skipAffine) */")
             w(f"small_grad=norminf_grad <= {n(small_grad)};")
             if nG > 0:
-                w(f"small_eq=norminf_eq <= {n(max(1e-5, options.equal_tolerance))};")
+                w(f"small_eq=norminf_eq <= {n(max(1e-5, options.equalities_tolerance))};")
             else:
                 w("small_eq=1;")
-            w(f"if (alpha_primal > {n(options.alpha_max / 2)} && small_grad && small_eq) {{")
-            w(f"mu=tc_max(mu_min, tc_min({n(options.mu_factor_aggressive)}*mu, pow(mu, 1.5)));")
+            w(f"if (alpha_primal > {n(options.max_step / 2)} && small_grad && small_eq) {{")
+            w(f"mu=tc_max(mu_min, tc_min({n(options.mu_factor_fast)}*mu, pow(mu, 1.5)));")
             w(set_("_set_mu", "mu"))
             w('PRINT3(" * ");')
             w("} else {")
@@ -604,7 +853,7 @@ def generate_ipm_loop(
             w(call("_init_dual_inequalities"))
             w('PRINT3("^");')
             w("} else if (" + ("1" if equilibrium else "alpha_primal > 0.99 && small_eq") + ") {")
-            w(f"mu=tc_max(mu*{n(options.mu_factor_conservative)}, mu_min);")
+            w(f"mu=tc_max(mu*{n(options.mu_factor_slow)}, mu_min);")
             w(set_("_set_mu", "mu"))
             w('PRINT3("v");')
             w("} else {")
@@ -612,11 +861,13 @@ def generate_ipm_loop(
             w("}")
             w("PRINT3(\"%c%c\", small_grad ? 'g' : ' ', small_eq ? 'e' : ' ');")
             w("}")
+            if affine_fallback:
+                w("}")
         w(
             f"if (alpha_primal < {alpha_min} && alpha_dual_ineq < {alpha_min} "
             f"&& alpha_dual_eq < {alpha_min}) {{"
         )
-        w(f"mu=tc_max(mu/{n(options.mu_factor_conservative)}, mu_min);")
+        w(f"mu=tc_max(mu/{n(options.mu_factor_slow)}, mu_min);")
         w(set_("_set_mu", "mu"))
         w("}")
     w('PRINT3("\\n");')
@@ -624,33 +875,39 @@ def generate_ipm_loop(
 
     if options.check_inertia and not equilibrium:
         w("/* a stationary point is a local solution only with its inertia (not in TensCalc) */")
-        w(f"if (status == 0 && {get('_get_wrong_inertia')} > 0) {{")
+        w(f"if (reason == {c_reason(P, ExitReason.SUCCESS)}) {{")
+        w(f"const double wrong={get('_get_wrong_inertia')};")
+        w("if (wrong > 0) {")
         w('PRINT2("  -> wrong inertia: a stationary point, not a local solution\\n");')
         w(f'PRINT2("     ({WRONG_INERTIA_HINT})\\n");')
-        w("status=4096;")
+        w(stop(ExitReason.WRONG_INERTIA))
+        w(f'}} else if (!(wrong == 0)) PRINT2("  -> {UNCHECKED_INERTIA}\\n");')
         w("}")
     w("/* the loop stops at the start of an iteration, or inside it before the step */")
-    w("if (status == 8) {")
+    w(f"if (reason == {c_reason(P, ExitReason.MAX_ITERATIONS)}) {{")
     w(f"norminf_grad={get('_get_norminf_gradient')};")
-    w(f"if (norminf_grad > {n(options.grad_tolerance)}) status|=16;")
     if nG > 0:
         w(f"norminf_eq={get('_get_norminf_equalities')};")
-        w(f"if (norminf_eq > {n(options.equal_tolerance)}) status|=32;")
     if nF > 0:
         w(call("_get_gap_min_inequality_min_dual", "&gap", "&ineq", "&dual"))
-        w("if (gap > desired_gap) status|=64;")
-        w("if (mu > mu_min) status|=128;")
-        w("alpha_largest=tc_max(tc_max(alpha_primal, alpha_dual_ineq), alpha_dual_eq);")
-        w(f"if (alpha_largest <= {alpha_min}) status|=1792;")
-        w("else if (alpha_largest <= 0.1) status|=1536;")
-        w("else if (alpha_largest <= 0.5) status|=1024;")
-    if not equilibrium and adjust_add_eye:
-        condition = f"add_eye_u > {n(options.add_eye_to_hessian_tolerance)}"
-        if minmax:
-            condition += f" || add_eye_d > {n(tolerance_d)}"
-        w(f"if ({condition}) status|=2048;")
     w("}")
+    values = {
+        "gradient": "norminf_grad",
+        "equalities": "norminf_eq",
+        "gap": "gap",
+        "gap_tolerance": "desired_gap" if nF > 0 else "NAN",
+        "mu": "mu" if nF > 0 else "NAN",
+        "step": "tc_max(tc_max(alpha_primal, alpha_dual_ineq), alpha_dual_eq)" if nF > 0 else "NAN",
+        "regularization": "add_eye_u" if not equilibrium else "NAN",
+        "regularization_max": "add_eye_d",
+    }
+    w("result->reason=reason;")
+    w("result->iterations=iteration-1;")
+    for name in VALUES:
+        w(f"result->{name}={values[name]};")
     w(f"#if {V} >= 2")
+    names = ", ".join(f'"{reason.name}"' for reason in ExitReason)
+    w(f"static const char *const reasons[]={{{names}}};")
     if equilibrium:
         w(call("_get_costs", "&first", "&second"))
         cost_format, costs = "%.6e, %.6e", "first, second"
@@ -658,14 +915,13 @@ def generate_ipm_loop(
         w(f"first={get('_get_cost')};")
         cost_format, costs = "%.6e", "first"
     w(
-        f'PRINT2("%4d iterations, status %d, cost {cost_format}, |grad| %.1e\\n", iteration-1, '
-        f"status, {costs}, norminf_grad);"
+        f'PRINT2("%4d iterations, %s, cost {cost_format}, |grad| %.1e\\n", iteration-1, '
+        f"reasons[reason], {costs}, norminf_grad);"
     )
     w("fflush(stdout);")
     w("#endif")
     w("STAMP();")
-    w("*iterations=iteration-1;")
-    w("return status;")
+    w("return reason;")
 
     # indent the body by its braces
     depth = 1
@@ -680,15 +936,16 @@ def generate_ipm_loop(
             depth += 1
     lines.append("}")
     prototype = (
+        f"{c_declarations(prefix)}\n"
         f"/* Interior-point solver ({variant}): solves from the values set for the parameters and\n"
-        f"   the primal variables; returns the status (0 on success) and sets *iterations to the\n"
-        f"   number of Newton steps. */\nTC_EXPORT {solve_signature(prefix, variant, options)};"
+        f"   the primal variables; returns why it stopped (0 on success) and fills *result. */\n"
+        f"TC_EXPORT {solve_signature(prefix, variant, options)};"
     )
     return "\n".join(lines) + "\n", prototype
 
 
 def make_c_solve(library: ctypes.CDLL, prefix: str, variant: str, options: OptimizeOptions) -> Any:
-    """Method ``_solve_c(self, mu0, max_iter, add_eye_to_hessian)`` of a generated class, which
+    """Method ``_solve_c(self, mu0, max_iter, initial_regularization)`` of a generated class, which
     calls ``<prefix>_solve`` once.
 
     Args:
@@ -708,23 +965,26 @@ def make_c_solve(library: ctypes.CDLL, prefix: str, variant: str, options: Optim
         self: Any,
         mu0: float = 1.0,
         max_iter: int = 200,
-        add_eye_to_hessian: float | tuple[float, ...] = ADD_EYE_DEFAULT,
+        initial_regularization: float | tuple[float, ...] = ADD_EYE_DEFAULT,
     ) -> SolveResult:
-        values = add_eye_values(add_eye_to_hessian)
+        values = add_eye_values(initial_regularization)
         if variant != "minmax":
             values = values[:2]
         add_eye = [ctypes.c_double(v) for v in values[:add_eye_count]]
-        iterations = ctypes.c_int(0)
+        result = CResult()
         start = time.perf_counter()
-        status = c_function(
+        c_function(
             self._pointer,
             ctypes.c_double(mu0),
             ctypes.c_int(max_iter),
             *add_eye,
-            ctypes.byref(iterations),
+            ctypes.byref(result),
         )
         elapsed = time.perf_counter() - start
-        return SolveResult(Status(status), iterations.value, elapsed)
+        values_at_exit = {name: getattr(result, name) for name in VALUES}
+        return make_result(
+            result.reason, result.iterations, elapsed, values_at_exit, options, self.sizes, variant
+        )
 
     return solve_c
 

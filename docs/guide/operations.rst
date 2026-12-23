@@ -3,7 +3,8 @@ Operations on symbolic expressions
 
 This chapter lists the operations that build new expressions from old ones: indexing, reshaping
 and concatenation, arithmetic, tensor products, comparisons and constraints, entry-by-entry
-functions, linear systems, inverses and determinants, derivatives and substitution. Most are Python operators on :class:`~pytenscalc.symbolic.node.Expression` objects,
+functions, linear systems, inverses and determinants, derivatives and substitution. The last section
+builds structured matrices, such as symmetric ones. Most are Python operators on :class:`~pytenscalc.symbolic.node.Expression` objects,
 the others are functions of the package (``import pytenscalc as tc``).
 
 The examples check their results against numpy with :func:`tc.evaluate
@@ -98,7 +99,7 @@ The following functions and methods change the shape of a tensor or combine tens
        (a matrix with one row of 0-based subscripts per entry of ``x``, or
        :class:`~pytenscalc.symbolic.affine.AffineBlock` objects) and zeros elsewhere. For a
        tensor ``x``, the dimension ``axis`` is expanded this way.
-   * - ``tc.full(X)``
+   * - ``tc.as_dense(X)``
      - The same values as ``X``, stored as a full array: computations that use the result do not
        take advantage of the entries of ``X`` known to be zero.
 
@@ -180,11 +181,10 @@ side of an operator; they become constants.
        matrix, ``order`` 1, ``np.inf`` or ``"fro"`` (Frobenius). The 1- and infinity norms of a
        matrix and the infinity norm of a vector have no derivative. Norms are not smooth, which
        is a problem in optimizations (see :ref:`optimization-smoothness`).
-   * - ``tc.norm2(x)``, ``tc.norm2(x, W)``
+   * - ``tc.sum_squares(x)``, ``tc.sum_squares(x, W)``
      - Sum of the squares of the entries of a tensor, the square of the Euclidean (or Frobenius)
        norm; with a square matrix ``W`` and a vector ``x``, the quadratic form ``x @ W @ x``. It
        has the value of ``tc.norm(x)**2`` but simpler derivatives, and no square root.
-       ``tc.sum_squares(x)``, CVXPY's name, is the same expression as ``tc.norm2(x)``.
    * - ``tc.norm1(x)``
      - Sum of the absolute values of the entries.
    * - ``tc.norminf(x)``
@@ -192,6 +192,9 @@ side of an operator; they become constants.
    * - ``tc.maximum(X, Y)``, ``tc.minimum(X, Y)``
      - Entry-by-entry largest and smallest of two tensors (MATLAB's ``max(X,Y)`` and
        ``min(X,Y)``).
+   * - ``tc.largest_step(x, dx)``
+     - Largest step :math:`\alpha > 0` with ``x + alpha * dx >= 0``, for ``x >= 0`` (the step of an
+       :term:`interior-point <interior-point method>` method).
    * - ``tc.tprod(...)``, ``tc.einsum(...)``
      - Tensor product (see :ref:`operations-tprod`).
 
@@ -199,7 +202,9 @@ The functions ``tc.sum``, ``tc.max`` and ``tc.min`` are also available as ``tc.t
 ``tc.tensor_max`` and ``tc.tensor_min``, names that do not hide Python's built-in functions after a
 ``from pytenscalc import *``. The functions ``tc.max``, ``tc.min``, ``tc.maximum`` and
 ``tc.minimum`` have no derivative: an expression that uses them can be evaluated and turned into
-code, but not differentiated.
+code, but not differentiated. So they cannot be used in the cost or the constraints of a solver, only in its
+outputs. To minimize a maximum, minimize a new variable that is at least each of the terms
+(:ref:`optimization-smoothness`).
 
 Operations that cost much more than those of this table, such as solving linear systems, inverting
 a matrix and computing its determinant, come later, in :ref:`operations-linear-systems`.
@@ -345,13 +350,14 @@ are passed to the solvers (see :doc:`optimization`). They are not logical-valued
    * - ``X <= Y``, ``X < Y``
      - Every entry of ``Y - X`` is nonnegative.
    * - ``tc.matrix_ge(X, Y)``, ``tc.matrix_le(X, Y)``
-     - The matrix ``X - Y`` (``Y - X`` for ``matrix_le``) is positive definite: its symmetric part
-       is (TensCalc's ``mge`` and ``mle``). Only :func:`tc.optimize <pytenscalc.solvers.optimize.optimize>` accepts
-       them (:doc:`optimization`).
+     - The matrix ``X - Y`` (``Y - X`` for ``matrix_le``) is positive definite; for a nonsymmetric
+       matrix, its symmetric part is (TensCalc's ``mge`` and ``mle``). ``tc.optimize``,
+       ``tc.equilibrium`` and ``tc.minmax`` accept them (:ref:`optimization-semidefinite`).
 
 The operands follow the rules of the entry-by-entry operations: the same shape, or a scalar with a
 tensor. The operator ``!=`` raises a ``TypeError``, and so does the truth value of an expression,
-so ``if x >= 0:`` cannot test the value of ``x``. Evaluated with ``tc.evaluate``, a constraint gives
+so ``if x >= 0:`` cannot test the value of ``x``. Python's chained form ``0 <= x <= 1`` raises this error
+too: write two constraints, ``x >= 0`` and ``x <= 1``. Evaluated with ``tc.evaluate``, a constraint gives
 the difference of its two sides.
 
 The functions :func:`tc.all <pytenscalc.symbolic.arithmetic.tensor_all>` and :func:`tc.any
@@ -383,7 +389,7 @@ The functions below apply to each entry of a tensor and return a tensor of the s
      - Sine, cosine and tangent, in radians.
    * - ``tc.atan(X)``
      - Inverse tangent, in radians.
-   * - ``tc.sqr(X)``, ``tc.cube(X)``, ``tc.sqrt(X)``
+   * - ``tc.square(X)``, ``tc.cube(X)``, ``tc.sqrt(X)``
      - Square, cube and square root. The powers ``X**2``, ``X**3`` and ``X**0.5`` give these
        functions.
    * - ``X ** p``
@@ -398,10 +404,10 @@ The functions below apply to each entry of a tensor and return a tensor of the s
      - Step function: 1, 0.5 or 0 for a positive, zero or negative entry.
    * - ``tc.relu(X)``
      - Rectified linear unit, ``max(X, 0)``.
-   * - ``tc.srelu(X)``
+   * - ``tc.softplus(X)``
      - Smooth rectified linear unit, :math:`\log(1 + e^x)`.
-   * - ``tc.sheaviside(X)``
-     - Smooth step function, :math:`1 / (1 + e^{-x})`, the derivative of ``srelu``.
+   * - ``tc.sigmoid(X)``
+     - Smooth step function, :math:`1 / (1 + e^{-x})`, the derivative of ``softplus``.
    * - ``tc.normpdf(X)``
      - Probability density of the standard normal distribution, :math:`e^{-x^2/2} / \sqrt{2\pi}`;
        there are no arguments for another mean or standard deviation.
@@ -415,7 +421,7 @@ Each of these functions is a shorthand for :func:`tc.componentwise
 .. code-block:: python
 
    np.testing.assert_allclose(tc.evaluate(tc.exp(A) * tc.sin(A), values), np.exp(A0) * np.sin(A0))
-   np.testing.assert_allclose(tc.evaluate(tc.srelu(x), values), np.log(1 + np.exp(x0)))
+   np.testing.assert_allclose(tc.evaluate(tc.softplus(x), values), np.log(1 + np.exp(x0)))
 
 New entry-wise functions
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -426,7 +432,7 @@ and expressions refer to it by that name. The registration gives:
 
 - the name;
 - a numpy function, which computes the values of the entries of an array;
-- the C expression of one entry, used by the C backend: a string where ``{x}`` stands for the
+- the C expression of one entry, used by the C :term:`backend`: a string where ``{x}`` stands for the
   argument (pyTensCalc puts it in parentheses, so a template such as ``{x}*{x}`` is safe);
 - optionally, the derivative: a function that takes the argument, an Expression, and returns the
   Expression of the derivative at each entry. Without it, the new function cannot be
@@ -441,7 +447,7 @@ example checks it with ``tc.gradient``, described in :ref:`operations-derivative
        "softsign",
        lambda v: v / (1 + np.abs(v)),
        "{x}/(1+fabs({x}))",
-       lambda v: 1 / tc.sqr(1 + tc.abs(v)),
+       lambda v: 1 / tc.square(1 + tc.abs(v)),
    )
 
    s = tc.componentwise(x, "softsign")
@@ -460,7 +466,7 @@ Linear systems, inverses and determinants
 The functions of this section solve linear systems :math:`S Z = B` and compute the inverse, the
 determinant, the logarithm of the determinant and the trace of the inverse of a square matrix
 :math:`S`. Internally, they all start by factoring :math:`S`, the costliest step, and the user
-chooses the factorization, as in TensCalc: factor the matrix with :func:`tc.ldl
+chooses the :term:`factorization`, as in TensCalc: factor the matrix with :func:`tc.ldl
 <pytenscalc.symbolic.linalg.ldl>` (symmetric matrices) or :func:`tc.lu
 <pytenscalc.symbolic.linalg.lu>` (any square matrix) and pass the factorization to the function
 (`Which factorization to use`_ helps choose):
@@ -471,12 +477,12 @@ chooses the factorization, as in TensCalc: factor the matrix with :func:`tc.ldl
    tc.logdet(tc.lu(S))      tc.logdet(tc.ldl(S))
    tc.inv(tc.lu(S))         tc.inv(tc.ldl(S))
    tc.traceinv(tc.lu(S))    tc.traceinv(tc.ldl(S))
-   tc.mldivide(tc.lu(S), b) tc.mldivide(tc.ldl(S), b)
+   tc.solve(tc.lu(S), b) tc.solve(tc.ldl(S), b)
 
 The functions ``tc.ldl`` and ``tc.lu`` return the whole factorization as a single expression, which
 only the functions that take a factorization accept; passing a plain matrix to ``tc.det``,
 ``tc.logdet``, ``tc.inv`` or ``tc.traceinv`` raises a ``TypeError``. MATLAB's ``A \ b`` is
-``tc.mldivide``, since Python has no ``\`` operator.
+``tc.solve``, since Python has no ``\`` operator.
 
 Writing the factorization twice does not factor the matrix twice: the two expressions
 ``tc.ldl(S)`` are structurally identical, so the generated code computes them once. The two forms
@@ -492,8 +498,8 @@ below give the same computation:
    values.update(S=S0, b=b0)
 
    F = tc.ldl(S)
-   determinant, solution = tc.det(F), tc.mldivide(F, b)
-   determinant, solution = tc.det(tc.ldl(S)), tc.mldivide(tc.ldl(S), b)
+   determinant, solution = tc.det(F), tc.solve(F, b)
+   determinant, solution = tc.det(tc.ldl(S)), tc.solve(tc.ldl(S), b)
    assert tc.ldl(S).same_as(F)
 
    np.testing.assert_allclose(tc.evaluate(determinant, values), np.linalg.det(S0))
@@ -512,7 +518,7 @@ below give the same computation:
      - LU factorization of a square matrix.
    * - ``tc.lu_sym(S)``
      - LU factorization of a symmetric matrix, built from its lower triangle as ``tc.ldl``.
-   * - ``tc.mldivide(F, B)``
+   * - ``tc.solve(F, B)``
      - Solution ``Z`` of ``S @ Z = B`` (MATLAB's ``S \ B``), for a factorization ``F`` of the square
        nonsingular matrix ``S`` and a tensor ``B`` with ``B.shape[0] == S.shape[0]`` (more
        dimensions are solved column by column). There is no least-squares solution for a
@@ -549,12 +555,12 @@ determinants are the same.
    np.testing.assert_allclose(tc.evaluate(tc.inv(tc.lu(S)), values), np.linalg.inv(S0))
    L, D = tc.evaluate([tc.ldl_l(F), tc.ldl_d(F)], values)
    np.testing.assert_allclose(L @ np.diag(D) @ L.T, S0)
-   np.testing.assert_allclose(tc.evaluate(tc.norm2(b, S), values), b0 @ S0 @ b0)
+   np.testing.assert_allclose(tc.evaluate(tc.sum_squares(b, S), values), b0 @ S0 @ b0)
 
 Which factorization to use
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Both factorizations solve a linear system by elimination: each step divides by a *pivot*, a
+Both factorizations solve a linear system by elimination: each step divides by a :term:`pivot`, a
 diagonal entry of the matrix being reduced, and a zero pivot makes the elimination fail.
 
 - The LDL factorization is faster and needs less memory, but:
@@ -571,15 +577,49 @@ diagonal entry of the matrix being reduced, and a zero pivot makes the eliminati
 
 The rest of this section can be skipped on a first read. Both factorizations use "psychologically
 triangular" factors: triangular up to a permutation (an order of elimination of the unknowns). On
-the C backends, the permutations are chosen when the code is generated, from the sparsity pattern
+the C :term:`backends <backend>`, the permutations are chosen when the code is generated, from the :term:`sparsity pattern`
 of the matrix, to reduce the fill-in of sparse factors and the computation time: a minimum degree
-ordering (or the stages of the problem, on ``c-blocks``) for LDL, and SuperLU's ordering with
-threshold pivoting for LU, on random typical values of the matrix; the C code does not pivot at run
-time. The Python sparse backends factor with QDLDL and SciPy's ``splu``, which order and pivot at
-run time.
+ordering (or the :term:`stages <stage>` of the problem, the blocks that repeat once per time step in :term:`MPC` and :term:`MHE`
+problems, on ``c-blocks``) for LDL, and for LU SuperLU's ordering with threshold pivoting on random
+values in the sparsity pattern (or an LU on the stages, on ``c-blocks``); the C code does not pivot
+at run time. Fill-in is the entries that are zero in the matrix but not in its factors. The Python
+sparse backends factor with QDLDL, which orders at run time but does not pivot numerically, and
+SciPy's ``splu``, which orders and pivots at run time.
 
 The function :func:`tc.chol <pytenscalc.symbolic.linalg.chol>` builds a Cholesky factorization,
 but, as in TensCalc, no code can be generated for it; use ``tc.ldl`` instead.
+
+Parts of a computation in single precision
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+This section can be skipped: by default, every number has about 16 significant digits (*double
+precision*, 64 bits). ``tc.single(X)`` rounds a tensor to about 7 digits (*single precision*, 32
+bits), and ``tc.double(X)`` converts it back. What is computed from single tensors is single, and an
+operation with a double operand is double, as in numpy; constants do not count. Numbers in single
+precision take half the memory, and long loops over them can run faster. Variables and parameters
+are still set, and results returned, in double precision. The conversions overrule the default
+precision of a computation, that of its variables: double, unless the computation is created with
+``Computation(precision="single")`` (:class:`~pytenscalc.codegen.core.computation.Computation`), or a solver
+with the option ``precision="single"``.
+
+A usual pattern solves equations :math:`M z = v` with the costly part, the factorization of the
+matrix, in single precision, then corrects the solution with its error computed in double:
+
+.. code-block:: python
+
+   M, v = A @ A.T + 5 * tc.eye(3, 3), A @ x
+   factor = tc.ldl(tc.single(M))
+   z = tc.double(tc.solve(factor, tc.single(v)))
+   corrected = z + tc.solve(factor, tc.single(v - M @ z))
+
+   M0, v0 = tc.evaluate([M, v], values)
+   exact = np.linalg.solve(M0, v0)
+   np.testing.assert_allclose(tc.evaluate(z, values), exact, rtol=1e-4)
+   np.testing.assert_allclose(tc.evaluate(corrected, values), exact, rtol=1e-9)
+
+The derivative of the two conversions is 1. On the Python backends, an operation with an array of
+constants is computed in double. In a solver, the option ``precision="mixed"``
+(:doc:`optimization`) does this for its own equations.
 
 .. _operations-derivatives:
 
@@ -596,8 +636,8 @@ has shape ``(n1, ..., nN, m1, ..., mM)``, with entries
    g[i_1, \dots, i_N, j_1, \dots, j_M]
    = \frac{\partial f[i_1, \dots, i_N]}{\partial x[j_1, \dots, j_M]}.
 
-For a scalar ``f`` and a vector ``x`` of length ``n``, the gradient is the usual vector of length
-``n``; the gradient of that gradient is the ``n``-by-``n`` Hessian matrix:
+For a scalar ``f`` and a vector ``x`` of length ``n``, the :term:`gradient` is the usual vector of length
+``n``; the gradient of that gradient is the ``n``-by-``n`` :term:`Hessian` matrix:
 
 .. math::
 
@@ -608,7 +648,7 @@ evaluated, differentiated again or turned into code like any other.
 
 .. code-block:: python
 
-   J = tc.norm2(A @ x - y)
+   J = tc.sum_squares(A @ x - y)
    g = tc.gradient(J, x)  # shape (2,)
    np.testing.assert_allclose(tc.evaluate(g, values), 2 * A0.T @ (A0 @ x0 - y0))
 
@@ -647,28 +687,6 @@ and ``tc.lu_d``. The functions ``tc.round``, ``tc.ceil``, ``tc.floor``, ``tc.sig
 ``tc.heaviside`` have a zero derivative, and ``tc.abs`` and ``tc.relu`` the derivatives ``tc.sign``
 and ``tc.heaviside``, which ignore the point where they are not differentiable.
 
-The derivatives of an expression of a structured matrix (:ref:`basics-structured`) are taken with
-respect to the variable of its free entries, as for any variable. For a symmetric matrix
-:math:`S` and a scalar :math:`f`, the derivative with respect to the free entry of :math:`(i, j)`
-is
-
-.. math::
-
-   g_{ij} = G_{ij} + G_{ji} \quad (i \ne j), \qquad g_{ii} = G_{ii},
-
-where :math:`G` is the gradient with all the entries of :math:`S` independent: the free entry
-moves :math:`S_{ij}` and :math:`S_{ji}` together. These are the derivatives a Newton step in the
-free entries needs. Halving the off-diagonal entries gives :math:`(G + G^\top)/2`, the gradient in
-the inner product :math:`\mathrm{trace}(U^\top V)` of symmetric matrices, which matrix-calculus
-texts use:
-
-.. code-block:: python
-
-   s, S = tc.symmetric("S", 2)
-   B = np.array([[1.0, 2.0], [4.0, 3.0]])
-   g = tc.evaluate(tc.gradient(tc.trace(tc.constant(B) @ S), s), {"S": np.eye(2)})
-   print(g)  # [1. 6. 3.]: G = B' = [[1, 4], [2, 3]], with G[1, 0] + G[0, 1] = 6
-
 Substitution
 ------------
 
@@ -682,8 +700,8 @@ the order of the variables, each piece reshaped to its variable's shape.
 .. code-block:: python
 
    q = tc.variable("q", 2)
-   f = tc.norm2(x - q)
-   f_twice = tc.substitute(f, q, 2 * x)  # norm2(x - 2 x)
+   f = tc.sum_squares(x - q)
+   f_twice = tc.substitute(f, q, 2 * x)  # sum_squares(x - 2 x)
    np.testing.assert_allclose(tc.evaluate(f_twice, values), np.sum(x0**2))
 
    packed = tc.variable("packed", 4)
@@ -692,3 +710,157 @@ the order of the variables, each piece reshaped to its variable's shape.
    np.testing.assert_allclose(
        tc.evaluate(f_packed, {"packed": p0}), np.sum((p0[:2] - p0[2:]) ** 2)
    )
+
+.. _basics-structured:
+
+Structured matrices
+-------------------
+
+This section matters for problems whose variables or parameters are structured matrices (symmetric,
+diagonal, Toeplitz, ...), and can be skipped on a first read.
+
+A structured matrix (symmetric, diagonal, Toeplitz, Hankel, ...) is built from a vector variable
+that holds its free entries. :func:`tc.symmetric <pytenscalc.symbolic.structured.symmetric>`
+returns both: the variable, of the :math:`n(n+1)/2` entries of the lower triangle in row-major
+order, and the symmetric matrix, an expression of it, in which entry ``(i, j)`` above the diagonal
+is entry ``(j, i)``. The matrix is the one to use in the cost and the constraints; the variable is
+the one to pass to the solvers (as a variable to optimize or as a parameter) and to differentiate
+with respect to. A value of the variable is either its free entries or the full matrix: a matrix
+must have the structure (here, differ from its transpose by no more than rounding), and its free
+entries are then read from its lower triangle:
+
+.. code-block:: python
+
+   s, S = tc.symmetric("S", 3)
+   print(s, S.shape)  # S[6] (structure (3, 3)) (3, 3)
+   S0 = np.array([[2.0, 1.0, 0.0], [1.0, 3.0, 1.0], [0.0, 1.0, 4.0]])
+   print(tc.evaluate(tc.trace(S @ S), {"S": S0}))  # 33.0
+   print(tc.evaluate(tc.trace(S @ S), {"S": [2.0, 1.0, 3.0, 0.0, 1.0, 4.0]}))  # 33.0
+
+The functions :func:`tc.diagonal <pytenscalc.symbolic.structured.diagonal>`,
+:func:`tc.toeplitz <pytenscalc.symbolic.structured.toeplitz>` and
+:func:`tc.hankel <pytenscalc.symbolic.structured.hankel>` build the other usual structures, and
+:func:`tc.structured <pytenscalc.symbolic.structured.structured>` any other from a pattern: an
+integer matrix that gives, for each entry, the number of the free entry it holds, or -1 for a
+:term:`structural zero` (kept sparse in the generated code):
+
+.. code-block:: python
+
+   diagonals, T = tc.toeplitz("T", 3)  # free entry k is the diagonal i - j = k - 2
+   print(tc.evaluate(T, {"T": [1.0, 2.0, 3.0, 4.0, 5.0]}))
+   # [[3. 2. 1.]
+   #  [4. 3. 2.]
+   #  [5. 4. 3.]]
+   b, Band = tc.structured("Band", [[0, 1, -1], [1, 2, 3], [-1, 3, 4]])  # symmetric tridiagonal
+   print(tc.evaluate(Band, {"Band": np.arange(1.0, 6.0)}))
+   # [[1. 2. 0.]
+   #  [2. 3. 4.]
+   #  [0. 4. 5.]]
+
+The variable of a structured matrix carries its structure, under the matrix's name: the solvers'
+messages name its entries as entries of the matrix (``S[2, 1]``), and a variable with the same name
+and another structure is a different expression, which cannot be used with it in one problem or
+one derivative.
+
+A structured matrix can also be built from given pieces, each a variable, a parameter, a constant
+or any expression: :func:`tc.symmetric_from <pytenscalc.symbolic.structured.symmetric_from>` takes
+the diagonal and the entries below it, and
+:func:`tc.structured_from <pytenscalc.symbolic.structured.structured_from>` any pattern, whose
+numbers index the entries of the pieces joined in order. A constant piece removes unknowns and
+constraints, for example a unit diagonal:
+
+.. code-block:: python
+
+   o = tc.variable("o", 3)  # the entries below the diagonal
+   C = tc.symmetric_from(tc.ones(3), o)  # a 3 x 3 symmetric matrix with unit diagonal
+   diagonals = tc.variable("diagonals", 2)  # the entries above and below the diagonal
+   T = tc.structured_from([[0, 1, -1], [2, 0, 1], [-1, 2, 0]], [tc.ones(1), diagonals])  # tridiagonal Toeplitz
+
+The pieces are plain expressions: they are set and passed to the solvers as any other, and the
+solvers' messages name their own entries, not the matrix's.
+
+The function :func:`~pytenscalc.symbolic.shaping.diag` builds a diagonal matrix from a vector (or
+extracts the diagonal of a square matrix), and the function
+:func:`~pytenscalc.symbolic.shaping.vec2tensor` builds other structured matrices from the entries of
+a vector. With ``v`` an optimization variable, these matrices are optimization variables with a
+structure: the solver only works with the entries of ``v``.
+
+- Diagonal matrix:
+
+  .. code-block:: python
+
+     N = 4
+     d = tc.variable("d", N)
+     D = tc.diag(d)  # N-by-N, with d on the diagonal
+
+- Lower-triangular matrix:
+
+  .. code-block:: python
+
+     i, j = np.tril_indices(N)  # subscripts of the lower triangle
+     v = tc.variable("v", len(i))
+     L = tc.vec2tensor(v, (N, N), np.stack([i, j], axis=1))
+     print(tc.evaluate(L, {"v": np.arange(1, 11)}))
+     # [[ 1.  0.  0.  0.]
+     #  [ 2.  3.  0.  0.]
+     #  [ 4.  5.  6.  0.]
+     #  [ 7.  8.  9. 10.]]
+
+- Symmetric matrix, from the same entries of the lower triangle, copied above the diagonal (a
+  symmetric matrix built by ``tc.symmetric("S", N)``, above, is simpler):
+
+  .. code-block:: python
+
+     below = np.flatnonzero(i > j)  # entries of v strictly below the diagonal
+     subscripts = np.concatenate([np.stack([i, j], axis=1), np.stack([j[below], i[below]], axis=1)])
+     S = tc.vec2tensor(tc.concatenate([v, v[below]]), (N, N), subscripts)
+     print(tc.evaluate(S, {"v": np.arange(1, 11)}))
+     # [[ 1.  2.  4.  7.]
+     #  [ 2.  3.  5.  8.]
+     #  [ 4.  5.  6.  9.]
+     #  [ 7.  8.  9. 10.]]
+
+- Matrix with the :term:`sparsity pattern` of a known matrix ``P``:
+
+  .. code-block:: python
+
+     P = np.array([[1, 0, 2], [0, 3, 0]])
+     rows, columns = np.nonzero(P)
+     p = tc.variable("p", len(rows))
+     Q = tc.vec2tensor(p, P.shape, np.stack([rows, columns], axis=1))
+     print(Q.shape)  # (2, 3)
+
+The next paragraph and its example matter mainly for large problems on the ``"c-blocks"``
+:term:`backend`, and can be skipped on a first read. Subscripts that follow a regular pattern (a slice, a diagonal, a sub-block)
+are stored as an :class:`~pytenscalc.symbolic.affine.AffineBlock`: the subscripts ``start + k_0
+steps[0] + k_1 steps[1] + ...`` for ``0 <= k_i < counts[i]``, the first coordinate the fastest. A
+block can also be given directly, which avoids listing the subscripts of a large tensor:
+
+.. code-block:: python
+
+   u = tc.variable("u", N - 1)
+   # the entries of u on the first diagonal above the main one: (k, k + 1), k = 0, ..., N - 2
+   U = tc.vec2tensor(u, (N, N), tc.AffineBlock((0, 1), ((1, 1),), (N - 1,)))
+   print(U.same_as(tc.diag(u, 1)))  # True
+
+The derivatives of an expression of a structured matrix are taken with
+respect to the variable of its free entries, as for any variable. For a symmetric matrix
+:math:`S` and a scalar :math:`f`, the derivative with respect to the free entry of :math:`(i, j)`
+is
+
+.. math::
+
+   g_{ij} = G_{ij} + G_{ji} \quad (i \ne j), \qquad g_{ii} = G_{ii},
+
+where :math:`G` is the gradient with all the entries of :math:`S` independent: the free entry
+moves :math:`S_{ij}` and :math:`S_{ji}` together. These are the derivatives a :term:`Newton step` in the
+free entries needs. Halving the off-diagonal entries gives :math:`(G + G^\top)/2`, the gradient in
+the inner product :math:`\mathrm{trace}(U^\top V)` of symmetric matrices, which matrix-calculus
+texts use:
+
+.. code-block:: python
+
+   s, S = tc.symmetric("S", 2)
+   B = np.array([[1.0, 2.0], [4.0, 3.0]])
+   g = tc.evaluate(tc.gradient(tc.trace(tc.constant(B) @ S), s), {"S": np.eye(2)})
+   print(g)  # [1. 6. 3.]: G = B' = [[1, 4], [2, 3]], with G[1, 0] + G[0, 1] = 6

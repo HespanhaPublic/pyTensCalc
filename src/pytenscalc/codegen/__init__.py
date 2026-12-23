@@ -5,10 +5,10 @@
 - ``backends/``: one subpackage per target (``python``, ``c``; ``jax`` planned).
 """
 
-from .backends.c import compile_c, generate_c
+from .backends.c import COptions, compile_c, generate_c
 from .backends.python import compile_python, generate_python
 from .core import (
-    CSparse,
+    Computation,
     Graph,
     InstructionTable,
     ScalarGroups,
@@ -20,7 +20,8 @@ from .core import (
 )
 
 __all__ = [
-    "CSparse",
+    "COptions",
+    "Computation",
     "Graph",
     "InstructionTable",
     "ScalarGroups",

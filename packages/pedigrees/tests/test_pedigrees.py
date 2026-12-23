@@ -143,7 +143,8 @@ def test_remove_and_clear(tmp_path: Path) -> None:
     calls: list[Path] = []
     entries = [cache.get_or_build("a", {"n": n}, _builder(calls)) for n in range(3)]
     cache.remove(entries[0])
-    assert [e.folder for e in cache.entries()] == [e.folder for e in entries[1:]]
+    # as sets: entries built within the clock's resolution have no order
+    assert {e.folder for e in cache.entries()} == {e.folder for e in entries[1:]}
     assert cache.clear(lambda e: e.parameters["n"] == 2) == 1
     assert cache.clear() == 1
     assert cache.entries() == []

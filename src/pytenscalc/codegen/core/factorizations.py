@@ -38,10 +38,16 @@ from typing import Any
 
 import numpy as np
 
-from .scalarize import InstructionTable, Sparsity, _sparsity
+from .scalarization import InstructionTable, Sparsity, _sparsity
 
 # a sparse matrix of instruction ids: one dict (column -> instruction) per row
 Rows = list[dict[int, int]]
+
+LDL_NEEDS_PIVOTING = (
+    "ldl needs pivoting: a pivot of the matrix is always zero. In your own computation, use tc.lu "
+    "instead of tc.ldl. In a solver, keep the regularization of the Newton matrix (any value of "
+    'the option regularization but "none")'
+)
 
 
 @dataclass
@@ -366,9 +372,7 @@ def _ldl(
         pairs = [(lower[column][k], v[k]) for k in sorted(v)]
         head = (a[column][column],) if column in a[column] else ()
         if not head and not pairs:
-            raise ValueError(
-                "ldl needs pivoting: use lu instead of ldl, or make sure the diagonal is not zero"
-            )
+            raise ValueError(LDL_NEEDS_PIVOTING)
         diagonal.append(_dot(table, head, pairs, None))
         below = {i for i in a[column] if i > column}
         for k in v:
@@ -488,10 +492,7 @@ def factorize_pattern(
                 pattern |= below[child]
             pattern.discard(column)
             if column not in a[column] and not has_lower[column]:
-                raise ValueError(
-                    "ldl needs pivoting: use lu instead of ldl, or make sure the diagonal is not "
-                    "zero"
-                )
+                raise ValueError(LDL_NEEDS_PIVOTING)
             below[column] = pattern
             if pattern:
                 children[min(pattern)].append(column)
@@ -550,7 +551,7 @@ def solve_pattern(factor: FactorSparsity, b: Sparsity, table: InstructionTable) 
     """
     n = factor.n
     if not b.shape or b.shape[0] != n:
-        raise ValueError(f"mldivide: incompatible shapes {factor.shape} and {b.shape}")
+        raise ValueError(f"solve: incompatible shapes {factor.shape} and {b.shape}")
     if b.nnz == 0:
         return _sparsity(b.shape, [], [])
     m = int(np.prod(b.shape[1:], dtype=np.int64))
@@ -598,7 +599,7 @@ def solve(factor: FactorSparsity, b: Sparsity, table: InstructionTable) -> Spars
     """
     n = factor.n
     if not b.shape or b.shape[0] != n:
-        raise ValueError(f"mldivide: incompatible shapes {factor.shape} and {b.shape}")
+        raise ValueError(f"solve: incompatible shapes {factor.shape} and {b.shape}")
     if b.nnz == 0:
         return _sparsity(b.shape, [], [])
     m = int(np.prod(b.shape[1:], dtype=np.int64))

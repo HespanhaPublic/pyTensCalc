@@ -19,7 +19,7 @@ control over a forward horizon of ``T`` samples (MPC), as one saddle-point probl
 parameters, the noise is ``n = x1 - yPast`` over the past, and the states ``x(-L+1), ..., x(T)``
 are latent variables defined by the dynamics discretized by forward Euler.
 
-As in the MATLAB example, the solver is generated in C (``cmex2equilibriumLatentCS``), cold-started
+As in the MATLAB example (``cmex2equilibriumLatentCS``), the solver is generated in C, cold-started
 from small random values, then warm-started at each step from the shifted solution, moved away from
 the bounds. The first ``L`` steps apply a zero control and only collect measurements. The applied
 control, plus a random disturbance, drives the continuous-time model for one sampling time
@@ -39,14 +39,15 @@ results are compared with TensCalc's.
 
 Run from the repository root with::
 
-    uv run python examples/mpcmhe_dcmotor.py [--minmax] [mpcmhe_dcmotor_tenscalc.mat] \
+    uv run python examples/mpcmhe_dcmotor.py [--equilibrium] [mpcmhe_dcmotor_tenscalc.mat] \
         [--plot [FOLDER]] [--show]
 
-With ``--minmax``, the same saddle point is solved by the min-max solver (``tc.minmax``): the
-states ``x(-L+1), ..., x(T)`` are then the maximizer's variables and the dynamics its equality
-constraints, which may depend on the minimizer's variables. Its Newton matrix is symmetric and
-factored by LDL, without the LU or the normal equations of the equilibrium solver. Both
-formulations are kept: they must reach the same saddle point, a check of each other.
+By default, the saddle point is solved by the min-max solver (``tc.minmax``): the states
+``x(-L+1), ..., x(T)`` are then the maximizer's variables and the dynamics its equality constraints,
+which may depend on the minimizer's variables. Its Newton matrix is symmetric and factored by LDL,
+without the LU or the normal equations of the equilibrium solver. With ``--equilibrium``, or with
+the reference file, it is solved as in the MATLAB example, by the equilibrium solver. Both formulations
+are kept: they must reach the same saddle point, a check of each other.
 """
 
 from __future__ import annotations
@@ -333,7 +334,7 @@ def simulate(state: np.ndarray, control: float) -> np.ndarray:
 
 def main(
     reference: Path | None,
-    formulation: str = "equilibrium",
+    formulation: str = "minmax",
     plots: plotting.Plots | None = None,
 ) -> None:
     """Run the closed loop, print a summary, compare with TensCalc's results and plot.
@@ -365,7 +366,7 @@ def main(
         xinit = X_INIT.copy()
         history = {
             name: []
-            for name in ("xinit", "u", "J", "status", "iterations", "time", "xEst", "y_past1")
+            for name in ("xinit", "u", "J", "reason", "iterations", "time", "xEst", "y_past1")
         }
         # every step, NaN before the first solve, for the plots
         trace = {name: [] for name in ("t", "ref", "y", "xEst", *COSTS, "iterations", "time")}
@@ -383,7 +384,7 @@ def main(
                 if not history["y_past1"]:
                     history["y_past1"].append(y_past)
                 history["J"].append(outputs["J"])
-                history["status"].append(int(result.status))
+                history["reason"].append(int(result.reason))
                 history["iterations"].append(result.iterations)
                 history["time"].append(result.time)
                 history["xEst"].append(outputs["xEst"])
@@ -393,9 +394,9 @@ def main(
                     trace[name].append(outputs[name])
                 trace["iterations"].append(result.iterations)
                 trace["time"].append(result.time)
-                if result.status != tc.Status.SUCCESS:
+                if not result.success:
                     raise RuntimeError(
-                        f"step {step + 1}: the optimization failed ({result.status})"
+                        f"step {step + 1}: the optimization failed ({result.message})"
                     )
                 control = outputs["uFuture"][0, 0]
                 start = {name: outputs[f"{name}Warm"] for name in ("x0", "x1", "u", "d")}
@@ -603,14 +604,15 @@ if __name__ == "__main__":
         help="the .mat file written by benchmarks/mpcmhe_dcmotor_tenscalc.m, to compare with",
     )
     parser.add_argument(
-        "--minmax",
+        "--equilibrium",
         action="store_true",
-        help="solve with the min-max solver instead of the equilibrium solver",
+        help="solve with the equilibrium solver, as the original example, instead of the min-max "
+        "solver (implied by the .mat file)",
     )
     plotting.add_arguments(parser)
     arguments = parser.parse_args()
     main(
         arguments.reference,
-        "minmax" if arguments.minmax else "equilibrium",
+        "equilibrium" if arguments.equilibrium or arguments.reference else "minmax",
         plotting.Plots("mpcmhe_dcmotor", arguments.plot, arguments.show),
     )

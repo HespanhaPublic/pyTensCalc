@@ -64,7 +64,7 @@ class TestL1L2Estimation:
 
     @pytest.mark.parametrize("backend", BACKENDS)
     def test_l2(self, backend, tmp_path):
-        cost = tc.norm2(self.measurement - self.position) + self.weight2 * tc.norm2(
+        cost = tc.sum_squares(self.measurement - self.position) + self.weight2 * tc.sum_squares(
             self.acceleration
         )
         solver = _make_solver(
@@ -74,7 +74,7 @@ class TestL1L2Estimation:
         )  # fmt: skip
         self._set_data(solver)
         solver.set_position(np.zeros(self.N))
-        assert solver.solve(mu0=0.1, max_iter=100).status == 0
+        assert solver.solve(mu0=0.1, max_iter=100).success
         reference = np.linalg.solve(
             np.eye(self.N) + 10 * self.second.T @ self.second, self.measured
         )
@@ -90,8 +90,8 @@ class TestL1L2Estimation:
         noise1abs = tc.variable("noise1abs", N)
         acceleration1abs = tc.variable("acceleration1abs", N - 2)
         cost = (
-            tc.norm2(self.measurement - self.position - noise1)
-            + self.weight2 * tc.norm2(self.acceleration - acceleration1)
+            tc.sum_squares(self.measurement - self.position - noise1)
+            + self.weight2 * tc.sum_squares(self.acceleration - acceleration1)
             + weight1noise * tc.sum(noise1abs)
             + weight1acceleration * tc.sum(acceleration1abs)
         )
@@ -103,7 +103,7 @@ class TestL1L2Estimation:
             parameters=[self.measurement, self.dt1, weight1acceleration, self.weight2,
                         weight1noise],
             outputs={"J": cost, "position": self.position},
-            options=tc.OptimizeOptions(verbose_level=0, scale_cost=1, desired_duality_gap=1e-3),
+            options=tc.OptimizeOptions(verbose_level=0, scale_cost=1, gap_tolerance=1e-3),
         )  # fmt: skip
         self._set_data(solver)
         solver.set_weight1acceleration(1.0)
@@ -114,7 +114,7 @@ class TestL1L2Estimation:
         solver.set_acceleration1(rng.random(N - 2))
         solver.set_noise1abs(np.full(N, 10.0))
         solver.set_acceleration1abs(np.full(N - 2, 10.0))
-        assert solver.solve(mu0=1.0, max_iter=100).status == 0
+        assert solver.solve(mu0=1.0, max_iter=100).success
 
         # minimizing over the l1 variables leaves Huber functions of the position
         def reduced_cost(p: np.ndarray) -> float:
@@ -137,7 +137,9 @@ def test_robust_regression_l1(backend, tmp_path):
     abs_theta = tc.variable("absTheta", n)
     y = tc.variable("y", m)
     H = tc.variable("H", m, n)
-    cost = tc.sqrt(tc.norm2(y - theta0 * tc.ones(m) - H @ theta)) + lambda_ * tc.sum(abs_theta)
+    cost = tc.sqrt(tc.sum_squares(y - theta0 * tc.ones(m) - H @ theta)) + lambda_ * tc.sum(
+        abs_theta
+    )
     solver = _make_solver(
         backend, tmp_path, "lasso", objective=cost, variables=[theta0, theta, abs_theta],
         constraints=[abs_theta > theta, abs_theta > -theta], parameters=[lambda_, y, H],
@@ -156,7 +158,7 @@ def test_robust_regression_l1(backend, tmp_path):
     solver.set_theta0(np.mean(y0 - H0 @ start))
     solver.set_theta(start)
     solver.set_absTheta(np.abs(start) + 1)
-    assert solver.solve(mu0=0.001, max_iter=100).status == 0
+    assert solver.solve(mu0=0.001, max_iter=100).success
     outputs = solver.get_outputs()
 
     # same problem in (theta0, theta, absTheta) with SLSQP
@@ -192,12 +194,12 @@ def test_distance_to_convex_hull(backend, tmp_path):
     solver = _make_solver(
         backend, tmp_path, "dist2convex", objective=cost, variables=[x],
         constraints=[tc.sum(x) == 1, x >= 0], parameters=[AA, bA2], outputs={"J": cost},
-        options=tc.OptimizeOptions(verbose_level=0, adjust_add_eye_to_hessian=False),
+        options=tc.OptimizeOptions(verbose_level=0, regularization="fixed"),
     )  # fmt: skip
     solver.set_AA(A0.T @ A0)
     solver.set_bA2(2 * A0.T @ b0)
     solver.set_x(np.full(N, 1 / 2 / N))
-    assert solver.solve(mu0=1.0, max_iter=30).status == 0
+    assert solver.solve(mu0=1.0, max_iter=30).success
     reference = scipy.optimize.minimize(
         lambda z: z @ A0.T @ A0 @ z - 2 * b0 @ A0 @ z,
         np.full(N, 1 / N),
@@ -212,7 +214,7 @@ def test_distance_to_convex_hull(backend, tmp_path):
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_matrix_game_as_linear_program(backend, tmp_path):
     """Value of the matrix game of ``TCgames.m`` (player 1 minimizes ``u' A d``), written as a
-    linear program: the Hessian is zero, so the solver relies on ``add_eye_to_hessian``."""
+    linear program: the Hessian is zero, so the solver relies on ``initial_regularization``."""
     rows, columns = 12, 6
     A0 = np.random.default_rng(5).random((rows, columns))
     A = tc.variable("A", rows, columns)
@@ -226,7 +228,7 @@ def test_matrix_game_as_linear_program(backend, tmp_path):
     solver.set_A(A0)
     solver.set_u(np.full(rows, 1 / rows))
     solver.set_v(A0.max() + 1)
-    assert solver.solve(mu0=1.0, max_iter=100).status == 0
+    assert solver.solve(mu0=1.0, max_iter=100).success
     outputs = solver.get_outputs()
     reference = scipy.optimize.linprog(
         np.r_[np.zeros(rows), 1.0],
@@ -255,7 +257,7 @@ def test_mpc_dcmotor(backend, tmp_path):
     x_warm, u_warm = example.cold_start(horizon)
     ref = example.reference_angle(example.SAMPLING_TIME * np.arange(horizon))  # shape: (horizon,)
     solver.set(ref=ref, xinit=example.X_INIT, u=u_warm, x=x_warm)
-    assert solver.solve(mu0=example.MU0, max_iter=example.MAX_ITER).status == 0
+    assert solver.solve(mu0=example.MU0, max_iter=example.MAX_ITER).success
     outputs = solver.get_outputs()
 
     Ts = example.SAMPLING_TIME
@@ -318,7 +320,7 @@ def test_mpc_quadcopter(backend, tmp_path):
         u=u_start,
         positive2=positive2_start,
     )
-    assert solver.solve(mu0=example.MU0, max_iter=example.MAX_ITER).status == 0
+    assert solver.solve(mu0=example.MU0, max_iter=example.MAX_ITER).success
     outputs = solver.get_outputs()
 
     Ts = example.SAMPLING_TIME
@@ -406,7 +408,7 @@ def test_mpcmhe_dcmotor(backend, formulation, tmp_path):
     y_past = (0.2 + 0.3 * times + 0.01 * np.cos(7 * times))[None, :]  # shape: (1, backward)
     t = backward * example.SAMPLING_TIME
     result, outputs = example.solve(solver, start, u_past, y_past, t, horizon)
-    assert result.status == 0
+    assert result.success
     outputs = {name: np.asarray(value) for name, value in outputs.items()}  # JAX arrays too
 
     Ts = example.SAMPLING_TIME
@@ -449,7 +451,10 @@ def test_mpcmhe_dcmotor(backend, formulation, tmp_path):
         bounds=[(None, None)] * 2 + [(-example.MAX_D[0], example.MAX_D[0])] * (backward + horizon),
         options=options,
     )
-    assert best_u.success and best_d.success
+    # with tolerances this tight and gradients by finite differences, L-BFGS-B may stop with an
+    # abnormal line search (status 2) at the precision of the rounding, depending on the last bits
+    # of its input; the values below check the optimum
+    assert best_u.status in (0, 2) and best_d.status in (0, 2)
     # the interior point stops at a duality gap of about 1e-5
     assert outputs["J"] == pytest.approx(best_u.fun, abs=1e-5)
     assert outputs["J"] == pytest.approx(-best_d.fun, abs=1e-5)
@@ -465,8 +470,10 @@ def test_mpcmhe_unicycle(backend, formulation, tmp_path):
     from two random starts, which must reach the same equilibrium; checked by the minimizer's
     local best response (SLSQP from a perturbed point) and the maximizer's first-order conditions;
     with the equilibrium solver (latent states) and with the min-max solver (states as the
-    maximizer's variables), which must both pass."""
+    maximizer's variables), which must both pass. The point is not a local saddle (the evader's
+    cost has a direction of positive curvature), which only the min-max solver checks."""
     example = mpcmhe_unicycle
+    expected = tc.ExitReason.WRONG_INERTIA if formulation == "minmax" else tc.ExitReason.SUCCESS
     horizon, backward = 12, 8
     solver_class = example.build_solver(
         tmp_path if backend.startswith("c") else None,
@@ -490,7 +497,7 @@ def test_mpcmhe_unicycle(backend, formulation, tmp_path):
     for seed in (0, 1):
         start = example.cold_start(np.random.default_rng(seed), x_now, horizon, backward)
         result, outputs = example.solve(solver, start, u_past, y_past)
-        assert result.status == 0
+        assert result.reason == expected
         solutions.append({name: np.asarray(value) for name, value in outputs.items()})
     assert solutions[0]["J"] == pytest.approx(solutions[1]["J"], rel=1e-6)
     np.testing.assert_allclose(solutions[0]["uFuture"], solutions[1]["uFuture"], atol=1e-4)

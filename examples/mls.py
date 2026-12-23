@@ -88,7 +88,7 @@ def main() -> None:
     B = tc.variable("B", N, k)
     X = tc.variable("X", n, k)
     Y = A @ X - B
-    J = tc.norm2(Y) / N
+    J = tc.sum_squares(Y) / N
 
     stream = np.random.RandomState(5489)  # MATLAB's RandStream('mt19937ar','Seed',0)
     this_A = matlab_rand(stream, N, n)  # shape: (N, n)
@@ -115,10 +115,10 @@ def main() -> None:
     outputs = solver.get_outputs()
     Ju_star, Xu_star = outputs["J"], outputs["X"]
     print(
-        f"status = {result.status}, iterations = {result.iterations}, "
+        f"{result.reason.name}, iterations = {result.iterations}, "
         f"time = {1000 * result.time:.1f}ms, cost = {Ju_star:g}"
     )
-    assert result.status == tc.Status.SUCCESS
+    assert result.success
     reference, *_ = np.linalg.lstsq(this_A, this_B, rcond=None)
     np.testing.assert_allclose(Xu_star, reference, atol=1e-6)
 
@@ -141,10 +141,10 @@ def main() -> None:
     outputs = solver.get_outputs()
     Jc_star, Xc_star = outputs["J"], outputs["X"]
     print(
-        f"status = {result.status}, iterations = {result.iterations}, "
+        f"{result.reason.name}, iterations = {result.iterations}, "
         f"time = {1000 * result.time:.1f}ms, cost = {Jc_star:g}"
     )
-    assert result.status == tc.Status.SUCCESS
+    assert result.success
     reference = np.stack(
         [
             scipy.optimize.lsq_linear(this_A, this_B[:, j], bounds=(0, 0.05), tol=1e-12).x

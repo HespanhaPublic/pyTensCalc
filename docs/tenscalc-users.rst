@@ -3,7 +3,7 @@ Guide for TensCalc users
 
 This page is for readers who know `TensCalc <https://github.com/hespanha/tenscalc>`_, the MATLAB
 toolbox that pyTensCalc ports. It lists the names that changed, the conventions that follow Python
-and numpy rather than MATLAB, what is not ported, and where results can differ from TensCalc's.
+and numpy rather than MATLAB, and where results can differ from TensCalc's.
 :doc:`differences` compares the solvers' algorithms with the published ones.
 
 The examples on this page use the package under its usual short name:
@@ -43,7 +43,7 @@ available as ``tc.<name>`` after ``import pytenscalc as tc``, except where a mod
    * - ``X^k`` (``mpower``)
      - ``tc.matrix_power(X, k)``
    * - ``A\b``, ``b/A``
-     - ``tc.mldivide(A, b)``, ``tc.mrdivide(b, A)``
+     - ``tc.solve(A, b)``, ``tc.mrdivide(b, A)``
    * - ``X(i,j)``, ``X(i,j)=Y``
      - ``X[i - 1, j - 1]``, ``tc.subsasgn(X, (i - 1, j - 1), Y)``
    * - ``[X;Y]``, ``[X,Y]``, ``cat(d,X,Y)``
@@ -57,18 +57,21 @@ available as ``tc.<name>`` after ``import pytenscalc as tc``, except where a mod
    * - ``X==Y``, ``X>=Y``, ``X<=Y``
      - ``X == Y``, ``X >= Y``, ``X <= Y`` (constraints, as in TensCalc)
    * - ``mge``, ``mle``
-     - ``tc.matrix_ge``, ``tc.matrix_le`` (which ``tc.optimize`` accepts, unlike TensCalc's
-       solvers)
-   * - ``tprod``, ``vec2tensor``, ``norm``, ``norm1``, ``norm2``, ``norminf``, ``clp``, ``full``,
-       ``diag``, ``trace``, ``reshape``
+     - ``tc.matrix_ge``, ``tc.matrix_le`` (which ``tc.optimize``, ``tc.equilibrium`` and
+       ``tc.minmax`` accept, unlike TensCalc's solvers)
+   * - ``tprod``, ``vec2tensor``, ``norm``, ``norm1``, ``norminf``, ``diag``, ``trace``, ``reshape``
      - the same names; ``tc.einsum`` is offered besides ``tc.tprod``
+   * - ``norm2``, ``clp``, ``full``
+     - ``tc.sum_squares``, ``tc.largest_step``, ``tc.as_dense``
    * - ``ldl``, ``lu``, ``lu_sym``, ``chol``, ``ldl_l``, ``ldl_d``, ``lu_l``, ``lu_u``, ``lu_d``,
        ``det``, ``logdet``, ``traceinv``, ``inv``
      - the same names
-   * - ``exp``, ``log``, ``sqr``, ``cube``, ``relu``, ``srelu``, ``heaviside``, ... and
+   * - ``exp``, ``log``, ``cube``, ``relu``, ``heaviside``, ... and
        ``componentwise(X,fun,cfun)``
      - the same names; ``tc.register`` adds a new componentwise function, then
        ``tc.componentwise(X, name)`` applies it
+   * - ``sqr``, ``srelu``, ``sheaviside``
+     - ``tc.square``, ``tc.softplus``, ``tc.sigmoid``
    * - ``gradient(f,x)``
      - ``tc.gradient(f, x)`` (or ``f.gradient(x)``)
    * - ``[h,g]=hessian(f,x)``
@@ -80,7 +83,7 @@ available as ``tc.<name>`` after ``import pytenscalc as tc``, except where a mod
    * - ``disp(X)``, ``str(X)``
      - ``print(X)``, ``tc.to_string(X)``
    * - ``csparse``, ``declareSet``, ``declareGet``, ``declareCopy``
-     - ``pytenscalc.codegen.CSparse``, with ``declare_set``, ``declare_get``, ``declare_copy``
+     - ``pytenscalc.codegen.Computation``, with ``declare_set``, ``declare_get``, ``declare_copy``
    * - ``class2compute``, ``cmex2compute``
      - ``pytenscalc.codegen.compile_python``, ``pytenscalc.codegen.compile_c``
    * - ``class2optimizeCS``, ``cmex2optimizeCS``
@@ -89,6 +92,9 @@ available as ``tc.<name>`` after ``import pytenscalc as tc``, except where a mod
      - ``tc.equilibrium``
    * - ``class2minmaxCS``, ``cmex2minmaxCS``
      - ``tc.minmax``
+   * - ``tsIntegral``, ``tsDerivative``, ``tsODE``, ... (time series)
+     - the module :mod:`pytenscalc.timeseries`, without the prefix (``integral``, ``derivative``,
+       ``ode``; see :ref:`optimization-mpc`)
 
 The TensCalc constructors are also kept under their own names: ``tc.Tvariable``,
 ``tc.Tconstant``, ``tc.Tzeros``, ``tc.Tones`` and ``tc.Teye`` are the same functions as
@@ -193,12 +199,11 @@ respect to them (see :ref:`basics-structured`).
 Expressions are immutable values
 --------------------------------
 
-TensCalc keeps every expression in a global table, and ``Tcalculus.clear`` empties it.
-pyTensCalc has no global table: an expression is an immutable
+An expression is an immutable
 :class:`~pytenscalc.symbolic.node.Expression` that holds its operands, and identical
 subexpressions are recognized by a structural hash (``X.key``, ``X.same_as(Y)``). Two variables
-with the same name and shape are the same variable, even when created separately; nothing needs to
-be cleared between problems.
+with the same name and shape are the same variable, even when created separately, and nothing
+needs to be cleared between problems.
 
 .. code-block:: python
 
@@ -209,22 +214,23 @@ Since ``==`` builds a constraint, use ``same_as`` to compare expressions.
 Solvers
 -------
 
-The function :func:`~pytenscalc.solvers.optimize.optimize` replaces both ``class2optimizeCS`` and
+The function :func:`~pytenscalc.solvers.optimize_solver.optimize` replaces both ``class2optimizeCS`` and
 ``cmex2optimizeCS``: its argument ``backend`` chooses the generated code (``"python"`` for dense
 numpy arrays, ``"python-sparse"`` and ``"python-scipy"`` for sparse storage in numpy and SciPy,
-``"jax"`` for JAX arrays, ``"c"`` for scalarized C code with the solver loop in C, ``"c-blocks"``
+``"c"`` for scalarized C code with the solver loop in C, ``"c-blocks"``
 for C code written as loops over blocks). Its arguments take Python names
 (``variables`` for ``optimizationVariables``, ``outputs`` for ``outputExpressions``, a dictionary
 by name), and the solver options are a
-:class:`~pytenscalc.solvers.options.OptimizeOptions` with snake-case names (``grad_tolerance`` for
-``gradTolerance``, ``add_eye_to_hessian`` for ``addEye2Hessian``). It returns a class, whose
+:class:`~pytenscalc.solvers.options.OptimizeOptions` (the table below gives
+their names). It returns a class, whose
 instances have:
 
 - ``set_<name>`` for each parameter and each variable (TensCalc's ``setP_<name>`` and
   ``setV_<name>``), and ``set(**values)`` to set several at once;
-- ``solve(mu0, max_iter, add_eye_to_hessian)``, which returns a
-  :class:`~pytenscalc.solvers.ipm_solver.SolveResult` with ``status`` (a
-  :class:`~pytenscalc.solvers.ipm_solver.Status` flag with TensCalc's bit values), ``iterations``
+- ``solve(mu0, max_iter, initial_regularization)``, which returns a
+  :class:`~pytenscalc.solvers.result.SolveResult` with ``success``, ``reason`` (one
+  :class:`~pytenscalc.solvers.result.ExitReason`, where TensCalc has a bit mask), the final gradient, gap and
+  other values of the exit tests, ``iterations``
   and ``time``;
 - ``get_outputs()``, which returns a dictionary of the outputs, by name.
 
@@ -246,7 +252,7 @@ instances have:
 
    b = tc.variable("b", 3)
    LeastSquares = tc.optimize(
-       tc.norm2(x - b),
+       tc.sum_squares(x - b),
        variables=[x],
        constraints=[x >= 0],
        parameters=[b],
@@ -257,15 +263,50 @@ instances have:
    solver = LeastSquares()
    solver.set(b=np.array([1.0, -2.0, 3.0]), x=np.ones(3))
    result = solver.solve(mu0=1.0, max_iter=200)
-   assert result.status == tc.Status.SUCCESS
+   assert result.success
    np.testing.assert_allclose(solver.get_outputs()["x"], [1.0, 0.0, 3.0], atol=1e-3)
 
 Output expressions may use TensCalc's placeholders for the solver's values (``lambda1_``,
-``nu1_``, ``mu_``, ``Hess_``, ...): the docstring of :func:`~pytenscalc.solvers.optimize.optimize`
-lists those that exist. :func:`~pytenscalc.solvers.equilibrium.equilibrium` and
-:func:`~pytenscalc.solvers.minmax.minmax` follow the same pattern, with
+``nu1_``, ``mu_``, ``Hess_``, ...): the docstring of :func:`~pytenscalc.solvers.optimize_solver.optimize`
+lists those that exist. :func:`~pytenscalc.solvers.equilibrium_solver.equilibrium` and
+:func:`~pytenscalc.solvers.minmax_solver.minmax` follow the same pattern, with
 :class:`~pytenscalc.solvers.options.EquilibriumOptions` and
 :class:`~pytenscalc.solvers.options.MinmaxOptions`.
+
+The options that TensCalc also has:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 45 55
+
+   * - TensCalc
+     - pyTensCalc
+   * - ``gradTolerance``, ``equalTolerance``
+     - ``gradient_tolerance``, ``equalities_tolerance``
+   * - ``desiredDualityGap``
+     - ``gap_tolerance``
+   * - ``alphaMin``, ``alphaMax``
+     - ``min_step``, ``max_step``
+   * - ``coupledAlphas``
+     - ``same_step``
+   * - ``muFactorAggressive``, ``muFactorConservative``
+     - ``mu_factor_fast``, ``mu_factor_slow``
+   * - ``skipAffine``
+     - ``affine_step``, with the opposite value
+   * - ``delta``
+     - ``affine_exponent``
+   * - ``addEye2Hessian=false``
+     - ``regularization="none"``
+   * - ``adjustAddEye2Hessian=false``
+     - ``regularization="fixed"``
+   * - ``useInertia`` (``false`` or ``true``)
+     - ``regularization="curvature"`` or ``"inertia"``
+   * - ``addEye2HessianUtolerance``, ``addEye2HessianDtolerance``
+     - ``regularization_tolerance``, ``regularization_tolerance_max``
+   * - ``useLDL``
+     - ``factorization``, in ``tc.equilibrium``: ``"lu"`` or ``"normal_equations"``
+   * - ``scaleInequalities``, ``scaleCost``, ``solverVerboseLevel``
+     - ``scale_inequalities``, ``scale_cost``, ``verbose_level``
 
 Generated solvers are cached: a second call with the same problem, options, backend and class name
 loads the class without generating or compiling the code again. The cache is a folder
@@ -289,32 +330,6 @@ Computations
 - The C functions read and write values in row-major order (numpy's default), not in MATLAB's
   column-major order.
 
-What is not ported
-------------------
-
-- **Sensitivity variables** (``sensitivityVariables``, ``Tvars2optimizeCS``) and the rest of
-  ``ipmPD_CS.m``: the smaller Newton matrix (``smallerNewtonMatrix=true``). The options
-  ``smaller_newton_matrix`` and ``use_ldl`` exist with TensCalc's defaults (``False`` and
-  ``True``), and other values raise ``NotImplementedError``. The affine step of ``ipmPD_CS.m``
-  (``skip_affine=False``, with ``delta``) is ported, on top of the multiplicative update of
-  :math:`\lambda`, for every solver, but not in the JAX loop.
-- **Options that concern MATLAB** (Simulink libraries, the path of the dynamic library) have no
-  counterpart.
-- **The applications**: ``Tmpc``, ``Tmpcmhe``, ``TvariablesMPC``, ``@TCsysid``, ``nlss``,
-  ``TClasso`` and ``TCconvexOverbound``. The time-series functions ``ts*`` are ported, in the module
-  :mod:`pytenscalc.timeseries`, named without the prefix (``tsODE`` is ``ode``; see
-  :ref:`optimization-mpc`); its ``mid_point`` is the implicit mid-point rule, while TensCalc's
-  ``midPoint`` matches ``tsDerivative`` to ``f`` at the samples.
-- **Code targets**: the generated MATLAB code, cmex gateways and Simulink S-functions. The C code
-  is loaded in Python with ctypes, and also compiles alone (C99 and ``libm``). pyTensCalc adds a
-  JAX backend (``backend="jax"``), which TensCalc does not have.
-- **Symbolic functions**: ``compose``, ``interpolate``, ``Ginterpolate``, ``Hinterpolate`` and
-  ``pptrs``, and the gradient of ``interpolate``.
-- **Code generation**: ``declareAlias``, ``declareFunction`` and ``declareSave`` of ``csparse``;
-  the typical values that guide the LU ordering (``typical_subscripts``, ``typical_values``) (``tc.equilibrium``'s ``typical_instance`` sets the pivot order of its LU on ``"c"`` instead);
-  UMFPACK's atomic factorizations; the options for profiling, saving iterations and debugging the
-  convergence.
-
 Differences in results
 ----------------------
 
@@ -325,6 +340,9 @@ are compared:
   ``iter``. The backends factor the Newton matrix in different orders (the C backend with a
   fill-reducing ordering, the dense Python backend with none), so rounding differs and iteration
   counts can differ by one or two between backends.
+- **Regularization.** The default rule, ``regularization="inertia_refinement"``, is not TensCalc's;
+  ``regularization="curvature"`` is. The iterates, the number of Newton steps and, on nonconvex problems,
+  the solution can differ (:ref:`optimization-options`).
 - **Orderings of the factorizations.** The LDL and LU factorizations of the generated code use
   other orderings than MATLAB's ``symamd`` and ``lu``: on the C backends, a minimum degree ordering
   (or the stages, on ``c-blocks``) and SuperLU's ordering, chosen when the code is generated; on the
@@ -341,15 +359,19 @@ are compared:
 - **Diagonal of an LU factorization.** The function ``lu_d`` returns the diagonal of ``U``, with no
   change of sign (TensCalc's scalarized code negates it when the permutations are odd, its MATLAB
   code does not).
+- **NaN in minimums and maximums.** ``min``, ``max`` and ``norminf`` return NaN when any entry is
+  NaN, on every backend, as numpy's ``min`` and ``max`` do. MATLAB's ``min`` skips NaN, and
+  TensCalc's generated code returns NaN only when the last entry is NaN. A NaN pivot of the Newton
+  matrix then makes the solvers' smallest inequality NaN, which counts as outside.
 - **Rounding in C.** The function ``round`` rounds halves away from zero in the C backend, as C
   does; the Python backends round them to even, as numpy.
 - **Division in the** ``python-scipy`` **backend.** A sparse matrix divided by a dense one divides
   only its stored entries: where the matrix is structurally zero and the denominator is 0, the
   result is 0, not NaN.
-- **Operations TensCalc rejects.** ``mldivide`` of a matrix that is not factorized, and
-  ``mrdivide``, are scalarized with an LU factorization made on the fly; ``clp`` accepts an ``x``
-  that is structurally zero where ``dx`` is not; derivatives of ``atan``, ``srelu`` and
-  ``sheaviside`` exist at any order (TensCalc's third derivatives fail).
+- **Operations TensCalc rejects.** ``solve`` with a matrix that is not factorized, and
+  ``mrdivide``, are scalarized with an LU factorization made on the fly; ``largest_step`` accepts an ``x``
+  that is structurally zero where ``dx`` is not; derivatives of ``atan``, ``softplus`` and
+  ``sigmoid`` exist at any order (TensCalc's third derivatives fail).
 - **The C solver loop** is generated from pyTensCalc's Python loop, not taken from TensCalc's C
   templates; it prints only when compiled with a verbose flag (the option ``verbose_level``).
 - **LU in the equilibrium solver.** The C backend's LU uses pivots fixed when the code is
@@ -363,6 +385,9 @@ are compared:
   :class:`~pytenscalc.solvers.options.EquilibriumOptions`; 0 turns the first two off). Equilibria
   are then found to tighter tolerances than with TensCalc. The function ``lu`` takes the same
   threshold (``pivot_threshold``, 0 by default).
+
+- **Mid-point rule.** The method ``"mid_point"`` of :mod:`pytenscalc.timeseries` is the implicit mid-point
+  rule, while TensCalc's ``midPoint`` matches ``tsDerivative`` to ``f`` at the samples.
 
 pyTensCalc also fixes some errors found in TensCalc while porting it; these change results that a
 TensCalc user might compare:

@@ -21,7 +21,7 @@ are parameters, the noise is ``n = (x1, x2, x4, x5) - yPast`` over the past, and
 The cosine and sine of the heading make the problem nonlinear.
 
 As in the MATLAB example, the solver is generated in C (``cmex2equilibriumLatentCS``), but it
-factors the normal equations of the Newton system with LDL (``use_ldl=True``) instead of the Newton
+factors the normal equations of the Newton system with LDL (``factorization="normal_equations"``) instead of the Newton
 matrix with LU: TensCalc's C code, whose LU pivots are fixed when it is generated, fails at the
 first iteration, and the example asks to recreate the solver with pivots chosen from the Newton
 matrix it saved; pytenscalc's C code picks its LU pivots from random values, and its directions
@@ -44,17 +44,18 @@ TensCalc's.
 
 Run from the repository root with::
 
-    uv run python examples/mpcmhe_unicycle.py [--minmax] [mpcmhe_unicycle_tenscalc.mat] \
+    uv run python examples/mpcmhe_unicycle.py [--equilibrium] [mpcmhe_unicycle_tenscalc.mat] \
         [--plot [FOLDER]] [--show]
 
-With ``--minmax``, the same saddle point is solved by the min-max solver (``tc.minmax``): the
-states ``x(-L+1), ..., x(T)`` are then the maximizer's variables and the dynamics its equality
-constraints, which may depend on the minimizer's variables. Its Newton matrix is symmetric and
-factored by LDL, without the LU or the normal equations of the equilibrium solver. Both
-formulations are kept: they must reach the same saddle point, a check of each other.
+By default, the min-max solver (``tc.minmax``) solves the problem as one saddle point: the states
+``x(-L+1), ..., x(T)`` are then the maximizer's variables and the dynamics its equality constraints,
+which may depend on the minimizer's variables. Its Newton matrix is symmetric and factored by LDL,
+without the LU or the normal equations of the equilibrium solver. With ``--equilibrium``, or with
+the reference file, it is solved as in the MATLAB example, by the equilibrium solver. Both formulations
+are kept: with the same weights they must reach the same point, a check of each other.
 
-With ``--minmax``, the closed loop weighs the disturbance with ``LAMBDA_D_MINMAX = 50`` instead of
-``LAMBDA_D = 1``. With the forward horizon of ``T * SAMPLING_TIME = 8`` s, the evader's problem
+With the min-max solver, the closed loop weighs the disturbance with ``LAMBDA_D_MINMAX = 50``
+instead of ``LAMBDA_D = 1``. With the forward horizon of ``T * SAMPLING_TIME = 8`` s, the evader's problem
 (``u`` fixed) is concave only for ``lambda_d`` above about ``(2 * 8 / pi)^2 = 26``: below, a steady
 evader velocity, decreasing to 0 at the end of the horizon (``cos(pi t / 16)``), raises the future
 distance faster than the penalty on ``d``, only the speed bound ``|d| <= max_d`` keeps the evader's
@@ -86,7 +87,12 @@ NY = 4  # output size
 T = 80  # forward horizon length in time steps
 L = 30  # backward horizon length in time steps
 N_STEPS = 400  # steps of the closed loop, as in the MATLAB example (40 s)
-MU0 = 1e-1
+MU0 = 1e-1  # warm starts, and TensCalc's start (as its script)
+# the min-max closed loop's first solve, from a cold start: with 0.1 or 1, the min-max solver at
+# lambda_d = 50 fails from most random cold starts (the problem has several stationary points); with
+# 10, it converged from all 40 tried at lambda_d 35 to 60, to the lowest cost found (the equilibrium
+# formulation, at lambda_d = 1, converges from them with MU0)
+MU0_COLD = 10.0
 MAX_ITER = 500
 SAMPLING_TIME = 0.1
 SPEED = 1.0
@@ -94,7 +100,9 @@ MAX_U = 1.5
 MAX_D = 0.5
 LAMBDA_U = 1.0
 LAMBDA_D = 1.0
-LAMBDA_D_MINMAX = 50.0  # with --minmax: above (2 T Ts / pi)^2, about 26 (module docstring)
+LAMBDA_D_MINMAX = (
+    50.0  # with the min-max solver: above (2 T Ts / pi)^2, about 26 (module docstring)
+)
 LAMBDA_N = 1e3
 NOISE = 0.005  # standard deviation of the measurement noise
 X_INIT = np.array([0.0, 0.0, 0.0, 2 + L * SAMPLING_TIME * SPEED, 2.0])
@@ -197,11 +205,11 @@ def build_solver(
             parameters=parameters,
             outputs=outputs,
             options=tc.MinmaxOptions(
-                grad_tolerance=1e-7,
-                equal_tolerance=1e-8,
-                desired_duality_gap=1e-5,
+                gradient_tolerance=1e-7,
+                equalities_tolerance=1e-8,
+                gap_tolerance=1e-5,
                 scale_cost=0.0,
-                mu_factor_conservative=0.99,
+                mu_factor_slow=0.99,
                 verbose_level=verbose_level,
             ),
             backend=backend,
@@ -222,15 +230,15 @@ def build_solver(
         parameters=parameters,
         outputs=outputs,
         options=tc.EquilibriumOptions(
-            grad_tolerance=1e-7,
-            equal_tolerance=1e-8,
-            desired_duality_gap=1e-5,
+            gradient_tolerance=1e-7,
+            equalities_tolerance=1e-8,
+            gap_tolerance=1e-5,
             scale_cost=0.0,
-            mu_factor_conservative=0.99,
+            mu_factor_slow=0.99,
             # LDL of the normal equations W'W instead of LU: the C backend's LU, with pivots fixed
             # from random values, gives directions too inaccurate to converge here (TensCalc's
             # example recreates its solver with pivots chosen from the saved Newton matrix)
-            use_ldl=True,
+            factorization="normal_equations",
             verbose_level=verbose_level,
         ),
         backend=backend,
@@ -282,7 +290,11 @@ def cold_start(
 
 
 def solve(
-    solver: object, start: dict[str, np.ndarray], u_past: np.ndarray, y_past: np.ndarray
+    solver: object,
+    start: dict[str, np.ndarray],
+    u_past: np.ndarray,
+    y_past: np.ndarray,
+    mu0: float = MU0,
 ) -> tuple[object, dict[str, np.ndarray]]:
     """One solve of the MPC-MHE problem.
 
@@ -291,12 +303,14 @@ def solve(
         start (dict[str, np.ndarray]): the starting point, as returned by :func:`cold_start`.
         u_past (np.ndarray): the past controls, shape (NU, L).
         y_past (np.ndarray): the past measurements, shape (NY, L).
+        mu0 (float): the initial barrier parameter (``MU0_COLD`` for the min-max solver from a
+            cold start).
 
     Returns:
         tuple[object, dict[str, np.ndarray]]: the solver's result and its outputs.
     """
     solver.set(uPast=u_past, yPast=y_past, **start)
-    result = solver.solve(mu0=MU0, max_iter=MAX_ITER)
+    result = solver.solve(mu0=mu0, max_iter=MAX_ITER)
     outputs = solver.get_outputs()
     return result, outputs
 
@@ -324,7 +338,7 @@ def simulate(state: np.ndarray, control: float, disturbance: np.ndarray) -> np.n
 
 def main(
     reference: Path | None,
-    formulation: str = "equilibrium",
+    formulation: str = "minmax",
     plots: plotting.Plots | None = None,
 ) -> None:
     """Run the closed loop and print a summary.
@@ -359,29 +373,34 @@ def main(
             u_past = np.atleast_2d(matlab["uPast1"])  # shape: (NU, L)
             y_past = matlab["yPast1"]  # shape: (NY, L)
             result, outputs = solve(solver, matlab_start, u_past, y_past)
-            first_matlab = {"iterations": result.iterations, "status": result.status, **outputs}
+            first_matlab = {"iterations": result.iterations, "reason": result.reason, **outputs}
 
         xinit = X_INIT.copy()
         history = {
             name: []
             for name in (
                 *("xinit", "u", "d", "J", "Jerr2", "Ju2", "Jd2", "Jn2"),
-                *("status", "iterations", "time"),
+                *("reason", "iterations", "time"),
             )
         }
         u_past = np.zeros((NU, 0))
         y_past = np.zeros((NY, 0))
         start = None
+        cold = False  # whether start comes from cold_start (min-max only: see MU0_COLD)
         outputs = {"uFuture": np.zeros((NU, T)), "d": np.zeros((ND, L + T))}
         for step in range(N_STEPS):
             if y_past.shape[1] < L:  # not enough measurements: zero turning rate
                 start = matlab_start if matlab_start is not None else cold_start(rng, xinit)
+                cold = matlab_start is None and formulation == "minmax"
             else:
-                result, new_outputs = solve(solver, start, u_past, y_past)
-                history["status"].append(int(result.status))
+                result, new_outputs = solve(
+                    solver, start, u_past, y_past, MU0_COLD if cold else MU0
+                )
+                cold = False
+                history["reason"].append(int(result.reason))
                 history["iterations"].append(result.iterations)
                 history["time"].append(result.time)
-                if result.status == tc.Status.SUCCESS:
+                if result.success:
                     outputs = new_outputs
                 else:  # re-use the last solution, shifted by one sample
                     outputs = {
@@ -411,12 +430,12 @@ def main(
             xinit = simulate(xinit, control, disturbance)
 
     J = np.array(history["J"])
-    status = np.array(history["status"])
+    reasons = np.array(history["reason"])
     iterations = np.array(history["iterations"])
     times = 1e3 * np.array(history["time"])
     xinit = np.array(history["xinit"])  # shape: (N_STEPS, NX)
     distance = np.linalg.norm(xinit[:, :2] - xinit[:, 3:], axis=1)  # shape: (N_STEPS,)
-    print(f"{N_STEPS} steps, {len(J)} MPC-MHE solves, {np.sum(status != 0)} failed")
+    print(f"{N_STEPS} steps, {len(J)} MPC-MHE solves, {np.sum(reasons != 0)} failed")
     print(f"  first solve: J = {J[0]:.8g}, {iterations[0]} Newton steps")
     print(f"  later solves: {iterations[1:].min()} to {iterations[1:].max()} Newton steps")
     print(f"  solve times (ms): median {np.median(times):.3f}, max {times.max():.3f}")
@@ -543,14 +562,14 @@ def compare(
     Args:
         reference (Path): the ``.mat`` file written by ``mpcmhe_unicycle_tenscalc.m``.
         matlab (dict[str, object]): its contents.
-        first (dict[str, object]): the outputs, status and Newton steps of the first problem,
+        first (dict[str, object]): the outputs, exit reason and Newton steps of the first problem,
             solved from TensCalc's starting point with its past controls and measurements.
         history (dict[str, list]): the closed loop's history.
     """
     matlab_history = matlab["history"]
     print(f"comparison with TensCalc ({reference})")
     print(
-        f"  first solve (TensCalc's data): status {first['status']}, "
+        f"  first solve (TensCalc's data): {tc.ExitReason(first['reason']).name}, "
         f"J = {first['J']:.10g} (TensCalc {matlab['J1']:.10g}), "
         f"{first['iterations']} Newton steps (TensCalc {int(matlab['iter1']) - 1}), "
         f"max |uFuture - TensCalc| = {np.max(np.abs(first['uFuture'] - matlab['uFuture1'])):.2e}, "
@@ -561,7 +580,7 @@ def compare(
     backward = int(matlab["L"])
     J = np.array(history["J"][: steps - backward])
     matlab_J = np.atleast_1d(matlab_history.J)[backward:steps]
-    status = np.array(history["status"][: steps - backward])
+    reasons = np.array(history["reason"][: steps - backward])
     matlab_status = np.atleast_1d(matlab_history.status)[backward:steps]
     iterations = np.array(history["iterations"][: steps - backward])
     matlab_iterations = np.atleast_1d(matlab_history.iter)[backward:steps].astype(int) - 1
@@ -571,7 +590,7 @@ def compare(
     matlab_u = np.atleast_1d(matlab_history.u)[:steps]
     differences = np.abs(J - matlab_J) / np.maximum(np.abs(matlab_J), 1e-3)
     print(
-        f"  {steps} steps: failed solves {np.sum(status != 0)} "
+        f"  {steps} steps: failed solves {np.sum(reasons != 0)} "
         f"(TensCalc {np.sum(matlab_status != 0)})"
     )
     print(
@@ -601,14 +620,15 @@ if __name__ == "__main__":
         help="the .mat file written by benchmarks/mpcmhe_unicycle_tenscalc.m, to compare with",
     )
     parser.add_argument(
-        "--minmax",
+        "--equilibrium",
         action="store_true",
-        help="solve the saddle point with the min-max solver instead of the equilibrium solver",
+        help="solve with the equilibrium solver, as the original example, instead of the min-max "
+        "solver (implied by the .mat file)",
     )
     plotting.add_arguments(parser)
     arguments = parser.parse_args()
     main(
         arguments.reference,
-        "minmax" if arguments.minmax else "equilibrium",
+        "equilibrium" if arguments.equilibrium or arguments.reference else "minmax",
         plotting.Plots("mpcmhe_unicycle", arguments.plot, arguments.show),
     )

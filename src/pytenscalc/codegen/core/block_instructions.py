@@ -33,12 +33,12 @@ not with their sizes.
 
 **Scalar nodes.** The factorizations and solves (the first milestone keeps the scalar LDL), and
 nodes no rule computes exactly, are one ``scalar`` instruction: the scalar instructions of
-:mod:`~pytenscalc.codegen.core.scalarize` on the entries of their operands, written to the node's
+:mod:`~pytenscalc.codegen.core.scalarization` on the entries of their operands, written to the node's
 own storages. Each is counted in :attr:`BlockProgram.reasons`; the backend ``c-blocks`` warns
 (:class:`ScalarNodesWarning`) about those outside the factorizations (:func:`warn_scalar_nodes`).
 
 :func:`expand` turns a program into scalar instructions (an
-:class:`~pytenscalc.codegen.core.scalarize.InstructionTable`), for the tests: run by
+:class:`~pytenscalc.codegen.core.scalarization.InstructionTable`), for the tests: run by
 :func:`~pytenscalc.codegen.core.interpreter.run_instructions`, they give the values of
 ``scalarize`` to rounding (sums are taken in another order).
 
@@ -56,10 +56,10 @@ type                parameters              value (assigned, or combined with ``
 ``div``             None                    ``x[0] / x[1]``
 ``componentwise``   (name, parameters)      registered function of ``x[0]``
 ``min``, ``max``    None                    smallest/largest of ``x`` (and ``t``)
-``sqr``             None                    accumulated: ``t + x[0] ** 2``
+``square``          None                    accumulated: ``t + x[0] ** 2``
 ``max_abs``         None                    accumulated: ``max(t, |x[0]|)``
 ``any``, ``all``    None                    accumulated: ``t or x[0] != 0`` (and)
-``clp``             None                    accumulated: ``min(t, -x[0] / x[1])`` if
+``largest_step``    None                    accumulated: ``min(t, -x[0] / x[1])`` if
                                             ``x[1] < 0``
 ``scalar``          (node, storages)        the node by scalar instructions
 ==================  ======================  ===============================================
@@ -80,7 +80,8 @@ import numpy as np
 from ...symbolic.affine import AffineBlock
 from ...symbolic.componentwise import function
 from ...symbolic.constructors import constant_array
-from ...symbolic.node import Expression
+from ...symbolic.node import FACTORIZATION_KINDS as NODE_FACTORIZATION_KINDS
+from ...symbolic.node import FACTORIZATION_USES, Expression
 from .blocks import (
     MAX_SPLIT,
     BlockResult,
@@ -89,9 +90,12 @@ from .blocks import (
     _Join,
     _pieces,
     block_sparsities,
+    block_values_along,
+    form_bounds,
+    row_major_strides,
 )
-from .csparse import CSparse, Graph
-from .scalarize import (
+from .computation import Computation, Graph
+from .scalarization import (
     _ALIAS_KINDS,
     _FACTORIZATION_KINDS,
     InstructionTable,
@@ -102,7 +106,7 @@ from .scalarize import (
 
 # instruction types that combine with the target's entry when accumulating
 ACCUMULATING_TYPES: frozenset[str] = frozenset(
-    {"product", "sum", "min", "max", "sqr", "max_abs", "any", "all", "clp"}
+    {"product", "sum", "min", "max", "square", "max_abs", "any", "all", "largest_step"}
 )
 
 
@@ -319,12 +323,7 @@ def _copy(join: _Join) -> _Join:
 def _piece_forms(join: _Join, piece: _Piece) -> tuple[list[int], list[Form], Form]:
     """New coordinates for a piece's block: their ids, the forms of its subscripts and of its
     position in its storage."""
-    block = piece.block
-    ids = join.coordinates(block.counts)
-    forms = [
-        (block.start[axis], {k: step[axis] for k, step in zip(ids, block.steps) if step[axis]})
-        for axis in range(block.ndim)
-    ]
+    ids, forms = join.block_coordinates(piece.block)
     position = (
         piece.access.offset,
         {k: s for k, s in zip(ids, piece.access.strides) if s},
@@ -334,7 +333,7 @@ def _piece_forms(join: _Join, piece: _Piece) -> tuple[list[int], list[Form], For
 
 def _linear(forms: list[Form], shape: tuple[int, ...]) -> Form:
     """The row-major linear index of subscripts given by forms."""
-    strides = [math.prod(shape[a + 1 :]) for a in range(len(shape))]
+    strides = row_major_strides(shape)
     constant = sum(f[0] * s for f, s in zip(forms, strides))
     coefficients: dict[int, int] = {}
     for (_, f), s in zip(forms, strides):
@@ -343,20 +342,13 @@ def _linear(forms: list[Form], shape: tuple[int, ...]) -> Form:
     return constant, {k: v for k, v in coefficients.items() if v}
 
 
-def _form_bounds(form: Form, counts: dict[int, int]) -> tuple[int, int]:
-    constant, coefficients = form
-    low = constant + sum(min(0, v * (counts[k] - 1)) for k, v in coefficients.items())
-    high = constant + sum(max(0, v * (counts[k] - 1)) for k, v in coefficients.items())
-    return low, high
-
-
 def _may_meet(contribution: _Contribution, block: AffineBlock) -> bool:
     """False when the contribution's outputs certainly miss the block (bounding boxes)."""
     if contribution.linear or not contribution.outputs:
         return True
     low, high = block.bounds()
     for form, lo, hi in zip(contribution.outputs, low, high):
-        f_low, f_high = _form_bounds(form, contribution.join.counts)
+        f_low, f_high = form_bounds(form, contribution.join.counts)
         if f_high < lo or f_low > hi:
             return False
     return True
@@ -366,7 +358,7 @@ def _linear_run(piece: _Piece, shape: tuple[int, ...]) -> tuple[int, int, int, i
     """The piece as a run of linear indices stored in their order (see
     :attr:`_Contribution.run`), if it is one."""
     block = piece.block
-    strides = [math.prod(shape[a + 1 :]) for a in range(len(shape))]
+    strides = row_major_strides(shape)
     first = sum(s * t for s, t in zip(block.start, strides))
     if not block.counts:
         return first, 1, 1, piece.access.offset, 0
@@ -399,7 +391,7 @@ def _place_run(
     if (constant - first) % step or any(v % step for v in coefficients.values()):
         return False
     position = ((constant - first) // step, {k: v // step for k, v in coefficients.items()})
-    low, high = _form_bounds(position, join.counts)
+    low, high = form_bounds(position, join.counts)
     if high < 0 or low >= size:
         return None
     if low < 0 or high >= size:
@@ -481,20 +473,11 @@ def _place(
 def _slice(piece: _Piece, i: int) -> list[_Piece]:
     """The piece cut into its values along coordinate ``i`` (not normalized, so that the access
     keeps one stride per coordinate)."""
-    block = piece.block
-    steps = block.steps[:i] + block.steps[i + 1 :]
-    counts = block.counts[:i] + block.counts[i + 1 :]
-    strides = piece.access.strides[:i] + piece.access.strides[i + 1 :]
+    access = piece.access
+    strides = access.strides[:i] + access.strides[i + 1 :]
     return [
-        _Piece(
-            AffineBlock(
-                tuple(s + v * d for s, d in zip(block.start, block.steps[i])), steps, counts
-            ),
-            Access(
-                piece.access.storage, piece.access.offset + v * piece.access.strides[i], strides
-            ),
-        )
-        for v in range(block.counts[i])
+        _Piece(value, Access(access.storage, access.offset + v * access.strides[i], strides))
+        for v, value in enumerate(block_values_along(piece.block, i))
     ]
 
 
@@ -725,7 +708,7 @@ class _Builder:
         shape = node.shape
         blocks = self.program.blocks.sparsities[k].blocks
         if kind == "variable":
-            strides = [math.prod(shape[a + 1 :]) for a in range(len(shape))]
+            strides = row_major_strides(shape)
             plans: list[Access | list] = []
             for block in blocks:
                 offset = sum(s * t for s, t in zip(block.start, strides))
@@ -823,8 +806,8 @@ class _Builder:
                 combined = self.unary(second, lambda f: f, kind[:3], None)
                 plans += self.assemble(node, (block,), copies + combined, "combine", 0.0)
             return plans
-        if kind == "norm2":
-            contributions = self.unary(operands[0], lambda f: [], "sqr")
+        if kind == "sum_squares":
+            contributions = self.unary(operands[0], lambda f: [], "square")
             return self.assemble(node, blocks, contributions, "reduce", 0.0)
         if kind == "norminf":
             contributions = self.unary(operands[0], lambda f: [], "max_abs")
@@ -863,9 +846,9 @@ class _Builder:
                     steps.append(BlockInstruction(kind, 1, counts, target, (operand,), True))
                 plans.append(steps)
             return plans
-        if kind == "clp":
+        if kind == "largest_step":
             x, dx = operands
-            contributions = self.elementwise([x, dx], "clp", output=None)
+            contributions = self.elementwise([x, dx], "largest_step", output=None)
             covered: Counter[_Piece] = Counter()
             target = _Piece(AffineBlock(()), Access(-1, 0, ()))
             for c in contributions:
@@ -876,11 +859,11 @@ class _Builder:
                 if covered[piece] == piece.block.size:
                     continue
                 if covered[piece]:
-                    raise _Fallback("clp where x misses some entries of a block of dx")
+                    raise _Fallback("largest_step where x misses some entries of a block of dx")
                 # x is a structural zero over the whole piece
                 if not zero:
                     zero.append(_Piece(AffineBlock(()), Access(self.constant_storage(0.0), 0, ())))
-                contributions += self.elementwise([zero, [piece]], "clp", output=None)
+                contributions += self.elementwise([zero, [piece]], "largest_step", output=None)
             identity = float(np.finfo(float).max)
             return self.assemble(node, blocks, contributions, "reduce", identity)
         raise _Fallback(f"no rule for {kind}")
@@ -1163,7 +1146,7 @@ def _strictly_lower(block: AffineBlock) -> bool:
     """Whether every entry of a block of a matrix has row > column."""
     if block.ndim != 2:
         return False
-    low, _ = _form_bounds(
+    low, _ = form_bounds(
         (
             block.start[0] - block.start[1],
             {i: step[0] - step[1] for i, step in enumerate(block.steps)},
@@ -1382,7 +1365,10 @@ def _is_symmetric(
             pending.pop(partner)
         return True
     if kind == "tprod":
-        return _tprod_symmetric(node.op_parameters, operands, symmetric)
+        if _tprod_symmetric(node.op_parameters, operands, symmetric):
+            return True
+        flat = _flat_tprod(node.op_parameters, operands, graph)
+        return flat is not None and _tprod_symmetric(flat[0], flat[1], symmetric)
     if kind == "cat" and node.parameters == 0:
         rows = []
         for i in operands:
@@ -1437,6 +1423,54 @@ def _tprod_symmetric(
     return False
 
 
+MAX_FLAT_FACTORS = 5  # the most factors of a flattened tprod whose symmetry is checked
+
+
+def _flat_tprod(
+    labels: tuple[tuple[int, ...], ...], operands: list[int], graph: Graph
+) -> tuple[tuple[tuple[int, ...], ...], list[int]] | None:
+    """A ``tprod`` with its ``tprod`` operands replaced by their factors, as one product of more
+    factors (``(A' D) A`` as ``A' D A``), so that :func:`_tprod_symmetric` sees the symmetry of a
+    product built in steps. An operand's output labels become the labels it has in the outer
+    product, and its summed labels new summed labels.
+
+    Args:
+        labels (tuple[tuple[int, ...], ...]): the labels of each operand.
+        operands (list[int]): the operands' positions in the graph.
+        graph (Graph): the graph.
+
+    Returns:
+        tuple[tuple[tuple[int, ...], ...], list[int]] | None: the labels and operands of the flat
+        product; None when no operand is a ``tprod`` or the flat product has more than
+        ``MAX_FLAT_FACTORS`` factors.
+    """
+    if not any(graph.nodes[i].kind == "tprod" for i in operands):
+        return None
+    flat_labels: list[tuple[int, ...]] = []
+    flat_operands: list[int] = []
+    pending = list(zip(labels, operands))
+    fresh = min([0] + [a for label in labels for a in label]) - 1
+    while pending:
+        label, i = pending.pop(0)
+        node = graph.nodes[i]
+        if node.kind != "tprod":
+            flat_labels.append(label)
+            flat_operands.append(i)
+            continue
+        rename: dict[int, int] = {k + 1: a for k, a in enumerate(label)}
+        for inner_label, j in zip(node.op_parameters, graph.operands[i]):
+            renamed = []
+            for a in inner_label:
+                if a not in rename:  # a summed label of the inner product
+                    rename[a] = fresh
+                    fresh -= 1
+                renamed.append(rename[a])
+            pending.append((tuple(renamed), j))
+        if len(flat_operands) + len(pending) > MAX_FLAT_FACTORS:
+            return None
+    return tuple(flat_labels), flat_operands
+
+
 def _extend_renaming(
     rename: dict[int, int], source: tuple[int, ...], target: tuple[int, ...]
 ) -> dict[int, int] | None:
@@ -1464,7 +1498,7 @@ class ScalarNodesWarning(UserWarning):
 
 
 # nodes that are scalar by design: the factorizations and the solves and functions that use them
-FACTORIZATION_KINDS = ("ldl", "lu", "mldivide", "mrdivide", "inv", "det", "logdet", "traceinv")
+FACTORIZATION_KINDS = tuple(sorted(NODE_FACTORIZATION_KINDS | FACTORIZATION_USES))
 
 
 def scalar_fallbacks(program: BlockProgram) -> dict[str, int]:
@@ -1505,18 +1539,20 @@ def warn_scalar_nodes(program: BlockProgram) -> None:
     )
 
 
-def block_instructions(code: CSparse | Graph, blocks: BlockResult | None = None) -> BlockProgram:
+def block_instructions(
+    code: Computation | Graph, blocks: BlockResult | None = None
+) -> BlockProgram:
     """The block instructions of every node.
 
     Args:
-        code (CSparse | Graph): a computation, or its graph.
+        code (Computation | Graph): a computation, or its graph.
         blocks (BlockResult | None): the blocks of its nodes, if already computed (by
             :func:`~pytenscalc.codegen.core.blocks.block_sparsities`).
 
     Returns:
         BlockProgram: the program.
     """
-    graph = code.graph() if isinstance(code, CSparse) else code
+    graph = code.graph() if isinstance(code, Computation) else code
     if blocks is None:
         blocks = block_sparsities(graph)
     builder = _Builder(graph, blocks)
@@ -1672,8 +1708,9 @@ def _is_whole_copy(instruction: BlockInstruction, storages: list[Storage]) -> bo
 def _overlaps(access: Access, counts: tuple[int, ...], start: int, size: int) -> bool:
     """Whether the positions of an access may fall in ``start <= p < start + size`` (from the
     range of its positions)."""
-    low = access.offset + sum(min(0, s * (n - 1)) for s, n in zip(access.strides, counts))
-    high = access.offset + sum(max(0, s * (n - 1)) for s, n in zip(access.strides, counts))
+    low, high = form_bounds(
+        (access.offset, dict(enumerate(access.strides))), dict(enumerate(counts))
+    )
     return low < start + size and start <= high
 
 
@@ -1811,7 +1848,13 @@ def operations(table: InstructionTable, start: int = 0, end: int | None = None) 
             total += max(n - 1, 1)
         elif type_ in ("plus_sqr", "max_abs"):
             total += 2 * n - 1
-        elif type_ in ("clp", "plus_minus_dot", "minus_dot", "plus_minus_dot_div", "minus_dot_div"):
+        elif type_ in (
+            "largest_step",
+            "plus_minus_dot",
+            "minus_dot",
+            "plus_minus_dot_div",
+            "minus_dot_div",
+        ):
             total += n
         else:
             total += 1
@@ -1955,15 +1998,15 @@ def _accumulate(
             return value
         return table.add("sum", (1, 1), (current, value))
     xs = [term[0] for term in terms]
-    if type_ == "sqr":
+    if type_ == "square":
         value = table.add("plus_sqr", None, xs)
         return value if current == zero else table.add("sum", (1, 1), (current, value))
     if type_ in ("max_abs", "min", "max", "any", "all"):
         if type_ == "max_abs" and current == zero:
             return table.add("max_abs", None, xs)
         return table.add(type_, None, [current] + xs)
-    if type_ == "clp":
-        value = table.add("clp", None, [i for term in terms for i in term])
+    if type_ == "largest_step":
+        value = table.add("largest_step", None, [i for term in terms for i in term])
         return table.add("min", None, (current, value))
     raise NotImplementedError(f"accumulation of {type_}")
 

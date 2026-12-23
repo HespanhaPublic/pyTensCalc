@@ -11,7 +11,7 @@ import pytest
 import pytenscalc as tc
 from pytenscalc.codegen.core import factorizations
 from pytenscalc.codegen.core.orderings import grouped_ordering, pattern_blocks, row_groups
-from pytenscalc.codegen.core.scalarize import InstructionTable, _sparsity
+from pytenscalc.codegen.core.scalarization import InstructionTable, _sparsity
 
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="needs a C compiler")
 
@@ -94,7 +94,7 @@ def test_solvers_agree_with_either_ordering(backend: str, tmp_path) -> None:
     x = tc.variable("x", T)
     rng = np.random.default_rng(1)
     y0 = np.cumsum(rng.standard_normal(T)) / 4
-    cost = tc.norm2(x - y) + 10 * tc.norm2(x[1:] - x[:-1])
+    cost = tc.sum_squares(x - y) + 10 * tc.sum_squares(x[1:] - x[:-1])
     solutions = {}
     for ordering in ("minimum_degree", "grouped", "stages"):
         options = tc.OptimizeOptions(verbose_level=0, c_ldl_ordering=ordering)
@@ -113,7 +113,7 @@ def test_solvers_agree_with_either_ordering(backend: str, tmp_path) -> None:
         solver.set_y(y0)
         solver.set_x(np.zeros(T))
         result = solver.solve(max_iter=100)
-        assert result.status == tc.Status.SUCCESS
+        assert result.success
         solutions[ordering] = solver.get_outputs()["x"]
     np.testing.assert_allclose(solutions["grouped"], solutions["minimum_degree"], atol=1e-6)
     np.testing.assert_allclose(solutions["stages"], solutions["minimum_degree"], atol=1e-6)

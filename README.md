@@ -1,10 +1,16 @@
 # pyTensCalc
 
-Fast solvers for nonlinear constrained optimization over tensors, generated from formulas written in
-Python.
+Write an optimization problem as formulas in Python, and get a fast solver made for that problem.
+
+pyTensCalc is for problems that must be solved many times, with new data each time, such as choosing
+the next move of a robot or a vehicle from its latest measurements. You write what to minimize and
+the limits to respect; pyTensCalc works out the derivatives and generates the code of the solver, in
+C or in Python.
 
 Documentation: [pytenscalc.readthedocs.io](https://pytenscalc.readthedocs.io) (user guide, API
-reference, guide for TensCalc users).
+reference, guide for TensCalc users), with a
+[glossary](https://pytenscalc.readthedocs.io/en/latest/guide/glossary.html) of the terms of
+optimization it uses.
 
 ## What it does
 
@@ -12,23 +18,27 @@ pyTensCalc turns an optimization problem written as formulas into a solver speci
 problem. The variables and parameters can be arrays of any dimension (tensors); the cost and the
 constraints are written with numpy-like operators. pyTensCalc then:
 
-- computes the gradient and the Hessian symbolically, keeping track of which entries are
-  structurally zero;
-- generates a primal-dual interior-point solver for that problem alone: in C, with the sparse
-  factorizations of the Newton system unrolled at generation time, or in Python (numpy, SciPy) or
-  JAX;
+- computes the first and second derivatives (the gradient and the Hessian) from the formulas, and
+  finds which of their entries are always zero, to skip them;
+- generates a solver for that problem alone (a primal-dual interior-point method, which approaches
+  the solution from inside the constraints): in C, with the sparse factorizations of the Newton
+  system unrolled at generation time, or in Python (numpy, SciPy);
 - compiles it (for C) and caches it, so the same problem is never generated twice.
 
 The generated solver is then called many times with new parameter values, which is what model
 predictive control, moving-horizon estimation and other repeated optimizations need: on the
 benchmark problems, the C solver takes from 0.02 ms per solve (200 variables, no constraints) to 124
-ms (a quadcopter MPC over 500 steps) on the minimizations, 19 ms with `"c-blocks"`.
+ms (a quadcopter MPC over 500 steps) on the minimizations, 19 ms with the backend `"c-blocks"`
+(below).
 
 Three kinds of problems are supported:
 
 - **minimization** with equality and inequality constraints (`optimize`);
-- **Nash equilibria** of games between two players, each minimizing its own cost (`equilibrium`);
-- **min-max problems** (`minmax`), including nonconvex-nonconcave ones.
+- **Nash equilibria** (`equilibrium`): games between two players, each with a cost of its own, where
+  neither can do better by changing only its own choice;
+- **min-max problems** (`minmax`): minimize a cost against an opponent that maximizes it, such as a
+  worst-case disturbance; the cost need not be bowl-shaped in either player's variables
+  (nonconvex-nonconcave problems).
 
 ```python
 import pytenscalc as tc
@@ -36,7 +46,8 @@ import pytenscalc as tc
 A = tc.variable("A", 5, 3)
 b = tc.variable("b", 5)
 x = tc.variable("x", 3)
-J = tc.norm2(A @ x - b)
+J = tc.sum_squares(A @ x - b)
+# A solver finds these derivatives by itself; you can also use them on their own
 g = tc.gradient(J, x)  # shape (3,)
 H = tc.hessian(J, x)  # shape (3, 3)
 ```
@@ -55,19 +66,23 @@ Solver = tc.optimize(
     backend="c",  # or "python" (dense numpy) or "python-sparse"
 )
 solver = Solver()
-solver.set(A=np.random.rand(5, 3), b=np.random.rand(5), x=np.full(3, 0.01))  # x: initial value
-result = solver.solve()  # result.status == tc.Status.SUCCESS on success
+solver.set(A=np.random.rand(5, 3), b=np.random.rand(5), x=np.full(3, 0.01))  # x: start, strictly inside 0 < x < 0.05
+result = solver.solve()  # result.success on success
 outputs = solver.get_outputs()  # {"J": ..., "x": ...}
 ```
 
 The generated solver is saved in a cache, `.pytenscalc-cache` next to the virtual environment (the
 project's folder for a `.venv` in it; add it to `.gitignore` if git should ignore it), or the folder
-in the argument `cache=` or in the environment variable `PYTENSCALC_CACHE`, one of which is needed
-outside a virtual environment. A later call with the same problem, options, backend and class name
-loads it without generating or compiling it again; `cache=False` turns this off.
-`tc.solvers.cache.cache_entries()` lists the entries and `clear_cache()` removes them.
+in the argument `cache=` or in the environment variable `PYTENSCALC_CACHE`; outside a virtual
+environment, it is a folder of the user (`~/.cache/pytenscalc` on Linux). A later call with the same
+problem, options, backend and class name loads it without generating or compiling it again;
+`cache=False` turns this off. `tc.solvers.cache.cache_entries()` lists the entries and
+`clear_cache()` removes them.
 
 ## Backends
+
+Structural zeros are the entries known to be zero for any data; scalarized code writes one
+instruction per remaining entry (structural nonzero).
 
 | Backend           | What it generates                                                                                                                                                                                                                                            | Use it for                                                |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
@@ -76,14 +91,6 @@ loads it without generating or compiling it again; `cache=False` turns this off.
 | `"python-sparse"` | numpy on the vectors of structural nonzeros, LDL by QDLDL                                                                                                                                                                                                    | sparse problems without a C compiler                      |
 | `"python-scipy"`  | SciPy sparse matrices, whole-matrix operations, no scalarization                                                                                                                                                                                             | quick builds, and problems too large to scalarize         |
 | `"python"`        | dense numpy                                                                                                                                                                                                                                                  | small dense problems, debugging                           |
-| `"jax"`           | dense JAX, the solver loop compiled by XLA; batches of problems solved at once (`solve_batch`); needs the extra `pytenscalc[jax]`                                                                                                                            | GPUs and batches of problems                              |
-
-On the benchmark problems, the C solver solves 20 to 71 times faster than CasADi with IPOPT (on all
-problems but one, where it is 1.8 to 2.1 times faster) and 5 to 56 times faster than CVXPY with
-Clarabel on the convex ones; CVXPYgen's generated QOCO solver, the closest to it, is 1.5 to 3.8
-times slower where it builds (it did not build in 15 minutes on two of the six); its builds take
-longer than CVXPY's and than CasADi's interpreted solver's (details in
-[benchmarks/README.md](benchmarks/README.md)).
 
 ## Installation
 
@@ -104,13 +111,22 @@ uv sync
 uv run python -m pytest
 ```
 
-[INSTALLATION.md](INSTALLATION.md) has the details (JAX, the documentation, the debugging skill for
+[INSTALLATION.md](INSTALLATION.md) has the details (the documentation, the debugging skill for
 coding agents, and the tools that the timing comparisons need).
 
 When a solver fails, `python -m pytenscalc.debugging --help` lists the experiments that find why,
 and `python -m pytenscalc.debugging install-skill` installs a skill that runs them, for Claude Code,
 Codex, GitHub Copilot, Cursor, Gemini CLI and other agents that read skills, following the guide
 [src/pytenscalc/debugging/GUIDE.md](src/pytenscalc/debugging/GUIDE.md).
+
+## Comparison with other tools
+
+On the benchmark problems, the C solver solves 20 to 71 times faster than CasADi with IPOPT (on all
+problems but one, where it is 1.8 to 2.1 times faster) and 5 to 56 times faster than CVXPY with
+Clarabel on the convex ones; CVXPYgen's generated QOCO solver, the closest to it, is 1.5 to 3.8
+times slower where it builds (it did not build in 15 minutes on two of the six); its builds take
+longer than CVXPY's and than CasADi's interpreted solver's (details in
+[benchmarks/README.md](benchmarks/README.md)).
 
 ## Relation to TensCalc
 
@@ -125,28 +141,27 @@ What differs:
 - **A Python API.** Expressions are built with operators (`+ - * / ** @ .T []`, and `== >= <=` for
   constraints); indexing and axes are 0-based, `reshape` is row-major, and names follow numpy where
   numpy has the concept (TensCalc's names are kept for its own, such as `tprod` and `ldl`).
-- **No global table.** Expressions are immutable nodes compared by a structural hash, instead of
-  TensCalc's global table of `Tcalculus` objects.
-- **New backends.** `python-sparse`, `python-scipy`, `jax` (with batches of problems) and `c-blocks`
-  have no counterpart in TensCalc, whose code generators write MATLAB code (`class2optimizeCS`) or
-  scalarized C (`cmex2optimizeCS`).
+- **New backends.** `python-sparse`, `python-scipy` and `c-blocks` have no counterpart in TensCalc,
+  whose code generators write MATLAB code (`class2optimizeCS`) or scalarized C (`cmex2optimizeCS`).
 - **The C solver.** The whole solver loop is generated in C and called through ctypes, with no MEX
   gateway; it solves 1.5 to 2.7 times faster than TensCalc's C solver on three benchmark problems,
   about as fast on the dense one, and builds 4.8 to 39 times faster.
 - **A cache of solvers by default**, keyed by the problem's structure (package
   `packages/pedigrees`), instead of FunParTools' pedigrees, which TensCalc uses only on request.
-- **Matrix inequalities.** `tc.optimize` accepts `matrix_ge` and `matrix_le` (semidefinite
-  constraints), through a log-det barrier in primal-dual form; TensCalc's solvers refuse them.
+- **Matrix inequalities.** `tc.optimize`, `tc.equilibrium` and `tc.minmax` accept `matrix_ge` and
+  `matrix_le` (semidefinite constraints), through a log-det barrier in primal-dual form; TensCalc's
+  solvers refuse them.
 - **Fixes.** Errors found in TensCalc are fixed in pyTensCalc and listed in the guide for TensCalc
   users ([docs/tenscalc-users.rst](docs/tenscalc-users.rst)); for example, the C backend's LU
   perturbs tiny pivots, where TensCalc's equilibrium solver could stop on a singular Newton matrix.
-- **Not ported:** TensCalc's applications (`Tmpc`, `Tmpcmhe`; its `ts*` time-series functions are in
-  the module `pytenscalc.timeseries`), the rest of the solver `ipmPD_CS` (small Newton matrix,
-  sensitivities; its affine step is ported), MEX and Simulink gateways, and UMFPACK factorizations.
 
 The documentation has a guide for TensCalc users
 ([docs/tenscalc-users.rst](docs/tenscalc-users.rst)) and the differences from the published
 algorithms ([docs/differences.rst](docs/differences.rst)).
+
+## Future work
+
+An experimental JAX backend (`backend="jax"`) exists, but its solve times are not yet competitive.
 
 ## Documentation
 

@@ -1,7 +1,7 @@
 """pytenscalc: Python port of TensCalc.
 
 Symbolic tensor-valued expressions with operator overloading, symbolic derivatives, code
-generation for numpy and C (JAX planned), and primal-dual interior-point solvers for optimization,
+generation for numpy, JAX and C, and primal-dual interior-point solvers for optimization,
 Nash equilibria and min-max problems.
 
 Example::
@@ -11,7 +11,7 @@ Example::
     A = tc.variable("A", 5, 3)
     b = tc.variable("b", 5)
     x = tc.variable("x", 3)
-    J = tc.norm2(A @ x - b)
+    J = tc.sum_squares(A @ x - b)
     g = tc.gradient(J, x)  # shape (3,)
     H = tc.hessian(J, x)  # shape (3, 3)
     tc.evaluate([J, g, H], {"A": ..., "b": ..., "x": ...})
@@ -23,10 +23,10 @@ from .codegen.core.orderings import VanishingPivotWarning
 from .solvers import (
     DecoupledWarning,
     EquilibriumOptions,
+    ExitReason,
     MinmaxOptions,
     OptimizeOptions,
     SolveResult,
-    Status,
     StructureWarning,
     equilibrium,
     minmax,
@@ -40,20 +40,18 @@ from .symbolic.aliases import (
     horzcat,
     multiply,
     quad_form,
-    square,
     sumsqr,
     vertcat,
 )
 from .symbolic.arithmetic import (
-    clp,
-    full,
+    as_dense,
+    largest_step,
     maximum,
     minimum,
     minus,
     mtimes,
     norm,
     norm1,
-    norm2,
     norminf,
     plus,
     power,
@@ -73,6 +71,7 @@ from .symbolic.componentwise import (
     componentwise,
     cos,
     cube,
+    double,
     exp,
     floor,
     heaviside,
@@ -82,12 +81,13 @@ from .symbolic.componentwise import (
     register,
     relu,
     round,
-    sheaviside,
+    sigmoid,
     sign,
     sin,
-    sqr,
+    single,
+    softplus,
     sqrt,
-    srelu,
+    square,
     tan,
 )
 from .symbolic.constraints import (
@@ -120,8 +120,8 @@ from .symbolic.linalg import (
     lu_sym,
     lu_u,
     matrix_power,
-    mldivide,
     mrdivide,
+    solve,
     trace,
     traceinv,
 )

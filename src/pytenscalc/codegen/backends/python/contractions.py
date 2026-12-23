@@ -26,7 +26,7 @@ from ....symbolic.constructors import constant, ones
 from ....symbolic.node import Expression, ExpressionKey
 from ....symbolic.shaping import reshape, subsref
 from ....symbolic.tprod import _flatten, tprod
-from ...core.csparse import CSparse
+from ...core.computation import Computation
 
 # most expansion steps for one product (the MPC problems need at most 15)
 _MAX_EXPANSIONS = 10_000
@@ -53,15 +53,15 @@ class _Term:
     merged: frozenset[int] = frozenset()
 
 
-def rewrite_contractions(code: CSparse) -> CSparse:
+def rewrite_contractions(code: Computation) -> Computation:
     """A copy of the declarations whose expressions contract no tensor of more than 2 dimensions
     to a matrix or a vector (see the module docstring).
 
     Args:
-        code (CSparse): the declarations.
+        code (Computation): the declarations.
 
     Returns:
-        CSparse: the declarations with the rewritten expressions (``code`` itself when nothing
+        Computation: the declarations with the rewritten expressions (``code`` itself when nothing
         changes).
     """
     memo: dict[ExpressionKey, Expression] = {}
@@ -69,10 +69,13 @@ def rewrite_contractions(code: CSparse) -> CSparse:
     copies = [replace(d, sources=[_rewrite(e, memo) for e in d.sources]) for d in code.copies]
     if all(new.key == old for new, old in zip(memo.values(), memo)):
         return code
-    rewritten = CSparse()
+    rewritten = Computation(code.precision)
     rewritten.sets = list(code.sets)
     rewritten.gets = gets
     rewritten.copies = copies
+    rewritten.rewrite_rules = code.rewrite_rules
+    rewritten.rewrite_rounds = code.rewrite_rounds
+    rewritten.rewrite_objective = code.rewrite_objective
     return rewritten
 
 

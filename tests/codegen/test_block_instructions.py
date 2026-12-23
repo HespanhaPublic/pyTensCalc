@@ -16,14 +16,15 @@ from test_blocks import BENCHMARKS, EXPRESSIONS, VARIABLES, _benchmark, _code
 
 import pytenscalc as tc
 from pytenscalc.codegen.core.block_instructions import (
+    FACTORIZATION_KINDS,
     BlockInstruction,
     block_instructions,
     expand,
 )
-from pytenscalc.codegen.core.blocks import _Join, block_sparsities
-from pytenscalc.codegen.core.csparse import CSparse
+from pytenscalc.codegen.core.blocks import MAX_SPLIT, _Join, block_sparsities
+from pytenscalc.codegen.core.computation import Computation
 from pytenscalc.codegen.core.interpreter import run_instructions
-from pytenscalc.codegen.core.scalarize import scalarize
+from pytenscalc.codegen.core.scalarization import scalarize
 
 FACTORS = ("ldl", "lu", "lu_sym")  # values depend on the ordering, which follows the patterns
 
@@ -54,7 +55,7 @@ def _values(graph, seed: int = 0) -> dict[str, np.ndarray]:
     return {n.name: rng.normal(size=n.shape) for n in graph.nodes if n.kind == "variable"}
 
 
-def _check(code: CSparse, scan_constants: bool = False) -> None:
+def _check(code: Computation, scan_constants: bool | None = None) -> None:
     """Every node's value from the expanded block instructions against scalarize's (with the
     nonzeros of constants listed, as scalarize does, when ``scan_constants``)."""
     graph = code.graph()
@@ -82,8 +83,8 @@ def test_values_match_scalarize(k: int) -> None:
     _check(_code([EXPRESSIONS[k]]))
 
 
-def _more_code(expressions: list[tc.Expression]) -> CSparse:
-    code = CSparse()
+def _more_code(expressions: list[tc.Expression]) -> Computation:
+    code = Computation()
     for variable in [*VARIABLES, w]:
         code.declare_set(variable)
     code.declare_get(expressions, "get_all")
@@ -97,19 +98,52 @@ def test_symmetric_and_transposed_values(k: int) -> None:
 
 def test_marks_save_instructions() -> None:
     program = block_instructions(_more_code(MORE_EXPRESSIONS).graph())
-    assert program.triangular_blocks >= 2  # A' A, x x', A' diag(w) A
+    assert program.triangular_blocks >= 4  # A' A, x x', A' diag(w) A, S + S'
     assert program.transposed_nodes >= 1  # B' diag(x) from diag(x) B
     assert program.equal_nodes >= 1  # x' (S + S') from (S + S') x
     assert program.uniform_blocks >= 1  # s eye, ones @ S
     graph = program.graph
     symmetric = [n.kind for n, mark in zip(graph.nodes, program.symmetric) if mark]
-    assert symmetric.count("tprod") >= 3
+    assert symmetric.count("tprod") >= 4
     _check(_more_code(MORE_EXPRESSIONS))
+
+
+C = tc.variable("C", 6, 4)
+M = tc.variable("M", 6, 6)
+y6 = tc.variable("y6", 6)
+
+
+@pytest.mark.parametrize(
+    "expression, symmetric",
+    [
+        (C.T @ tc.diag(y6) @ C, True),
+        (C.T @ (tc.diag(y6) @ C), True),
+        (C.T @ (M + M.T) @ C, True),
+        (C.T @ (C @ (C.T @ C)), True),  # C' C C' C
+        (C.T @ M @ C, False),  # M not symmetric
+        (C.T @ tc.diag(y6) @ (C + 1), False),
+        (C.T @ (C @ (C.T @ (C + 1))), False),
+    ],
+)
+def test_products_built_in_steps(expression: tc.Expression, symmetric: bool) -> None:
+    """A product of nested ``tprod`` is marked symmetric when its flat product is its own
+    transpose, and then computed in a triangle."""
+    code = Computation()
+    code.rewrite_rules = ()  # C' C C' (C + 1) stays one product, not a sum with C' C C' C
+    for variable in (C, M, y6):
+        code.declare_set(variable)
+    code.declare_get([expression], "get")
+    program = block_instructions(code.graph())
+    root = len(program.graph.nodes) - 1
+    assert program.graph.nodes[root].kind == "tprod"
+    assert program.symmetric[root] == symmetric
+    assert (program.triangular_blocks >= 1) == symmetric
+    _check(code)
 
 
 def test_lower_triangle_only() -> None:
     """A' A with A dense: the products are computed in the lower triangle only."""
-    code = CSparse()
+    code = Computation()
     code.declare_set(A)
     code.declare_get([A.T @ A], "get")
     program = block_instructions(code.graph())
@@ -148,7 +182,7 @@ def test_instruction_size_with_triangle() -> None:
 # ----------------------------------------------------------------------
 
 
-def _benchmark_at(name: str, size: int) -> CSparse:
+def _benchmark_at(name: str, size: int) -> Computation:
     sys.path.insert(0, str(BENCHMARKS))
     try:
         import bench_pytenscalc as bench
@@ -159,6 +193,7 @@ def _benchmark_at(name: str, size: int) -> CSparse:
         "sls_box": lambda: bench.sls_box(size, 8),
         "l2": lambda: bench.l2_smoothing(size),
         "l1l2": lambda: bench.l1l2_smoothing(size),
+        "mpc_unicycle": lambda: bench.mpc_unicycle_problem(size),  # horizon of size samples
     }[name]()
     captured: list = []
     with (
@@ -170,13 +205,14 @@ def _benchmark_at(name: str, size: int) -> CSparse:
     return captured[0].code
 
 
-@pytest.mark.parametrize("name", ["sls_box", "l2", "l1l2"])
+@pytest.mark.parametrize("name", ["sls_box", "l2", "l1l2", "mpc_unicycle"])
 def test_instructions_do_not_grow_with_the_sizes(name: str) -> None:
     """At 10 times the sizes, the same block instructions outside the factorizations (up to
-    their numbers), in about the same time. The MPC is left out: its blocks (step 2) vary by
-    about 1% with T (the merges of blocks depend on the order of their inputs)."""
+    their numbers), in about the same time. The MPC's horizons are 50 and 500: below 30 its
+    numbers of instructions vary with the horizon (237 at 5, 272 at 10, 268 at 20; the merges of
+    blocks depend on the order of their inputs), from 30 on they are the same."""
     counts = []
-    for size in (50, 500):
+    for size in (200, 2000):
         graph = _benchmark_at(name, size).graph()
         start = time.perf_counter()
         program = block_instructions(graph)
@@ -184,7 +220,7 @@ def test_instructions_do_not_grow_with_the_sizes(name: str) -> None:
         assert set(program.reasons) <= {
             "ldl: factorization",
             "ldl_d: factorization",
-            "mldivide: factorization",
+            "solve: factorization",
         }
         steps = [i for i in program.instructions if i.type != "scalar"]
         counts.append(
@@ -204,8 +240,8 @@ def test_instructions_do_not_grow_with_the_sizes(name: str) -> None:
 # ----------------------------------------------------------------------
 
 
-def _code_with(expressions: list[tc.Expression], variables: list[tc.Expression]) -> CSparse:
-    code = CSparse()
+def _code_with(expressions: list[tc.Expression], variables: list[tc.Expression]) -> Computation:
+    code = Computation()
     for variable in variables:
         code.declare_set(variable)
     code.declare_get(expressions, "get_all")
@@ -234,20 +270,23 @@ def test_other_test_lists(k: int) -> None:
     code = _code_with([expression], variables)
     from test_scalarize import ZERO_DIAGONAL
 
+    _check(code)
     if not any(node.same_as(ZERO_DIAGONAL) for node in code.graph().nodes):
-        _check(code)  # else see test_dense_constant_hides_zeros_from_pivoting
+        _check(code, scan_constants=False)  # else see test_dense_constant_hides_zeros_from_pivoting
     _check(code, scan_constants=True)
 
 
 def test_dense_constant_hides_zeros_from_pivoting() -> None:
-    """A constant is one dense block by default, so a factorization does not see its zeros as
-    structural: LU of a matrix with a constant zero diagonal pivots on a zero (scalarize, and
-    ``scan_constants=True``, pivot off the diagonal)."""
+    """A constant taken as one dense block (``scan_constants=False``) hides its zeros from a
+    factorization: LU of a matrix with a constant zero diagonal pivots on a zero. By default the
+    constant's nonzeros, few blocks, are its pattern, and LU pivots off the diagonal, as
+    scalarize."""
     from test_scalarize import FACTOR_VARIABLES, ZERO_DIAGONAL
 
-    code = _code_with([tc.mldivide(tc.lu(ZERO_DIAGONAL), tc.variable("x", 3))], FACTOR_VARIABLES)
+    code = _code_with([tc.solve(tc.lu(ZERO_DIAGONAL), tc.variable("x", 3))], FACTOR_VARIABLES)
     with pytest.raises(AssertionError, match="nan"):
-        _check(code)
+        _check(code, scan_constants=False)
+    _check(code)
     _check(code, scan_constants=True)
 
 
@@ -357,9 +396,9 @@ WIDE_EXPRESSIONS = [
     # equal and transposed products written differently
     tc.tprod(tc.diag(u), (1, -1), P, (-1, 2)) + tc.tprod(P, (1, 2), u, (1,)),
     tc.tprod(P, (-1, 1), tc.diag(u), (-1, 2)) + (tc.diag(u) @ P).T,
-    # rdivide, componentwise, reductions, clp
-    BAND / (1 + tc.sqr(P)),
-    c / (1 + tc.sqr(BAND)),
+    # rdivide, componentwise, reductions, largest_step
+    BAND / (1 + tc.square(P)),
+    c / (1 + tc.square(BAND)),
     BAND / c,
     tc.cos(BAND),
     tc.exp(Z[:, ::2, :]),
@@ -380,12 +419,12 @@ WIDE_EXPRESSIONS = [
     tc.minimum(tc.diag(u), BAND),
     tc.maximum(BAND, BAND.T + tc.diag(u[:4], 1)),
     tc.maximum(BAND, c),
-    tc.norm2(BAND @ u),
+    tc.sum_squares(BAND @ u),
     tc.norminf(BAND),
     tc.norm1(BAND @ u),
-    tc.clp(tc.sqr(u) + 1, BAND @ u),
-    tc.clp(tc.diag(u) + 2 * tc.eye(5), BAND),
-    tc.clp(tc.sqr(BAND) + 1, BAND @ tc.diag(u)),
+    tc.largest_step(tc.square(u) + 1, BAND @ u),
+    tc.largest_step(tc.diag(u) + 2 * tc.eye(5), BAND),
+    tc.largest_step(tc.square(BAND) + 1, BAND @ tc.diag(u)),
     # uniform values and constants
     tc.ones(5, 5) @ P,
     c * tc.ones(3, 4) + tc.ones(3, 4),
@@ -393,11 +432,11 @@ WIDE_EXPRESSIONS = [
     SPARSE5 @ BAND,
     DIFFERENCES * c,
     # derivatives
-    tc.gradient(tc.norm2(BAND @ u - u), u),
-    tc.hessian(tc.norm2(BAND @ u - u) + tc.sum(tc.exp(DIFFERENCES @ u)), u),
+    tc.gradient(tc.sum_squares(BAND @ u - u), u),
+    tc.hessian(tc.sum_squares(BAND @ u - u) + tc.sum(tc.exp(DIFFERENCES @ u)), u),
     tc.hessian(tc.tprod(u, (-1,), Q, (-1, -2), u, (-2,)), u),
-    tc.hessian(tc.sum(tc.log(1 + tc.sqr(R @ v))), v),
-    tc.gradient(tc.norm2(Z), Z),
+    tc.hessian(tc.sum(tc.log(1 + tc.square(R @ v))), v),
+    tc.gradient(tc.sum_squares(Z), Z),
     tc.gradient(tc.tprod(P, (-1, -2), P, (-1, -2)), P),
 ]
 
@@ -411,7 +450,7 @@ def test_wide_expressions(k: int) -> None:
     _check(code)
 
 
-FACTORIZATION_PREFIXES = ("ldl", "lu", "mldivide", "mrdivide", "inv", "det", "logdet", "traceinv")
+FACTORIZATION_PREFIXES = FACTORIZATION_KINDS  # the kinds of the reasons left to scalars
 
 
 def _structures(n: int) -> list[tc.Expression]:
@@ -430,8 +469,8 @@ def _structures(n: int) -> list[tc.Expression]:
     return [
         D.T @ tc.diag(x[1:]) @ D + s * tc.eye(n),
         second @ x[1:],
-        tc.hessian(tc.norm2(D @ x) + tc.sum(tc.exp(x)), x),
-        tc.hessian(tc.sum(tc.sqrt(1 + tc.sqr(D @ x))), x),
+        tc.hessian(tc.sum_squares(D @ x) + tc.sum(tc.exp(x)), x),
+        tc.hessian(tc.sum(tc.sqrt(1 + tc.square(D @ x))), x),
         block_diagonal @ tc.reshape(X[:2, :].T, (2 * n,)),
         block_diagonal.T @ block_diagonal,
         dynamics.T @ dynamics,
@@ -443,15 +482,16 @@ def _structures(n: int) -> list[tc.Expression]:
         tc.repmat(x, (1, 3)).T @ X.T,
         X @ dynamics @ X.T,
         tc.max(X @ D.T, 1),
-        tc.clp(tc.sqr(X) + 1, X @ dynamics),
+        tc.largest_step(tc.square(X) + 1, X @ dynamics),
     ]
 
 
 @pytest.mark.parametrize("k", range(len(_structures(6))))
 def test_structures(k: int) -> None:
-    """Values at a small size, and the same instructions at 10 times the size."""
+    """Values at a small size, and the same instructions at a larger size and 10 times it (at the
+    small size, the costs of two alternatives can compare the other way)."""
     counts = []
-    for n in (6, 60):
+    for n in (6, 12, 120):
         expression = _structures(n)[k]
         variables = [
             tc.variable("x", n),
@@ -462,6 +502,7 @@ def test_structures(k: int) -> None:
         code = _code_with([expression], variables)
         if n == 6:
             _check(code)
+            continue
         program = block_instructions(code.graph())
         reasons = [r for r in program.reasons if not r.startswith(FACTORIZATION_PREFIXES)]
         assert not reasons, f"nodes computed by scalar instructions: {reasons}"
@@ -480,7 +521,7 @@ def test_copies_computed_in_place() -> None:
     y = tc.variable("y", 4)
     in_place = tc.concatenate([x * x, tc.exp(y)])
     twice = tc.concatenate([tc.sin(y), tc.sin(y)])
-    code = _code_with([in_place, tc.norm2(in_place), twice], [x, y])
+    code = _code_with([in_place, tc.sum_squares(in_place), twice], [x, y])
     program = block_instructions(code.graph())
     copies = [
         i
@@ -496,7 +537,7 @@ def test_copies_computed_in_place() -> None:
 def test_shifted_slices_evaluate_their_function_once() -> None:
     """sin and cos of two shifted slices of one vector (as the unicycle's dynamics): each
     function becomes one step over the union of the slices (the graph's
-    :func:`~pytenscalc.symbolic.slices.sink_slices`), the fills of cos(0) before its steps go,
+    :func:`~pytenscalc.codegen.core.rewrites.sink_slices`), the fills of cos(0) before its steps go,
     and the values do not change."""
     x = tc.variable("x", 3, 8)
     later = x[2, 1:]
@@ -524,4 +565,75 @@ def test_fill_kept_when_read_before_overwritten() -> None:
     code = _code_with([tc.cos(sparse)], [x])
     program = block_instructions(code.graph())
     assert program.dead_fills == 0
+    _check(code)
+
+
+# ----------------------------------------------------------------------
+# the counters of the program's statistics, and the limit of the cuts of inexact joins
+# ----------------------------------------------------------------------
+
+
+def test_mirrored_blocks() -> None:
+    """A symmetric matrix of several blocks (a KKT matrix ``[P + P', R'; R, 0]``) reads its
+    strictly lower block from the transposed upper one; ``A' A`` with A dense is one block,
+    computed in its lower triangle, with nothing mirrored."""
+    kkt = tc.concatenate(
+        [
+            tc.concatenate([P + P.T, R[:, :5].T], axis=1),
+            tc.concatenate([R[:, :5], tc.zeros(4, 4)], axis=1),
+        ],
+        axis=0,
+    )
+    code = _code_with([kkt], [P, R])
+    program = block_instructions(code.graph())
+    assert program.mirrored_blocks >= 1
+    _check(code)
+    code = _code_with([A.T @ A], [A])
+    program = block_instructions(code.graph())
+    assert program.mirrored_blocks == 0
+    assert program.triangular_blocks == 1
+    _check(code)
+
+
+def test_shared_blocks() -> None:
+    """The gradient of ``|B u - u|^2`` with B tridiagonal computes blocks with the same steps for
+    several nodes, stored once; ``exp(x)`` has nothing to share."""
+    code = _code_with([tc.gradient(tc.sum_squares(BAND @ u - u), u)], [u])
+    program = block_instructions(code.graph())
+    assert program.shared_blocks >= 1
+    _check(code)
+    code = _code_with([tc.exp(u)], [u])
+    program = block_instructions(code.graph())
+    assert program.shared_blocks == 0
+    _check(code)
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_cuts_of_inexact_joins_up_to_max_split(extra: int, monkeypatch) -> None:
+    """``B[1:N-1, ::-1]`` with B tridiagonal of size N: the reversed diagonal block of the slice
+    is placed by cutting it into its ``N - 2`` values. With ``N - 2 = MAX_SPLIT`` it is still
+    computed by block instructions; with ``MAX_SPLIT + 1`` the cut is refused and the node falls
+    back to scalar instructions (a reason in the program). The values are right in both."""
+    from pytenscalc.codegen.core import block_instructions as module
+
+    cuts: list[int] = []
+    original = module._slice
+
+    def recorded(piece, i):
+        cuts.append(piece.block.counts[i])
+        return original(piece, i)
+
+    monkeypatch.setattr(module, "_slice", recorded)
+    size = MAX_SPLIT + 2 + extra
+    v = tc.variable("v", size)
+    band = tc.diag(v) + tc.diag(v[:-1], 1) + tc.diag(v[1:], -1)
+    code = _code_with([band[1 : size - 1, ::-1]], [v])
+    code.rewrite_rules = ()  # the slice of the sum, not the sum of the slices
+    program = block_instructions(code.graph())
+    if extra == 0:
+        assert max(cuts) == MAX_SPLIT
+        assert not program.reasons
+    else:
+        assert not cuts
+        assert set(program.reasons) == {"subsref: bound on several coordinates"}
     _check(code)

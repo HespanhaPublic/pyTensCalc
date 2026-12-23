@@ -1,8 +1,7 @@
 """Symbolic tensor-valued expressions (port of TensCalc's ``@Tcalculus`` class).
 
-An :class:`Expression` is an immutable node of a directed acyclic graph of tensor operations. Unlike
-the MATLAB class, there is no global table of expressions: each node holds direct references to its
-operands. Structurally identical nodes are recognized by a deterministic structural hash
+An :class:`Expression` is an immutable node of a directed acyclic graph of tensor operations: each
+node holds direct references to its operands. Structurally identical nodes are recognized by a deterministic structural hash
 (:attr:`Expression.structural_hash`) and by :meth:`Expression.same_as`; dictionaries that need to
 identify identical subexpressions use :attr:`Expression.key`.
 
@@ -40,8 +39,73 @@ class Structure(NamedTuple):
     pattern: tuple[int, ...]
 
 
-# Kinds of factorization nodes, accepted by det, logdet, traceinv, inv and mldivide.
+# Every kind of node, with what it computes: the one list a new kind joins (each node is checked
+# against it). A new kind also needs a case in each layer that dispatches on kinds: the evaluator
+# (``symbolic/evaluate.py``), the gradient (``symbolic/gradient.py``) when differentiable, the
+# scalarization (``codegen/core/scalarization.py``), the blocks (``codegen/core/blocks.py``,
+# ``codegen/core/block_instructions.py``), the Python formats and the JAX format; the test
+# ``tests/codegen/test_kinds.py`` runs an example of each kind through every backend.
+NODE_KINDS: dict[str, str] = {
+    # leaves
+    "variable": "a variable (parameters: its name, or a tuple: its name, structure and sign)",
+    "constant": "a constant tensor (parameters: its values)",
+    "zeros": "a tensor of zeros",
+    "ones": "a tensor of ones",
+    "eye": "an identity tensor",
+    # sums and products
+    "plus": "a signed sum of operands of the same shape (op_parameters: the signs)",
+    "tprod": "a tensor product with summed labels (op_parameters: the labels of each operand)",
+    "rdivide": "the entrywise quotient",
+    "componentwise": "a registered function applied to each entry (parameters: name, parameters)",
+    "min2": "the entrywise minimum of two tensors",
+    "max2": "the entrywise maximum of two tensors",
+    # shaping
+    "subsref": "a subtensor (parameters: the index of each axis)",
+    "reshape": "the same entries in another shape",
+    "vec2tensor": "a vector's entries placed at subscripts of a new tensor",
+    "cat": "operands concatenated along an axis (parameters: the axis)",
+    "ctranspose": "the transpose of a matrix",
+    "as_dense": "its operand (TensCalc's full, dense storage)",
+    # reductions
+    "sum_squares": "the sum of squares",
+    "norminf": "the largest absolute value",
+    "min": "the minimum along axes (parameters: the axes)",
+    "max": "the maximum along axes (parameters: the axes)",
+    "all": "whether all entries along axes are nonzero (parameters: the axes)",
+    "any": "whether an entry along axes is nonzero (parameters: the axes)",
+    "largest_step": "the largest step along a direction that keeps a tensor positive",
+    # constraints: the difference of their sides
+    "iszero": "an equality constraint",
+    "ispositive": "an inequality constraint",
+    "ispositivedefinite": "a matrix inequality constraint",
+    # factorizations, their uses and their parts
+    "ldl": "the LDL factorization of a symmetric matrix (from its lower triangle)",
+    "lu": "the LU factorization of a matrix",
+    "lu_sym": "the LU factorization of a symmetric matrix (from its lower triangle)",
+    "chol": "the Cholesky factorization of a symmetric positive definite matrix",
+    "solve": "the solution of A z = b, for a factorization or matrix A",
+    "mrdivide": "the solution of z A = b",
+    "inv": "the inverse of a factorized matrix",
+    "det": "the determinant of a factorized matrix",
+    "logdet": "the log of the absolute determinant of a factorized matrix",
+    "traceinv": "the trace of the inverse of a factorized matrix",
+    "ldl_l": "the unit lower-triangular factor of an LDL factorization",
+    "ldl_d": "the diagonal of an LDL factorization",
+    "lu_l": "the row-permuted unit lower-triangular factor of an LU factorization",
+    "lu_u": "the upper-triangular factor of an LU factorization",
+    "lu_d": "the diagonal of the upper-triangular factor of an LU factorization",
+}
+
+# Kinds of factorization nodes, accepted by det, logdet, traceinv, inv and solve.
 FACTORIZATION_KINDS: frozenset[str] = frozenset({"ldl", "lu", "lu_sym", "chol"})
+
+# Kinds of the nodes that use a factorization: solves, inverses, determinants and traces.
+FACTORIZATION_USES: frozenset[str] = frozenset(
+    {"solve", "mrdivide", "inv", "det", "logdet", "traceinv"}
+)
+
+# Kinds of the nodes that read a part of a factorization (its factors and pivots).
+FACTOR_PARTS: frozenset[str] = frozenset({"ldl_l", "ldl_d", "lu_l", "lu_u", "lu_d"})
 
 
 def is_sparse(value: Any) -> bool:
@@ -152,15 +216,21 @@ class Expression:
         op_parameters (tuple[Any, ...]): per-operand parameters (labels of a tprod, signs of a
             plus).
         structural_hash (int): deterministic hash of the whole subgraph.
+        order_hash (int): hash of the whole subgraph without its sizes (kinds, numbers of
+            dimensions, names, labels and signs). The operands of a product or a sum are sorted by
+            it first, so that the same computation at two sizes has the same order, and hence the
+            same code.
     """
 
     __slots__ = (
         "_gradient_cache",
+        "_op_parameter_key",
         "_parameter_key",
         "_substitute_cache",
         "kind",
         "op_parameters",
         "operands",
+        "order_hash",
         "parameters",
         "shape",
         "structural_hash",
@@ -171,7 +241,9 @@ class Expression:
     operands: tuple[Expression, ...]
     op_parameters: tuple[Any, ...]
     structural_hash: int
+    order_hash: int
     _parameter_key: Any
+    _op_parameter_key: Any
     _gradient_cache: dict[ExpressionKey, Expression]
     _substitute_cache: dict[tuple[ExpressionKey, ExpressionKey], Expression]
 
@@ -194,19 +266,32 @@ class Expression:
             parameters (Any): parameters of the operation.
             operands (Sequence[Expression]): operands.
             op_parameters (Sequence[Any]): per-operand parameters.
+
+        Raises:
+            ValueError: for a kind not in ``NODE_KINDS``.
         """
+        if kind not in NODE_KINDS:
+            raise ValueError(f"unknown kind of node {kind!r}: add it to NODE_KINDS")
         self.kind = kind
         self.shape = tuple(int(n) for n in shape)
         self.parameters = parameters
         self.operands = tuple(operands)
         self.op_parameters = tuple(op_parameters)
         self._parameter_key = _parameter_key(parameters)
+        self._op_parameter_key = _parameter_key(self.op_parameters)
         self.structural_hash = _stable_hash(
             kind,
             self.shape,
             self._parameter_key,
             tuple(operand.structural_hash for operand in self.operands),
-            _parameter_key(self.op_parameters),
+            self._op_parameter_key,
+        )
+        self.order_hash = _stable_hash(
+            kind,
+            len(self.shape),
+            self.name if kind == "variable" else "",
+            tuple(operand.order_hash for operand in self.operands),
+            self._op_parameter_key if kind in ("tprod", "plus") else "",
         )
         self._gradient_cache = {}
         self._substitute_cache = {}
@@ -228,19 +313,36 @@ class Expression:
 
         Returns:
             bool: True when both have the same graph.
+
+        Each pair of nodes is compared once, however many paths lead to it (the pairs found
+        equal are remembered during the call), and without recursion, so that graphs with much
+        sharing or of great depth compare in time proportional to their numbers of nodes.
         """
         if self is other:
             return True
         if self.structural_hash != other.structural_hash:
             return False
-        return (
-            self.kind == other.kind
-            and self.shape == other.shape
-            and self._parameter_key == other._parameter_key
-            and _parameter_key(self.op_parameters) == _parameter_key(other.op_parameters)
-            and len(self.operands) == len(other.operands)
-            and all(a.same_as(b) for a, b in zip(self.operands, other.operands))
-        )
+        compared: set[tuple[int, int]] = set()  # ids of the pairs seen; all alive during the call
+        stack: list[tuple[Expression, Expression]] = [(self, other)]
+        while stack:
+            a, b = stack.pop()
+            if a is b:
+                continue
+            pair = (id(a), id(b))
+            if pair in compared:
+                continue
+            if not (
+                a.structural_hash == b.structural_hash
+                and a.kind == b.kind
+                and a.shape == b.shape
+                and a._parameter_key == b._parameter_key
+                and a._op_parameter_key == b._op_parameter_key
+                and len(a.operands) == len(b.operands)
+            ):
+                return False
+            compared.add(pair)  # a mismatch below ends the whole comparison
+            stack.extend(zip(a.operands, b.operands))
+        return True
 
     def __hash__(self) -> int:
         return self.structural_hash
@@ -293,7 +395,16 @@ class Expression:
         if self.kind != "variable":
             raise TypeError(f"only variables have a structure (not {self.kind})")
         parameters = self.parameters
-        return None if isinstance(parameters, str) else Structure(*parameters[1])
+        if isinstance(parameters, str) or parameters[1] is None:
+            return None
+        return Structure(*parameters[1])
+
+    @property
+    def nonneg(self) -> bool:
+        """bool: whether a variable was declared nonnegative (``variable(..., nonneg=True)``)."""
+        if self.kind != "variable":
+            raise TypeError(f"only variables are declared nonnegative (not {self.kind})")
+        return len(self.parameters) == 3 if isinstance(self.parameters, tuple) else False
 
     # ------------------------------------------------------------------
     # Display

@@ -10,7 +10,7 @@ from typing import Any
 
 import pytenscalc as tc
 
-# matrix inequalities need skip_affine=True and coupled_alphas=True (the defaults)
+# with same_step=False, some instances of max cut and of the H-infinity norm fail
 OPTIONS = tc.OptimizeOptions(verbose_level=0)
 
 
@@ -31,7 +31,7 @@ def solve(solver: Any, max_iter: int = 100) -> tuple[tc.SolveResult, dict[str, A
     start = time.perf_counter()
     result = solver.solve(mu0=1.0, max_iter=max_iter)
     elapsed = time.perf_counter() - start
-    if result.status != tc.Status.SUCCESS:
+    if not result.success:
         raise RuntimeError(f"the solver failed: {result.message}")
     return result, solver.get_outputs(), elapsed
 

@@ -9,11 +9,12 @@ Finds the vector ``x`` (size ``n = 800``) that minimizes ``J(x) = |A x - b|^2``,
 3. subject to ``-0.02 <= x <= 0.02``;
 4. subject to ``C x == d`` and ``-0.02 <= x <= 0.02``;
 
-the last two checked against SciPy's ``minimize`` (trust-constr).
+checked against SciPy's ``lsq_linear`` (3) and ``minimize`` (trust-constr) (4).
 
 The data are the same as in MATLAB: ``RandomState(5489)`` is MATLAB's ``mt19937ar`` stream with
 seed 0, and MATLAB fills matrices column by column. As in the MATLAB example, which uses
-``class2optimizeCS``, the solvers use the dense Python backend, and each is called twice.
+``class2optimizeCS``, the solvers run on a Python backend, and each is called twice; here on
+``python-sparse``, 3 times faster per Newton step than the dense ``python``.
 
 Run from the repository root with::
 
@@ -42,7 +43,7 @@ if str(EXAMPLES) not in sys.path:  # run by runpy, which does not add the folder
     sys.path.insert(0, str(EXAMPLES))
 import plotting
 
-BACKEND = "python"  # class2optimizeCS
+BACKEND = "python-sparse"  # class2optimizeCS is dense
 OPTIONS = tc.OptimizeOptions(verbose_level=3)
 
 
@@ -72,10 +73,9 @@ def solve_twice(solver: OptimizerMixin, max_iter: int) -> tc.SolveResult:
     results = [solver.solve(mu0=1.0, max_iter=max_iter) for _ in range(2)]
     result = results[-1]
     print(
-        f"status = {result.status}, iterations = {result.iterations}, "
-        f"time = {1000 * result.time:.1f}ms"
+        f"{result.reason.name}, iterations = {result.iterations}, time = {1000 * result.time:.1f}ms"
     )
-    assert result.status == tc.Status.SUCCESS
+    assert result.success
     return result
 
 
@@ -130,7 +130,7 @@ def main() -> None:
     x = tc.variable("x", n)
     eq = C @ x - d
     y = A @ x - b
-    J = tc.norm2(y)
+    J = tc.sum_squares(y)
 
     stream = np.random.RandomState(5489)  # MATLAB's RandStream('mt19937ar','Seed',0)
     this_A = matlab_rand(stream, N, n)  # shape: (N, n)

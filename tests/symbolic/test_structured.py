@@ -86,11 +86,11 @@ def test_values() -> None:
     "build",
     [
         lambda: tc.trace(B @ X),
-        lambda: tc.norm2(X @ y),
+        lambda: tc.sum_squares(X @ y),
         lambda: tc.logdet(tc.ldl(X)),
         lambda: tc.logdet(tc.lu(X)),
         lambda: tc.traceinv(tc.ldl(X)),
-        lambda: tc.mldivide(tc.ldl(X), y),
+        lambda: tc.solve(tc.ldl(X), y),
         lambda: X @ y,
         lambda: X,
     ],

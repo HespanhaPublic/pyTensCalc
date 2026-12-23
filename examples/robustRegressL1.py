@@ -84,7 +84,7 @@ def main() -> None:
     y = tc.variable("y", m)
     H = tc.variable("H", m, n)
 
-    v2 = tc.norm2(y - theta0 * tc.ones(m) - H @ theta)
+    v2 = tc.sum_squares(y - theta0 * tc.ones(m) - H @ theta)
     J = tc.sqrt(v2) + lambda_ * tc.sum(abs_theta)
 
     start = time.perf_counter()
@@ -133,7 +133,7 @@ def main() -> None:
         print(f"Cost = {outputs['J']:.2f}, theta0 = {outputs['theta0']:.3f}, theta =")
         print(outputs["theta"])
         print(f"(true theta0 = {this_theta0:.3f}, theta =\n{this_theta})")
-        if result.status != tc.Status.SUCCESS:
+        if not result.success:
             raise RuntimeError("Solver failed")
 
         reference = reference_solution(this_y, this_H, weight, start_theta0, start_theta)

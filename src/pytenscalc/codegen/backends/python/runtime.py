@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -10,7 +11,7 @@ from typing import Any
 import numpy as np
 
 from ....symbolic.componentwise import function
-from ....symbolic.evaluate import Factorization, _evaluate_node
+from ....symbolic.evaluate import Factorization, _evaluate_node, real_type
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,76 @@ def divide(numerator: np.ndarray, denominator: np.ndarray, shape: tuple[int, ...
         return np.broadcast_to(numerator / denominator, shape)
 
 
+def _single(value: Any) -> Any:
+    """A constant of a generated class in single precision: float64 arrays (numpy or SciPy
+    sparse) in float32, also inside the plans (dataclasses) and lists; the rest unchanged."""
+    if isinstance(value, np.ndarray):
+        return value.astype(np.float32) if value.dtype == np.float64 else value
+    if getattr(value, "dtype", None) == np.float64 and hasattr(value, "tocsr"):  # SciPy sparse
+        return value.astype(np.float32)
+    if isinstance(value, list):
+        return [_single(item) for item in value]
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        changes = {}
+        for field in dataclasses.fields(value):
+            item = getattr(value, field.name)
+            converted = _single(item)
+            if converted is not item:
+                changes[field.name] = converted
+        return dataclasses.replace(value, **changes) if changes else value
+    return value
+
+
+def _float64(value: Any) -> Any:
+    """A value returned by a get in single precision, with its float32 arrays in float64."""
+    if isinstance(value, tuple):
+        return tuple(_float64(item) for item in value)
+    if isinstance(value, np.ndarray) and value.dtype == np.float32:
+        return value.astype(np.float64)
+    return value
+
+
+def single(value: Any) -> Any:
+    """A value in single precision, where the graph has both: the arrays (numpy's or SciPy's) in
+    float32; a factorization, computed from an array in float32, unchanged."""
+    dtype = getattr(value, "dtype", None)
+    return value.astype(np.float32) if dtype == np.float64 else value
+
+
+def double(value: Any) -> Any:
+    """As :func:`single`, in float64."""
+    dtype = getattr(value, "dtype", None)
+    return value.astype(np.float64) if dtype == np.float32 else value
+
+
+def single_precision(generated: type, gets: list[str]) -> None:
+    """Turn the constants of a generated class (its class attributes, its data included) into
+    float32, for the computations in single precision
+    (:func:`~pytenscalc.codegen.backends.python.python_backend.single_precision_source`), and
+    make its gets return float64 arrays.
+
+    Args:
+        generated (type): the class, changed in place.
+        gets (list[str]): the names of its gets.
+    """
+    for name, value in list(vars(generated).items()):
+        if name.startswith("__"):
+            continue
+        converted = _single(value)
+        if converted is not value:
+            setattr(generated, name, converted)
+    for name in gets:
+        get = getattr(generated, name)
+
+        def get_float64(self: Any, get: Callable[..., Any] = get) -> Any:
+            return _float64(get(self))
+
+        get_float64.__name__ = name
+        get_float64.__doc__ = get.__doc__
+        setattr(generated, name, get_float64)
+    generated.precision = "single"
+
+
 def output(value: Any) -> Any:
     """Copy of a value returned by a get (so the caller cannot modify the internal state)."""
     if isinstance(value, Factorization):
@@ -60,7 +131,7 @@ def output(value: Any) -> Any:
 
 # --- the fixed-pattern sparse format (formats.SparseFormat) -----------------------------------
 # A value is the vector of the structural nonzeros of a node, in the sorted row-major pattern
-# found by scalarization (codegen/core/scalarize.py).
+# found by scalarization (codegen/core/scalarization.py).
 
 
 @dataclass
@@ -69,15 +140,15 @@ class InstructionGroup:
     operands' nonzeros, then the constants).
 
     Attributes:
-        type (str): instruction type (see :mod:`pytenscalc.codegen.core.scalarize`).
+        type (str): instruction type (see :mod:`pytenscalc.codegen.core.scalarization`).
         parameter (Any): what the instructions of the group share: the number of factors of a
             ``sumprod``, the name and parameters of a ``componentwise`` function, else None.
         outputs (np.ndarray): position of each instruction in the node's value; shape: (m,).
         operands (np.ndarray): sources of the operands, instruction after instruction (for
             ``sumprod``, term after term); shape: (operands,).
         segments (np.ndarray): instruction (0..m-1) of each operand, or of each term for
-            ``sumprod``, or of each pair for ``clp`` and ``div``; shape: (operands / k,).
-        starts (np.ndarray): first entry of each instruction in ``operands`` (pairs for ``clp``),
+            ``sumprod``, or of each pair for ``largest_step`` and ``div``; shape: (operands / k,).
+        starts (np.ndarray): first entry of each instruction in ``operands`` (pairs for ``largest_step``),
             for the reductions; shape: (m,).
         signs (np.ndarray | None): sign of each operand of a ``sum``; shape: same as
             operands.shape.
@@ -119,16 +190,19 @@ def _compute_group(group: InstructionGroup, source: np.ndarray) -> np.ndarray:
     count = len(group.outputs)
     x = source[group.operands]
     type_ = group.type
+    real = real_type(source)
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        # np.bincount sums in float64: in single precision, the sums are rounded once
         if type_ == "sum":
-            return np.bincount(group.segments, x * group.signs, minlength=count)
+            sums = np.bincount(group.segments, x * group.signs, minlength=count)
+            return sums.astype(real, copy=False)
         if type_ == "sumprod":
             factors = group.parameter
             terms = x.reshape(-1, factors)  # shape: (terms, factors)
             products = terms[:, 0] * terms[:, 1] if factors == 2 else terms.prod(axis=1)
-            return np.bincount(group.segments, products, minlength=count)
+            return np.bincount(group.segments, products, minlength=count).astype(real, copy=False)
         if type_ == "plus_sqr":
-            return np.bincount(group.segments, x * x, minlength=count)
+            return np.bincount(group.segments, x * x, minlength=count).astype(real, copy=False)
         if type_ == "div":
             return x[0::2] / x[1::2]
         if type_ == "componentwise":
@@ -136,20 +210,20 @@ def _compute_group(group: InstructionGroup, source: np.ndarray) -> np.ndarray:
             return function(name).numpy_function(x, *parameters)
         if type_ == "abs":
             return np.abs(x)
-        # reductions: fmin and fmax ignore NaN, as the C code
+        # reductions: a NaN wins, as in numpy's min and max and the C code
         if type_ in ("min", "min0"):
-            return np.fmin.reduceat(x, group.starts)
+            return np.minimum.reduceat(x, group.starts)
         if type_ in ("max", "max0"):
-            return np.fmax.reduceat(x, group.starts)
+            return np.maximum.reduceat(x, group.starts)
         if type_ == "max_abs":
-            return np.fmax.reduceat(np.abs(x), group.starts)
+            return np.maximum.reduceat(np.abs(x), group.starts)
         if type_ == "all":
-            return np.logical_and.reduceat(x != 0, group.starts).astype(float)
+            return np.logical_and.reduceat(x != 0, group.starts).astype(real)
         if type_ == "any":
-            return np.logical_or.reduceat(x != 0, group.starts).astype(float)
-        if type_ == "clp":
+            return np.logical_or.reduceat(x != 0, group.starts).astype(real)
+        if type_ == "largest_step":
             position, step = x[0::2], x[1::2]
-            ratio = np.where(step < 0, -position / step, np.finfo(float).max)
+            ratio = np.where(step < 0, -position / step, np.finfo(real).max)
             return np.fmin.reduceat(ratio, group.starts)
     raise NotImplementedError(f"instruction {type_} in the sparse format")
 
@@ -172,7 +246,7 @@ def evaluate_plan(plan: NodePlan, *args: np.ndarray) -> np.ndarray:
         source = np.concatenate([*args, plan.constants])
     if plan.gather_outputs is None:
         return source[plan.gather_sources]
-    result = np.empty(plan.size)  # shape: (size,)
+    result = np.empty(plan.size, dtype=real_type(source))  # shape: (size,)
     result[plan.gather_outputs] = source[plan.gather_sources]
     for group in plan.groups:
         result[group.outputs] = _compute_group(group, source)
@@ -192,7 +266,7 @@ def dense_value(value: Any, indices: np.ndarray, shape: tuple[int, ...]) -> Any:
     """
     if isinstance(value, SparseFactor):
         return value.dense()
-    result = np.zeros(shape)  # shape: shape
+    result = np.zeros(shape, dtype=real_type(value))  # shape: shape
     result.flat[indices] = value
     return result
 
@@ -207,7 +281,8 @@ def sparse_value(value: Any, indices: np.ndarray) -> np.ndarray:
     Returns:
         np.ndarray: shape: same as indices.shape.
     """
-    return np.asarray(value, dtype=float).reshape(-1)[indices]
+    value = np.asarray(value)
+    return value.astype(real_type(value), copy=False).reshape(-1)[indices]
 
 
 @dataclass
@@ -290,7 +365,8 @@ class SparseFactor:
         import scipy.sparse.linalg as sla
 
         plan = self.plan
-        data = np.append(values, 0.0)[plan.gather]  # shape: (stored,)
+        # shape: (stored,); the zero in the values' type (float32 in single precision)
+        data = np.append(values, np.zeros(1, dtype=values.dtype))[plan.gather]
         self.matrix = sp.csc_matrix((data, plan.indices, plan.indptr), shape=(plan.n, plan.n))
         if self.method == "qdldl":
             import qdldl
@@ -332,11 +408,12 @@ class SparseFactor:
             np.ndarray: shape: same as right.shape.
         """
         if self.failed:
-            return np.full(right.shape, np.nan)
+            return np.full(right.shape, np.nan, dtype=right.dtype)
         with np.errstate(all="ignore"):
             if self.method == "qdldl":
+                # QDLDL computes in double only: the solution is rounded to the values' type
                 columns = [self.solver.solve(np.ascontiguousarray(c)) for c in right.T]
-                return np.array(columns).T.reshape(right.shape)
+                return np.array(columns, dtype=right.dtype).T.reshape(right.shape)
             if self.method == "fixed":
                 p, q = self.plan.row_permutation, self.plan.column_permutation
                 solution = np.empty_like(right)  # shape: same as right.shape
@@ -351,11 +428,12 @@ class SparseFactor:
         Returns:
             np.ndarray: shape: (n,).
         """
+        real = real_type(self.matrix)
         if self.failed:
-            return np.zeros(self.plan.n)
+            return np.zeros(self.plan.n, dtype=real)
         if self.method == "qdldl":
-            return np.asarray(self.solver.factors()[1], dtype=float)
-        return np.asarray(self.solver.U.diagonal(), dtype=float)
+            return np.asarray(self.solver.factors()[1], dtype=real)
+        return np.asarray(self.solver.U.diagonal(), dtype=real)
 
     def part(self, kind: str, indices: np.ndarray) -> np.ndarray:
         """Nonzeros of ``ldl_l`` (``P' L``), ``lu_l`` (``P' L``) or ``lu_u`` (``U Q'``), with
@@ -378,7 +456,7 @@ class SparseFactor:
         else:
             factor = self.solver.L.tocoo()
             factor_rows, factor_columns = p[factor.row], factor.col
-        result = np.zeros(n * n)  # shape: (n * n,)
+        result = np.zeros(n * n, dtype=real_type(factor.data))  # shape: (n * n,)
         result[factor_rows * n + factor_columns] = factor.data
         return result[indices]
 
@@ -432,7 +510,7 @@ def solve(factor: SparseFactor, plan: SolvePlan, right: np.ndarray) -> np.ndarra
     Returns:
         np.ndarray: nonzeros of the solution; shape: same as plan.indices.shape.
     """
-    dense = np.zeros(plan.right_size)  # shape: (n * columns,)
+    dense = np.zeros(plan.right_size, dtype=real_type(right))  # shape: (n * columns,)
     dense[plan.right_indices] = right
     solution = factor.solve(dense.reshape(plan.n, -1))  # shape: (n, columns)
     return solution.reshape(-1)[plan.indices]
@@ -449,7 +527,7 @@ def scatter(values: np.ndarray, indices: np.ndarray, size: int) -> np.ndarray:
     Returns:
         np.ndarray: shape: (size,).
     """
-    result = np.zeros(size)  # shape: (size,)
+    result = np.zeros(size, dtype=real_type(values))  # shape: (size,)
     result[indices] = values
     return result
 
@@ -517,7 +595,8 @@ def sparse_vec2tensor(
     """Sparse matrix with ``value[k]`` at ``(rows[k], columns[k])`` (``vec2tensor``)."""
     import scipy.sparse as sp
 
-    return sp.csr_array((np.asarray(value, dtype=float), (rows, columns)), shape=shape)
+    value = np.asarray(value)
+    return sp.csr_array((value.astype(real_type(value), copy=False), (rows, columns)), shape=shape)
 
 
 def scipy_plus(signs: tuple[int, ...], shape: tuple[int, ...], *args: Any) -> Any:
@@ -528,7 +607,8 @@ def scipy_plus(signs: tuple[int, ...], shape: tuple[int, ...], *args: Any) -> An
             result = result + arg if sign > 0 else result - arg
         return _csr(result)
     total = sum(sign * densify(arg) for sign, arg in zip(signs, args))
-    return np.asarray(total, dtype=float) + np.zeros(shape)
+    real = real_type(*args)
+    return np.asarray(total, dtype=real) + np.zeros(shape, dtype=real)
 
 
 def scipy_subsref(value: Any, index: Any) -> Any:
@@ -559,7 +639,8 @@ def scipy_componentwise(
     """Componentwise function: on the stored entries of a sparse matrix when it maps 0 to 0."""
     if keeps_zero and is_sparse(value):
         result = value.copy()
-        result.data = np.asarray(numpy_function(result.data, *parameters), dtype=float)
+        data = numpy_function(result.data, *parameters)
+        result.data = np.asarray(data, dtype=real_type(value))
         return result
     return numpy_function(densify(value), *parameters)
 
@@ -568,10 +649,10 @@ def scipy_divide(numerator: Any, denominator: Any, shape: tuple[int, ...]) -> An
     """Entry-by-entry division: a sparse numerator over a dense denominator stays sparse (only
     its stored entries are divided), anything else is dense."""
     if is_sparse(numerator) and not is_sparse(denominator):
-        denominator = np.asarray(denominator, dtype=float)
+        denominator = np.asarray(denominator, dtype=real_type(numerator, denominator))
         with np.errstate(divide="ignore", invalid="ignore"):
             if denominator.ndim == 0:
-                return numerator * (1.0 / float(denominator))
+                return numerator * denominator.dtype.type(1.0 / float(denominator))
             return _csr(numerator.multiply(1.0 / denominator))
     return np.array(divide(densify(numerator), densify(denominator), shape))
 
@@ -645,7 +726,8 @@ def _contract(
         matrix, matrix_labels, vector = (x, x_labels, y) if len(x_labels) == 2 else (y, y_labels, x)
         if len(matrix_labels) != 2:
             raise _NotMatrixOperation
-        vector = np.asarray(densify(vector), dtype=float)
+        vector = densify(vector)
+        vector = np.asarray(vector, dtype=real_type(vector))
         factor = vector[:, None] if matrix_labels[0] in shared else vector[None, :]
         return _matrix_multiply(matrix, factor), matrix_labels
     if not shared and len(x_labels) + len(y_labels) == 2:  # outer product of two vectors
@@ -694,7 +776,7 @@ def scipy_tprod(labels: tuple[tuple[int, ...], ...], shape: tuple[int, ...], *ar
         return np.einsum(subscripts, *dense_args, optimize=True).reshape(shape)
     if is_sparse(value):
         return _csr(value)
-    return np.asarray(value, dtype=float).reshape(shape)
+    return np.asarray(value, dtype=real_type(*args)).reshape(shape)
 
 
 def symmetric_fixed_ordering(lower: Any) -> np.ndarray:
@@ -878,7 +960,7 @@ class ScipyFactor:
             np.ndarray: shape: same as right.shape.
         """
         if self.failed:
-            return np.full(right.shape, np.nan)
+            return np.full(right.shape, np.nan, dtype=right.dtype)
         with np.errstate(all="ignore"):
             if self.kind == "ldl" and self.fixed_ordering is not None:
                 p = self.fixed_ordering
@@ -886,8 +968,9 @@ class ScipyFactor:
                 solution[p] = self.solver.solve(np.ascontiguousarray(right[p]))
                 return solution
             if self.kind == "ldl":
+                # QDLDL computes in double only: the solution is rounded to the values' type
                 columns = [self.solver.solve(np.ascontiguousarray(c)) for c in right.T]
-                return np.array(columns).T.reshape(right.shape)
+                return np.array(columns, dtype=right.dtype).T.reshape(right.shape)
             return self.solver.solve(np.ascontiguousarray(right))
 
     def diagonal(self) -> np.ndarray:
@@ -897,11 +980,12 @@ class ScipyFactor:
         Returns:
             np.ndarray: shape: (n,).
         """
+        real = real_type(self._lower if self._lower is not None else self._matrix)
         if self.failed:
-            return np.zeros(self.size)
+            return np.zeros(self.size, dtype=real)
         if self.fixed_ordering is not None:
-            return np.asarray(self.solver.U.diagonal(), dtype=float)
-        return np.asarray(self.solver.factors()[1], dtype=float)
+            return np.asarray(self.solver.U.diagonal(), dtype=real)
+        return np.asarray(self.solver.factors()[1], dtype=real)
 
     def lower(self) -> Any:
         """``P' L`` of the LDL factorization (QDLDL's ``P A P' = L D L'``), so that ``matrix =
@@ -943,15 +1027,17 @@ def _upper_with_diagonal(lower: Any) -> Any:
     n = lower.shape[0]
     lower.sort_indices()
     indptr, indices = lower.indptr, lower.indices
-    last = np.maximum(indptr[1:] - 1, 0)  # the diagonal is the last entry of a row of the triangle
-    has_diagonal = (indptr[1:] > indptr[:-1]) & (indices[last] == np.arange(n))
+    # the diagonal is the last entry of a row of the triangle (rows may be empty, even all)
+    has_diagonal = indptr[1:] > indptr[:-1]
+    rows = np.flatnonzero(has_diagonal)
+    has_diagonal[rows] = indices[indptr[rows + 1] - 1] == rows
     if np.all(has_diagonal):
         return sp.csc_array((lower.data, indices, indptr), shape=(n, n))
     entries = sp.coo_array(lower)
     missing = np.flatnonzero(~has_diagonal)
     upper = sp.coo_array(
         (
-            np.concatenate([entries.data, np.zeros(len(missing))]),
+            np.concatenate([entries.data, np.zeros(len(missing), dtype=entries.data.dtype)]),
             (np.concatenate([entries.col, missing]), np.concatenate([entries.row, missing])),
         ),
         shape=(n, n),
@@ -986,6 +1072,7 @@ def scipy_solve(factor: ScipyFactor, right: Any, shape: tuple[int, ...]) -> np.n
     Returns:
         np.ndarray: shape: shape.
     """
-    dense = np.asarray(densify(right), dtype=float)
+    dense = densify(right)
+    dense = np.asarray(dense, dtype=real_type(dense))
     n = factor.size
     return factor.solve(dense.reshape(n, -1)).reshape(shape)

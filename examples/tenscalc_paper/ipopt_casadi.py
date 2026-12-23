@@ -263,14 +263,14 @@ class PytenscalcSolver:
         module, _, _ = PROBLEMS[name]
         self.solver = module.build(N, backend="c", folder=folder)()
         self.keywords = {"mu0": 1.0, "max_iter": 100}
-        if getattr(module, "ADD_EYE_TO_HESSIAN", None) is not None:
-            self.keywords["add_eye_to_hessian"] = module.ADD_EYE_TO_HESSIAN
+        if getattr(module, "INITIAL_REGULARIZATION", None) is not None:
+            self.keywords["initial_regularization"] = module.INITIAL_REGULARIZATION
 
     def cost(self, values: dict[str, np.ndarray]) -> float:
         """The cost at pytenscalc's solution of an instance (NaN when the solve fails)."""
         self.solver.set(**values)
         result = self.solver.solve(**self.keywords)
-        if result.status != 0:
+        if not result.success:
             return float("nan")
         outputs = self.solver.get_outputs()
         return float(outputs["J"])

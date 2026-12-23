@@ -95,8 +95,7 @@ name:
 Given a list of expressions, it returns a list of values. This is meant for checking results; the
 code that pyTensCalc generates (see :doc:`computation`) is much faster for repeated evaluations.
 
-There is no global state: pyTensCalc keeps no table of expressions, so there is nothing to clear
-before defining a new computation (TensCalc needs ``clear all``). Expressions are compared by their
+There is nothing to clear before defining a new computation. Expressions are compared by their
 structure, with the method :meth:`~pytenscalc.symbolic.node.Expression.same_as`. Since the operator
 ``==`` builds an equality constraint for optimization problems, it cannot compare expressions, and
 an expression used as a truth value (as in ``if x == y:``) raises an error:
@@ -177,6 +176,11 @@ variables with the same name and shape are the same variable:
    print(tc.variable("a", 3, 4).same_as(a))  # True
    print(a.name)  # a
 
+A :term:`parameter` of an optimization (an input that the solver does not change) that is never negative,
+such as the weight of a cost, can be declared so, with
+``tc.variable("weight", nonneg=True)``: it helps prove that an optimization is :term:`convex`
+(:doc:`optimization`, "Convex problems").
+
 Unlike TensCalc's ``Tvariable a [3,4]``, the function does not create a Python variable in the
 caller's namespace; its result must be assigned.
 
@@ -239,135 +243,3 @@ Every expression has the following attributes, with the same meaning as for nump
 
 Expressions have no length: ``len(x)`` raises an error; use ``x.shape[0]`` instead. A loop
 ``for row in a:`` still works, as in numpy: it goes over the subtensors ``a[0]``, ``a[1]``, ...
-
-.. _basics-structured:
-
-Structured matrices
--------------------
-
-This section matters for problems whose variables are structured matrices (symmetric, diagonal,
-Toeplitz, ...), and can be skipped on a first read.
-
-A structured matrix (symmetric, diagonal, Toeplitz, Hankel, ...) is built from a vector variable
-that holds its free entries. :func:`tc.symmetric <pytenscalc.symbolic.structured.symmetric>`
-returns both: the variable, of the :math:`n(n+1)/2` entries of the lower triangle in row-major
-order, and the symmetric matrix, an expression of it, in which entry ``(i, j)`` above the diagonal
-is entry ``(j, i)``. The matrix is the one to use in the cost and the constraints; the variable is
-the one to pass to the solvers (as a variable to optimize or as a parameter) and to differentiate
-with respect to. A value of the variable is either its free entries or the full matrix: a matrix
-must have the structure (here, differ from its transpose by no more than rounding), and its free
-entries are then read from its lower triangle:
-
-.. code-block:: python
-
-   s, S = tc.symmetric("S", 3)
-   print(s, S.shape)  # S[6] (structure (3, 3)) (3, 3)
-   S0 = np.array([[2.0, 1.0, 0.0], [1.0, 3.0, 1.0], [0.0, 1.0, 4.0]])
-   print(tc.evaluate(tc.trace(S @ S), {"S": S0}))  # 33.0
-   print(tc.evaluate(tc.trace(S @ S), {"S": [2.0, 1.0, 3.0, 0.0, 1.0, 4.0]}))  # 33.0
-
-The functions :func:`tc.diagonal <pytenscalc.symbolic.structured.diagonal>`,
-:func:`tc.toeplitz <pytenscalc.symbolic.structured.toeplitz>` and
-:func:`tc.hankel <pytenscalc.symbolic.structured.hankel>` build the other usual structures, and
-:func:`tc.structured <pytenscalc.symbolic.structured.structured>` any other from a pattern: an
-integer matrix that gives, for each entry, the number of the free entry it holds, or -1 for a
-structural zero (kept sparse in the generated code):
-
-.. code-block:: python
-
-   diagonals, T = tc.toeplitz("T", 3)  # free entry k is the diagonal i - j = k - 2
-   print(tc.evaluate(T, {"T": [1.0, 2.0, 3.0, 4.0, 5.0]}))
-   # [[3. 2. 1.]
-   #  [4. 3. 2.]
-   #  [5. 4. 3.]]
-   b, Band = tc.structured("Band", [[0, 1, -1], [1, 2, 3], [-1, 3, 4]])  # symmetric tridiagonal
-   print(tc.evaluate(Band, {"Band": np.arange(1.0, 6.0)}))
-   # [[1. 2. 0.]
-   #  [2. 3. 4.]
-   #  [0. 4. 5.]]
-
-The variable of a structured matrix carries its structure, under the matrix's name: the solvers'
-messages name its entries as entries of the matrix (``S[2, 1]``), and a variable with the same name
-and another structure is a different expression, which cannot be used with it in one problem or
-one derivative.
-
-A structured matrix can also be built from given pieces, each a variable, a parameter, a constant
-or any expression: :func:`tc.symmetric_from <pytenscalc.symbolic.structured.symmetric_from>` takes
-the diagonal and the entries below it, and
-:func:`tc.structured_from <pytenscalc.symbolic.structured.structured_from>` any pattern, whose
-numbers index the entries of the pieces joined in order. A constant piece removes unknowns and
-constraints, for example a unit diagonal:
-
-.. code-block:: python
-
-   o = tc.variable("o", 3)  # the entries below the diagonal
-   C = tc.symmetric_from(tc.ones(3), o)  # a 3 x 3 symmetric matrix with unit diagonal
-   diagonals = tc.variable("diagonals", 2)  # the entries above and below the diagonal
-   T = tc.structured_from([[0, 1, -1], [2, 0, 1], [-1, 2, 0]], [tc.ones(1), diagonals])  # tridiagonal Toeplitz
-
-The pieces are plain expressions: they are set and passed to the solvers as any other, and the
-solvers' messages name their own entries, not the matrix's.
-
-The function :func:`~pytenscalc.symbolic.shaping.diag` builds a diagonal matrix from a vector (or
-extracts the diagonal of a square matrix), and the function
-:func:`~pytenscalc.symbolic.shaping.vec2tensor` builds other structured matrices from the entries of
-a vector. With ``v`` an optimization variable, these matrices are optimization variables with a
-structure: the solver only works with the entries of ``v``.
-
-- Diagonal matrix:
-
-  .. code-block:: python
-
-     N = 4
-     d = tc.variable("d", N)
-     D = tc.diag(d)  # N-by-N, with d on the diagonal
-
-- Lower-triangular matrix:
-
-  .. code-block:: python
-
-     i, j = np.tril_indices(N)  # subscripts of the lower triangle
-     v = tc.variable("v", len(i))
-     L = tc.vec2tensor(v, (N, N), np.stack([i, j], axis=1))
-     print(tc.evaluate(L, {"v": np.arange(1, 11)}))
-     # [[ 1.  0.  0.  0.]
-     #  [ 2.  3.  0.  0.]
-     #  [ 4.  5.  6.  0.]
-     #  [ 7.  8.  9. 10.]]
-
-- Symmetric matrix, from the same entries of the lower triangle, copied above the diagonal (a
-  symmetric matrix built by ``tc.symmetric("S", N)``, above, is simpler):
-
-  .. code-block:: python
-
-     below = np.flatnonzero(i > j)  # entries of v strictly below the diagonal
-     subscripts = np.concatenate([np.stack([i, j], axis=1), np.stack([j[below], i[below]], axis=1)])
-     S = tc.vec2tensor(tc.concatenate([v, v[below]]), (N, N), subscripts)
-     print(tc.evaluate(S, {"v": np.arange(1, 11)}))
-     # [[ 1.  2.  4.  7.]
-     #  [ 2.  3.  5.  8.]
-     #  [ 4.  5.  6.  9.]
-     #  [ 7.  8.  9. 10.]]
-
-- Matrix with the sparsity pattern of a known matrix ``P``:
-
-  .. code-block:: python
-
-     P = np.array([[1, 0, 2], [0, 3, 0]])
-     rows, columns = np.nonzero(P)
-     p = tc.variable("p", len(rows))
-     Q = tc.vec2tensor(p, P.shape, np.stack([rows, columns], axis=1))
-     print(Q.shape)  # (2, 3)
-
-The rest of this section matters mainly for large problems on the ``"c-blocks"`` backend, and can be
-skipped on a first read. Subscripts that follow a regular pattern (a slice, a diagonal, a sub-block)
-are stored as an :class:`~pytenscalc.symbolic.affine.AffineBlock`: the subscripts ``start + k_0
-steps[0] + k_1 steps[1] + ...`` for ``0 <= k_i < counts[i]``, the first coordinate the fastest. A
-block can also be given directly, which avoids listing the subscripts of a large tensor:
-
-.. code-block:: python
-
-   u = tc.variable("u", N - 1)
-   # the entries of u on the first diagonal above the main one: (k, k + 1), k = 0, ..., N - 2
-   U = tc.vec2tensor(u, (N, N), tc.AffineBlock((0, 1), ((1, 1),), (N - 1,)))
-   print(U.same_as(tc.diag(u, 1)))  # True

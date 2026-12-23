@@ -24,7 +24,7 @@ def mrdivide(x: Any, y: Any) -> Expression:
     return Expression("mrdivide", x.shape, None, (x, y))
 
 
-def mldivide(a: Any, b: Any) -> Expression:
+def solve(a: Any, b: Any) -> Expression:
     """MATLAB's ``a \\ b``: solve ``a @ z = b`` (``a`` a square matrix or a factorization).
 
     Args:
@@ -39,12 +39,12 @@ def mldivide(a: Any, b: Any) -> Expression:
     if b.ndim == 0:
         return rdivide(b, a)
     if a.ndim != 2 or a.shape[0] != a.shape[1]:
-        raise ValueError(f"mldivide: first argument must be a square matrix (not {a.shape})")
+        raise ValueError(f"solve: first argument must be a square matrix (not {a.shape})")
     if a.shape[1] != b.shape[0]:
-        raise ValueError(f"mldivide: incompatible shapes {a.shape} and {b.shape}")
+        raise ValueError(f"solve: incompatible shapes {a.shape} and {b.shape}")
     if b.kind == "zeros":
         return zeros(b.shape)
-    return Expression("mldivide", b.shape, None, (a, b))
+    return Expression("solve", b.shape, None, (a, b))
 
 
 def trace(x: Any) -> Expression:
@@ -79,7 +79,7 @@ def _factor(x: Any, kind: str, parameters: Any = None) -> Expression:
 def ldl(x: Any) -> Expression:
     """LDL factorization of a symmetric matrix (only its lower triangle is used).
 
-    The result can only be passed to functions that take a factorization (:func:`mldivide`,
+    The result can only be passed to functions that take a factorization (:func:`solve`,
     :func:`inv`, :func:`det`, :func:`logdet`, :func:`traceinv`, :func:`ldl_l`, :func:`ldl_d`).
     """
     return _factor(x, "ldl")
@@ -96,7 +96,7 @@ def lu(
             backend), each pivot smaller in absolute value than ``pivot_threshold`` times the
             largest absolute value in its column of ``x`` is replaced by that value, with its sign
             (static pivoting with perturbation, as SuperLU_DIST, which uses about ``1e-8``). The factors are then those of a perturbed matrix: refine the solutions
-            (``z += mldivide(f, b - x @ z)``) to recover the accuracy. 0 (the default, as TensCalc)
+            (``z += solve(f, b - x @ z)``) to recover the accuracy. 0 (the default, as TensCalc)
             keeps every pivot. Backends that pivot at run time ignore it.
         stage_pivot_threshold (float | None): the same for the stage LU of ``c-blocks``
             (:mod:`~pytenscalc.codegen.core.stage_lu`), whose pivot order follows the stages;

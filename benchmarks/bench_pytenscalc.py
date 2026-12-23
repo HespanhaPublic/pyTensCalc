@@ -84,6 +84,10 @@ class Problem:
     )
 
 
+# the rule of TensCalc, to compare the same method (the default is "inertia_refinement")
+REGULARIZATION = "curvature"
+
+
 def sls_box(N: int, n: int) -> Problem:
     """``sls.m``: least squares with box constraints, ``min |Ax-b|^2/N, 0 <= x <= 0.05``."""
     rng = np.random.default_rng(0)
@@ -91,12 +95,12 @@ def sls_box(N: int, n: int) -> Problem:
     A = tc.variable("A", N, n)
     b = tc.variable("b", N)
     x = tc.variable("x", n)
-    cost = tc.norm2(A @ x - b) / N
+    cost = tc.sum_squares(A @ x - b) / N
 
     def build(backend: str, folder: Path) -> type:
         return tc.optimize(
             objective=cost, variables=[x], constraints=[x >= 0, x <= 0.05], parameters=[A, b],
-            outputs={"J": cost, "x": x}, options=tc.OptimizeOptions(verbose_level=0),
+            outputs={"J": cost, "x": x}, options=tc.OptimizeOptions(verbose_level=0, regularization=REGULARIZATION),
             backend=backend, classname=f"sls_box_{N}_{n}", folder=folder,
         )  # fmt: skip
 
@@ -117,17 +121,17 @@ def l2_smoothing(N: int) -> Problem:
     data = _smoothing_data(N) | {"weight2acceleration": np.array(10.0), "position": np.zeros(N)}
     measurement = tc.variable("measurement", N)
     dt1 = tc.variable("dt1", N - 1)
-    weight2 = tc.variable("weight2acceleration")
+    weight2 = tc.variable("weight2acceleration", nonneg=True)
     position = tc.variable("position", N)
     velocity = (position[1:] - position[:-1]) * dt1
     acceleration = (velocity[1:] - velocity[:-1]) * dt1[:-1]
-    cost = tc.norm2(measurement - position) + weight2 * tc.norm2(acceleration)
+    cost = tc.sum_squares(measurement - position) + weight2 * tc.sum_squares(acceleration)
 
     def build(backend: str, folder: Path) -> type:
         return tc.optimize(
             objective=cost, variables=[position], parameters=[measurement, dt1, weight2],
             outputs={"J": cost, "position": position},
-            options=tc.OptimizeOptions(verbose_level=0),
+            options=tc.OptimizeOptions(verbose_level=0, regularization=REGULARIZATION),
             backend=backend, classname=f"l2_{N}", folder=folder,
         )  # fmt: skip
 
@@ -149,9 +153,9 @@ def l1l2_smoothing(N: int) -> Problem:
     }
     measurement = tc.variable("measurement", N)
     dt1 = tc.variable("dt1", N - 1)
-    weight1acceleration = tc.variable("weight1acceleration")
-    weight2 = tc.variable("weight2acceleration")
-    weight1noise = tc.variable("weight1noise")
+    weight1acceleration = tc.variable("weight1acceleration", nonneg=True)
+    weight2 = tc.variable("weight2acceleration", nonneg=True)
+    weight1noise = tc.variable("weight1noise", nonneg=True)
     position = tc.variable("position", N)
     noise1 = tc.variable("noise1", N)
     acceleration1 = tc.variable("acceleration1", N - 2)
@@ -160,8 +164,8 @@ def l1l2_smoothing(N: int) -> Problem:
     velocity = (position[1:] - position[:-1]) * dt1
     acceleration = (velocity[1:] - velocity[:-1]) * dt1[:-1]
     cost = (
-        tc.norm2(measurement - position - noise1)
-        + weight2 * tc.norm2(acceleration - acceleration1)
+        tc.sum_squares(measurement - position - noise1)
+        + weight2 * tc.sum_squares(acceleration - acceleration1)
         + weight1noise * tc.sum(noise1abs)
         + weight1acceleration * tc.sum(acceleration1abs)
     )
@@ -174,7 +178,7 @@ def l1l2_smoothing(N: int) -> Problem:
                          acceleration1 <= acceleration1abs, acceleration1 >= -acceleration1abs],
             parameters=[measurement, dt1, weight1acceleration, weight2, weight1noise],
             outputs={"J": cost, "position": position},
-            options=tc.OptimizeOptions(verbose_level=0, scale_cost=1, desired_duality_gap=1e-3),
+            options=tc.OptimizeOptions(verbose_level=0, regularization=REGULARIZATION, scale_cost=1, gap_tolerance=1e-3),
             backend=backend, classname=f"l1l2_{N}", folder=folder,
         )  # fmt: skip
 
@@ -196,7 +200,10 @@ def mpc_unicycle_problem(T: int) -> Problem:
     }
 
     def build(backend: str, folder: Path) -> type:
-        return mpc_unicycle.build_solver(folder, backend, T, f"mpc_unicycle_{T}")
+        # the MATLAB example's rule, as in the published timings
+        return mpc_unicycle.build_solver(
+            folder, backend, T, f"mpc_unicycle_{T}", regularization="inertia"
+        )
 
     return Problem(
         f"mpc_unicycle_{T}",
@@ -252,7 +259,9 @@ def mpc_dcmotor_problem(T: int) -> Problem:
     }
 
     def build(backend: str, folder: Path) -> type:
-        return example.build_solver(folder, backend, T, f"mpc_dcmotor_{T}")
+        return example.build_solver(
+            folder, backend, T, f"mpc_dcmotor_{T}", regularization=REGULARIZATION
+        )
 
     return Problem(
         f"mpc_dcmotor_{T}",
@@ -279,7 +288,9 @@ def mpc_quadcopter_problem(T: int) -> Problem:
     }
 
     def build(backend: str, folder: Path) -> type:
-        return example.build_solver(folder, backend, T, f"mpc_quadcopter_{T}")
+        return example.build_solver(
+            folder, backend, T, f"mpc_quadcopter_{T}", regularization=REGULARIZATION
+        )
 
     return Problem(
         f"mpc_quadcopter_{T}",
@@ -335,7 +346,7 @@ def mpcmhe_dcmotor_problem(T: int, L: int) -> Problem:
 def mpcmhe_unicycle_problem(T: int, L: int) -> Problem:
     """``mpcmhe/mpcmhe_unicycle.m``: the first MPC-MHE solve (a nonlinear equilibrium with latent
     states), with horizons ``T`` forward and ``L`` backward (``examples/mpcmhe_unicycle.py``,
-    which factors with LDL, ``use_ldl=True``). The past comes from the example's first ``L`` steps
+    which factors with LDL, ``factorization="normal_equations"``). The past comes from the example's first ``L`` steps
     (the pursuer still, the evader moving at ``(max_d, 0)``, noises from the seeded generator),
     the starting point from its last random draw."""
     example = mpcmhe_unicycle
@@ -490,7 +501,7 @@ def run(problem: Problem, backend: str, folder: Path) -> dict[str, Any]:
 
     Returns:
         dict[str, Any]: the timings (seconds; ``solve_first`` is the first solve, which on the
-            JAX backend includes the compilation of its loop), the status, the number of Newton
+            JAX backend includes the compilation of its loop), the exit reason, the number of Newton
             steps, the load of the machine before the build and before the solves, and the
             solver's ``get_parameters()``.
     """
@@ -539,7 +550,7 @@ def run(problem: Problem, backend: str, folder: Path) -> dict[str, Any]:
         "solve_median": statistics.median(times),
         "solve_min": min(times),
         "repeats": repeats,
-        "status": int(result.status),
+        "reason": int(result.reason),
         "newton_steps": result.iterations,
         "cost": float(outputs["J"]),
         "calls_per_solve": proxy.calls,
@@ -598,7 +609,7 @@ def main(output: Path) -> None:
             print(
                 f"{problem.name:16s} {backend:13s} build {result['build']:8.2f} s, "
                 f"solve {1000 * result['solve_median']:8.2f} ms, "
-                f"{result['newton_steps']:3d} steps, status {result['status']}, "
+                f"{result['newton_steps']:3d} steps, exit reason {result['reason']}, "
                 f"in generated methods {1000 * result['seconds_in_generated_methods']:8.2f} ms "
                 f"({result['calls_per_solve']} calls, "
                 f"{1e6 * result['empty_call']:.1f} us per empty call)",

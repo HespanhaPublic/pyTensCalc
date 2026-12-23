@@ -52,7 +52,7 @@ def example(n: int = 6, backend: str = "c", seed: int = 0) -> dict[str, Any]:
     eye = tc.eye(n, n)
     lyapunov = A @ Q + Q @ A.T + B @ Y + Y.T @ B.T
     Solver = tc.optimize(
-        objective=t + RHO * tc.norm2(Y),
+        objective=t + RHO * tc.sum_squares(Y),
         variables=[q, Y, t],
         constraints=[
             tc.matrix_le(lyapunov, t * eye),

@@ -70,7 +70,7 @@ def example(n: int = 10, backend: str = "c", seed: int = 0) -> dict[str, Any]:
     x = tc.variable("x", n * (n - 1) // 2)  # the entries below the diagonal
     X = tc.symmetric_from(tc.ones(n), x)  # the matrix, with unit diagonal
     Solver = tc.optimize(
-        objective=tc.norm2(X - G),
+        objective=tc.sum_squares(X - G),
         variables=[x],
         constraints=[tc.matrix_ge(X, tc.zeros(n, n))],
         parameters=[G],

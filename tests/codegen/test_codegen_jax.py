@@ -27,7 +27,7 @@ from test_codegen_python import (
 )
 
 import pytenscalc as tc
-from pytenscalc.codegen import CSparse, compile_python
+from pytenscalc.codegen import Computation, compile_python
 from pytenscalc.codegen.backends.jax import JaxFormat
 from pytenscalc.codegen.backends.python import VALUE_FORMATS
 from pytenscalc.symbolic.componentwise import _REGISTRY
@@ -48,23 +48,23 @@ MORE_EXPRESSIONS = {
     "logdet lu": tc.logdet(tc.lu(M)),
     "traceinv": tc.traceinv(tc.lu(M)),
     "inv lu": tc.inv(tc.lu(M)),
-    "solve lu_sym": tc.mldivide(tc.lu_sym(SPD), x),
-    "solve chol": tc.mldivide(tc.chol(SPD), x),
-    "solve matrix": tc.mldivide(M, x),
-    "solve many": tc.mldivide(tc.lu(M), S),
+    "solve lu_sym": tc.solve(tc.lu_sym(SPD), x),
+    "solve chol": tc.solve(tc.chol(SPD), x),
+    "solve matrix": tc.solve(M, x),
+    "solve many": tc.solve(tc.lu(M), S),
     "mrdivide": tc.mrdivide(S, M),
     "norminf": tc.norminf(S),
     "min": tc.min(S, 1),
     "min2": tc.minimum(x, s),
     "max2": tc.maximum(S, S.T),
-    "clp none": tc.clp(x * x + 1, x * x),
+    "clp none": tc.largest_step(x * x + 1, x * x),
     "power": x**3,
 }
 
 
 def _object(expressions: list[tc.Expression], value_format: type) -> object:
     variables = [*VARIABLES, M]
-    code = CSparse()
+    code = Computation()
     for variable in variables:
         code.declare_set(variable)
     code.declare_get(expressions, "get_all")
@@ -127,15 +127,15 @@ def test_newton_step_and_laziness_under_jit() -> None:
     A = tc.variable("A", N, n)
     b = tc.variable("b", N)
     u = tc.variable("u", n)
-    J = tc.norm2(A @ u - b) + tc.norm2(u)
+    J = tc.sum_squares(A @ u - b) + tc.sum_squares(u)
     g = tc.gradient(J, u)
     H = tc.hessian(J, u)
-    code = CSparse()
+    code = Computation()
     for variable in (A, b, u):
         code.declare_set(variable)
     code.declare_get([J, g], "get_Jg")
     code.declare_get(u, "get_u")
-    code.declare_copy(u, u - tc.mldivide(tc.ldl(H), g), "newton_step")
+    code.declare_copy(u, u - tc.solve(tc.ldl(H), g), "newton_step")
     cls = compile_python(code, "LQ", None, JaxFormat)
     traced: list[str] = []
 
@@ -175,7 +175,7 @@ def test_newton_step_and_laziness_under_jit() -> None:
 
 
 def test_set_checks_shape() -> None:
-    code = CSparse()
+    code = Computation()
     code.declare_set(x)
     code.declare_get(x * 2, "get")
     obj = compile_python(code, "Shape", None, JaxFormat)()
@@ -184,7 +184,7 @@ def test_set_checks_shape() -> None:
 
 
 def test_set_copies_the_value() -> None:
-    code = CSparse()
+    code = Computation()
     code.declare_set(y)
     code.declare_get(y * 2, "get")
     obj = compile_python(code, "Copies", None, JaxFormat)()
@@ -198,13 +198,13 @@ def test_componentwise_without_jax_version() -> None:
     from pytenscalc.symbolic.componentwise import register
 
     register("numpy_only", lambda v: v * 3, "3*{x}")
-    code = CSparse()
+    code = Computation()
     code.declare_set(x)
     code.declare_get(tc.componentwise(x, "numpy_only"), "get")
     with pytest.raises(ValueError, match="no JAX version"):
         compile_python(code, "NoJax", None, JaxFormat)
     register("with_jax", lambda v: v * 3, "3*{x}", jax_function=lambda v: v * 3)
-    code = CSparse()
+    code = Computation()
     code.declare_set(x)
     code.declare_get(tc.componentwise(x, "with_jax"), "get")
     obj = compile_python(code, "WithJax", None, JaxFormat)()

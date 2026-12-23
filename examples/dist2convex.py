@@ -7,8 +7,8 @@ MATLAB example does by default: ``J(x) = x' (A' A) x - (2 A' b)' x``, with the p
 ``AA = A' A`` and ``bA2 = 2 A' b``. The solver is called 1000 times, from the same initial value, to
 time it. The result is checked against SciPy's ``minimize`` (SLSQP).
 
-The C backend is used (``cmex2optimizeCS``), with the MATLAB example's options:
-``add_eye_to_hessian=True``, ``adjust_add_eye_to_hessian=False``. MATLAB's ``randn`` cannot be
+The C backend is used (``cmex2optimizeCS``), with the MATLAB example's regularization
+(``regularization="fixed"``) but without its affine step. MATLAB's ``randn`` cannot be
 reproduced in numpy, so the data, and the cost, differ from MATLAB's.
 
 Run from the repository root with::
@@ -31,8 +31,7 @@ import pytenscalc as tc
 BACKEND = "c"  # cmex2optimizeCS
 # MATLAB's solverVerboseLevel=2 prints a summary of each of the 1000 solves; 1 prints only errors
 OPTIONS = tc.OptimizeOptions(
-    add_eye_to_hessian=True,
-    adjust_add_eye_to_hessian=False,
+    regularization="fixed",
     verbose_level=1,
 )
 
@@ -81,7 +80,7 @@ def main() -> None:
     times = np.zeros(repeats)
     for i in range(repeats):
         result = solver.solve(mu0=1.0, max_iter=30)
-        assert result.status == tc.Status.SUCCESS
+        assert result.success
         iterations[i] = result.iterations
         times[i] = result.time
     print(

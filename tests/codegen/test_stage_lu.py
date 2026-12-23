@@ -12,7 +12,7 @@ import scipy.sparse.linalg
 from test_stage_ldl import _chain_blocks
 
 import pytenscalc as tc
-from pytenscalc.codegen import CSparse, compile_c
+from pytenscalc.codegen import Computation, compile_c
 from pytenscalc.codegen.backends.c.c_blocks import _slot_statements, generate_c_blocks
 from pytenscalc.codegen.core.blocks import block_sparsities
 from pytenscalc.codegen.core.stage_ldl import (
@@ -390,7 +390,7 @@ def test_guard_scales_are_the_columns_largest_entries(case: str) -> None:
 # ----------------------------------------------------------------------------------------------
 
 
-def _zero_block_solve(stages: int, threshold: float) -> tuple[CSparse, list[tc.Expression]]:
+def _zero_block_solve(stages: int, threshold: float) -> tuple[Computation, list[tc.Expression]]:
     """``A \\ b`` for a matrix of three variables per stage whose second diagonal block is zero
     (as the equilibrium solver's ``W``: its rows need the matching), with chains between the
     stages; returns the computation and its parameters."""
@@ -405,10 +405,10 @@ def _zero_block_solve(stages: int, threshold: float) -> tuple[CSparse, list[tc.E
             tc.hstack([zero, tc.diag(p[4]), tc.diag(p[5]) + tc.diag(q[2], 1)]),
         ]
     )
-    code = CSparse()
+    code = Computation()
     for parameter in [*p, *q, b]:
         code.declare_set(parameter)
-    code.declare_get([tc.mldivide(tc.lu(A, threshold), b), A], "get")
+    code.declare_get([tc.solve(tc.lu(A, threshold), b), A], "get")
     return code, [*p, *q, b]
 
 

@@ -1,7 +1,7 @@
 """Block sparsity: the structural nonzeros of each node as a few disjoint affine blocks (the
 patterned sparsification of ``c-blocks``, described in the developer notes).
 
-A :class:`BlockSparsity` is the counterpart of :class:`~pytenscalc.codegen.core.scalarize.Sparsity`:
+A :class:`BlockSparsity` is the counterpart of :class:`~pytenscalc.codegen.core.scalarization.Sparsity`:
 the same nonzeros, as disjoint :class:`~pytenscalc.symbolic.affine.AffineBlock` objects instead of
 a list of indices. :func:`block_sparsities` computes it for every node of a graph from its operands'
 blocks, reading only the blocks' descriptors (start, steps, counts), so that its cost depends on the
@@ -25,14 +25,18 @@ them, whichever gives fewer).
 **Fallback.** Where no exact rule applies (factorizations and solves, as decided for the first
 milestone; irregular index lists; joins with an equality or a bound on several coordinates;
 reshapes that cut blocks irregularly), the node's pattern is computed by the scalar rules of
-:mod:`~pytenscalc.codegen.core.scalarize` on its operands' listed nonzeros and split greedily into
+:mod:`~pytenscalc.codegen.core.scalarization` on its operands' listed nonzeros and split greedily into
 blocks (:func:`blocks_from_indices`): a cost that grows with the sizes. Each such node is counted in
 :attr:`BlockResult.fallbacks`, by kind, so that measurements can say where the cost grows
 with the sizes.
 
-**Constants.** A constant is data: by default its pattern is one dense block, without a scan for
-zeros (a design decision); ``scan_constants=True`` lists its nonzeros instead, as ``scalarize``,
-so that the test can compare the two node by node.
+**Constants.** A constant is data, scanned for its zeros: its nonzeros, split into blocks, are its
+pattern when they form at most :data:`MAX_CONSTANT_BLOCKS` blocks (a mask with a zero diagonal up to
+size 9, a band, blocks on the diagonal), so that the factorizations see its zeros as structural;
+otherwise it is one dense block, so that the number of blocks does not grow with the constant's
+size. ``scan_constants=True`` always lists its nonzeros, as ``scalarize``, so
+that the test can compare the two node by node; ``scan_constants=False`` always takes one dense
+block.
 """
 
 from __future__ import annotations
@@ -40,7 +44,9 @@ from __future__ import annotations
 import itertools
 import math
 import time
+import warnings
 from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -48,10 +54,10 @@ import numpy as np
 
 from ...symbolic.affine import AffineBlock
 from ...symbolic.componentwise import function
-from ...symbolic.constructors import constant_array
+from ...symbolic.constructors import ConstantZerosWarning, constant_array
 from ...symbolic.node import Expression
-from .csparse import CSparse, Graph
-from .scalarize import _ALIAS_KINDS, _FACTORIZATION_KINDS, InstructionTable, Sparsity
+from .computation import Computation, Graph
+from .scalarization import _ALIAS_KINDS, _FACTORIZATION_KINDS, InstructionTable, Sparsity
 
 if TYPE_CHECKING:
     from .stage_ldl import StageFactor
@@ -59,6 +65,35 @@ if TYPE_CHECKING:
 
 # an affine form: constant term and the coefficient of each coordinate (by coordinate id)
 Form = tuple[int, dict[int, int]]
+
+
+def form_bounds(form: Form, counts: Mapping[int, int]) -> tuple[int, int]:
+    """The smallest and largest values of an affine form ``constant + sum_k v_k i_k`` over
+    ``0 <= i_k < counts[k]``.
+
+    Args:
+        form (Form): the form.
+        counts (Mapping[int, int]): the number of values of each coordinate.
+
+    Returns:
+        tuple[int, int]: the bounds.
+    """
+    constant, coefficients = form
+    low = constant + sum(min(0, v * (counts[k] - 1)) for k, v in coefficients.items())
+    high = constant + sum(max(0, v * (counts[k] - 1)) for k, v in coefficients.items())
+    return low, high
+
+
+def row_major_strides(shape: Sequence[int]) -> list[int]:
+    """The steps of the linear index along each axis of a tensor stored row by row.
+
+    Args:
+        shape (Sequence[int]): the shape.
+
+    Returns:
+        list[int]: ``prod(shape[a + 1:])`` for each axis ``a``.
+    """
+    return [math.prod(shape[a + 1 :]) for a in range(len(shape))]
 
 
 @dataclass(frozen=True)
@@ -110,7 +145,7 @@ class BlockResult:
             the factorizations, which then need not order the matrices again).
         stage_factors (dict[int, StageFactor]): the ``ldl`` and ``lu`` nodes factored on
             stages (the ordering ``"stages"``, :mod:`~pytenscalc.codegen.core.stage_ldl`): they
-            have no blocks, and their consumers (``ldl_d``, ``mldivide`` of a vector) are dense.
+            have no blocks, and their consumers (``ldl_d``, ``solve`` of a vector) are dense.
         row_matchings (dict[int, list[MatchedRun]]): for each ``lu`` node factored on stages,
             the row permutation ``P`` (:func:`~pytenscalc.codegen.core.stage_lu.row_matching`):
             its stage factor is that of ``P W``.
@@ -182,13 +217,18 @@ class _Join:
             self.counts[len(self.counts)] = count
         return ids
 
-    def block_forms(self, block: AffineBlock) -> list[Form]:
-        """New coordinates for a block, and the forms of its subscripts in them."""
+    def block_coordinates(self, block: AffineBlock) -> tuple[list[int], list[Form]]:
+        """New coordinates for a block: their ids, and the forms of its subscripts in them."""
         ids = self.coordinates(block.counts)
-        return [
+        forms = [
             (block.start[axis], {k: step[axis] for k, step in zip(ids, block.steps) if step[axis]})
             for axis in range(block.ndim)
         ]
+        return ids, forms
+
+    def block_forms(self, block: AffineBlock) -> list[Form]:
+        """New coordinates for a block, and the forms of its subscripts in them."""
+        return self.block_coordinates(block)[1]
 
     def equal(self, f: Form, g: Form) -> None:
         """Require ``f == g``."""
@@ -279,11 +319,8 @@ class _Join:
                 ) -> bool:
                     # whether 0 <= j < counts[j] holds wherever the other coordinates are
                     a = coefficients[j]
-                    low, high = -a * constant, -a * constant
-                    for i, v in coefficients.items():
-                        if i != j:
-                            low += min(0, -a * v * (counts[i] - 1))
-                            high += max(0, -a * v * (counts[i] - 1))
+                    others = {i: -a * v for i, v in coefficients.items() if i != j}
+                    low, high = form_bounds((-a * constant, others), counts)
                     return 0 <= low and high < counts[j]
 
                 # with prefer_implied, a coordinate whose range the others imply, which leaves
@@ -319,12 +356,7 @@ class _Join:
             if not single:
                 # bounds on several coordinates: drop those that always hold
                 for (constant, coefficients), lo, hi, origin in bounds:
-                    low = constant + sum(
-                        min(0, v * (counts[k] - 1)) for k, v in coefficients.items()
-                    )
-                    high = constant + sum(
-                        max(0, v * (counts[k] - 1)) for k, v in coefficients.items()
-                    )
+                    low, high = form_bounds((constant, coefficients), counts)
                     if not (lo <= low and high <= hi):
                         raise _Fallback(
                             "bound on several coordinates", frozenset(coefficients) | {origin}
@@ -380,8 +412,7 @@ def _split_digits(
                 high[k] = (v - r) // m
         if not low or not high:
             continue
-        smallest = sum(min(0, v * (counts[k] - 1)) for k, v in low.items())
-        largest = sum(max(0, v * (counts[k] - 1)) for k, v in low.items())
+        smallest, largest = form_bounds((0, low), counts)
         for r0 in (constant % m, constant % m - m):
             if -m < r0 + smallest and r0 + largest < m:
                 return [(r0, low), ((constant - r0) // m, high)]
@@ -547,6 +578,33 @@ def blocks_from_indices(indices: np.ndarray, shape: tuple[int, ...]) -> list[Aff
     return blocks
 
 
+MAX_CONSTANT_BLOCKS = 16  # a constant whose nonzeros form more blocks is one dense block
+
+
+def _constant_blocks(node: Expression, scan_constants: bool | None) -> list[AffineBlock]:
+    """The blocks of a constant (see the module's docstring).
+
+    Args:
+        node (Expression): the constant.
+        scan_constants (bool | None): None, its nonzeros when they form at most
+            :data:`MAX_CONSTANT_BLOCKS` blocks, else one dense block; True, always its nonzeros;
+            False, always one dense block.
+
+    Returns:
+        list[AffineBlock]: the blocks.
+    """
+    shape = node.shape
+    if scan_constants is False:
+        return dense_block(shape)
+    values = constant_array(node).reshape(-1)  # shape: (size,)
+    if scan_constants is None and values.all():
+        return dense_block(shape)
+    blocks = blocks_from_indices(np.flatnonzero(values), shape)
+    if scan_constants is None and len(blocks) > MAX_CONSTANT_BLOCKS:
+        return dense_block(shape)
+    return blocks
+
+
 def _same_box(a: AffineBlock, b: AffineBlock) -> bool:
     return a.steps == b.steps and a.counts == b.counts
 
@@ -601,11 +659,7 @@ def _difference_exact(a: AffineBlock, b: AffineBlock) -> list[AffineBlock]:
     if a.size == 0 or b.size == 0 or _bounding_disjoint(a, b):
         return [a]
     join = _Join()
-    ids_a = join.coordinates(a.counts)
-    forms_a = [
-        (a.start[axis], {k: step[axis] for k, step in zip(ids_a, a.steps) if step[axis]})
-        for axis in range(a.ndim)
-    ]
+    ids_a, forms_a = join.block_coordinates(a)
     forms_b = join.block_forms(b)
     for f, g in zip(forms_a, forms_b):
         join.equal(f, g)
@@ -666,6 +720,25 @@ def _difference_exact(a: AffineBlock, b: AffineBlock) -> list[AffineBlock]:
     return pieces
 
 
+def block_values_along(block: AffineBlock, i: int) -> list[AffineBlock]:
+    """The block cut into its values along coordinate ``i``: one block per value, without that
+    coordinate (not normalized, so that each keeps the block's other coordinates in order).
+
+    Args:
+        block (AffineBlock): the block.
+        i (int): the coordinate.
+
+    Returns:
+        list[AffineBlock]: the blocks, by value.
+    """
+    steps = block.steps[:i] + block.steps[i + 1 :]
+    counts = block.counts[:i] + block.counts[i + 1 :]
+    return [
+        AffineBlock(tuple(s + v * d for s, d in zip(block.start, block.steps[i])), steps, counts)
+        for v in range(block.counts[i])
+    ]
+
+
 def _slices(block: AffineBlock) -> list[AffineBlock] | None:
     """The block cut into its slices along its coordinate of fewest values, if that coordinate
     has at most ``MAX_SPLIT`` values (a coordinate of the problem's structure, not of its sizes).
@@ -674,14 +747,7 @@ def _slices(block: AffineBlock) -> list[AffineBlock] | None:
     if not small:
         return None
     i = min(small, key=lambda j: block.counts[j])
-    steps = block.steps[:i] + block.steps[i + 1 :]
-    counts = block.counts[:i] + block.counts[i + 1 :]
-    return [
-        AffineBlock(
-            tuple(s + v * d for s, d in zip(block.start, block.steps[i])), steps, counts
-        ).normalized()
-        for v in range(block.counts[i])
-    ]
+    return [piece.normalized() for piece in block_values_along(block, i)]
 
 
 def _difference(a: AffineBlock, b: AffineBlock) -> list[AffineBlock]:
@@ -1039,7 +1105,7 @@ def _unravel(
 
 
 def _reshape(blocks: tuple[AffineBlock, ...], old: tuple[int, ...], new: tuple[int, ...]):
-    strides = [math.prod(old[a + 1 :]) for a in range(len(old))]
+    strides = row_major_strides(old)
     result = []
     for block in blocks:
         start = sum(s * t for s, t in zip(block.start, strides))
@@ -1066,14 +1132,18 @@ def _reshape(blocks: tuple[AffineBlock, ...], old: tuple[int, ...], new: tuple[i
 
 
 def block_sparsities(
-    code: CSparse | Graph, scan_constants: bool = False, ldl_ordering: str = "minimum_degree"
+    code: Computation | Graph,
+    scan_constants: bool | None = None,
+    ldl_ordering: str = "minimum_degree",
 ) -> BlockResult:
     """The block sparsity of every node.
 
     Args:
-        code (CSparse | Graph): a computation, or its graph.
-        scan_constants (bool): list the nonzeros of dense constants, as ``scalarize``, instead
-            of taking them as one dense block (see the module's docstring).
+        code (Computation | Graph): a computation, or its graph.
+        scan_constants (bool | None): the pattern of a constant (see the module's docstring):
+            None, its nonzeros when they form at most :data:`MAX_CONSTANT_BLOCKS` blocks, else
+            one dense block; True, always its nonzeros, as ``scalarize``; False, always one
+            dense block.
         ldl_ordering (str): the ordering of the ``ldl`` nodes (``"minimum_degree"`` or
             ``"grouped"``, see :mod:`~pytenscalc.codegen.core.factorizations`), or
             ``"stages"``: the ``ldl`` and ``lu`` nodes whose consumers are solves of vectors
@@ -1082,7 +1152,7 @@ def block_sparsities(
     Returns:
         BlockResult: the blocks of each node, and the nodes computed by the fallback.
     """
-    graph = code.graph() if isinstance(code, CSparse) else code
+    graph = code.graph() if isinstance(code, Computation) else code
     result = BlockResult(graph)
     table = InstructionTable()  # instructions of the fallback only
     scalar: dict[int, Sparsity] = {}
@@ -1108,14 +1178,53 @@ def block_sparsities(
             blocks = _fallback(k, node, result, scalar, table, ldl_ordering)
             result.fallback_seconds += time.perf_counter() - start
         result.sparsities.append(BlockSparsity(node.shape, tuple(blocks)))
+    if scan_constants is None:
+        _warn_hidden_zeros(graph, result, users)
     return result
+
+
+def _warn_hidden_zeros(graph: Graph, result: BlockResult, users: dict[int, list[int]]) -> None:
+    """Warn (:class:`~pytenscalc.symbolic.constructors.ConstantZerosWarning`) for each constant
+    with zeros taken as one dense block (more than :data:`MAX_CONSTANT_BLOCKS` blocks of nonzeros)
+    whose values reach a factorization: its pivoting does not see those zeros.
+
+    Args:
+        graph (Graph): the computation's graph.
+        result (BlockResult): the blocks of its nodes.
+        users (dict[int, list[int]]): the nodes that read each node.
+    """
+    for k, node in enumerate(graph.nodes):
+        if node.kind != "constant" or result.sparsities[k].nnz == 0:
+            continue
+        values = constant_array(node)
+        zeros = int(np.sum(values == 0))
+        if zeros == 0 or result.sparsities[k].nnz < values.size:
+            continue
+        pending, seen = [k], {k}
+        while pending:
+            i = pending.pop()
+            if graph.nodes[i].kind in _FACTORIZATION_KINDS:
+                warnings.warn(
+                    f"constant of shape {node.shape} has {zeros} of its {values.size} entries "
+                    f"equal to 0, whose nonzeros form more than {MAX_CONSTANT_BLOCKS} blocks: "
+                    "the block code generation takes it as one dense block, so the pivoting of "
+                    "the factorization it reaches does not see its zeros; pass it as a "
+                    "parameter, or with fewer blocks of nonzeros, if that matters",
+                    ConstantZerosWarning,
+                    stacklevel=4,
+                )
+                break
+            for j in users[i]:
+                if j not in seen:
+                    seen.add(j)
+                    pending.append(j)
 
 
 def _stage_blocks(
     k: int, node: Expression, result: BlockResult, users: dict[int, list[int]]
 ) -> list[AffineBlock] | None:
     """The blocks of a node of the stage path, or None: an ``ldl`` whose consumers are all
-    ``ldl_d`` or ``mldivide`` of a vector, or an ``lu`` whose consumers are all ``mldivide`` of a
+    ``ldl_d`` or ``solve`` of a vector, or an ``lu`` whose consumers are all ``solve`` of a
     vector (factored on stages, no blocks; the ``lu`` on the rows permuted by
     :func:`~pytenscalc.codegen.core.stage_lu.row_matching`), or such a consumer (dense)."""
     from .stage_ldl import NoStages, stage_factor
@@ -1127,7 +1236,7 @@ def _stage_blocks(
         if not consumers or not all(
             (graph.nodes[c].kind == "ldl_d" and node.kind == "ldl")
             or (
-                graph.nodes[c].kind == "mldivide"
+                graph.nodes[c].kind == "solve"
                 and graph.operands[c][0] == k
                 and len(graph.nodes[c].shape) == 1
             )
@@ -1148,8 +1257,8 @@ def _stage_blocks(
             result.row_matchings[k] = runs
         return []
     operands = graph.operands[k]
-    if node.kind in ("ldl_d", "mldivide") and operands[0] in result.stage_factors:
-        if node.kind == "mldivide" and not result.sparsities[operands[1]].blocks:
+    if node.kind in ("ldl_d", "solve") and operands[0] in result.stage_factors:
+        if node.kind == "solve" and not result.sparsities[operands[1]].blocks:
             return []
         return dense_block(node.shape)
     return None
@@ -1167,7 +1276,7 @@ def _fallback(
     factorizations and solves only for their patterns (as ``scalarize(patterns_only=True)``),
     with their permutations kept in ``result.orderings`` (``ldl`` ordered by ``ldl_ordering``)."""
     from .factorizations import FactorSparsity
-    from .scalarize import _pattern_node, _scalarize_node
+    from .scalarization import _pattern_node, _scalarize_node
 
     args = []
     for i in result.graph.operands[k]:
@@ -1186,7 +1295,7 @@ def _fallback(
 
 
 def _node_blocks(
-    node: Expression, operands: list[tuple[AffineBlock, ...]], scan_constants: bool
+    node: Expression, operands: list[tuple[AffineBlock, ...]], scan_constants: bool | None
 ) -> list[AffineBlock]:
     """The blocks of one node from its operands' (see the module's docstring)."""
     kind = node.kind
@@ -1198,10 +1307,7 @@ def _node_blocks(
     if kind == "eye":
         return _eye(shape)
     if kind == "constant":
-        if not scan_constants:
-            return dense_block(shape)
-        values = constant_array(node).reshape(-1)
-        return blocks_from_indices(np.flatnonzero(values), shape)
+        return _constant_blocks(node, scan_constants)
     if kind in _ALIAS_KINDS:
         return list(operands[0])
     if kind == "reshape":
@@ -1234,9 +1340,9 @@ def _node_blocks(
         with np.errstate(all="ignore"):
             zero_at_zero = function(name).numpy_function(np.zeros(()), *parameters) == 0
         return list(operands[0]) if zero_at_zero else dense_block(shape)
-    if kind in ("norm2", "norminf"):
+    if kind in ("sum_squares", "norminf"):
         return [AffineBlock(())] if operands[0] else []
-    if kind == "clp":
+    if kind == "largest_step":
         return [AffineBlock(())]
     if kind in ("min", "max", "any", "all"):
         axes = node.parameters

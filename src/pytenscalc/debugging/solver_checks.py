@@ -2,11 +2,11 @@
 
 Run with ``python -m pytenscalc.debugging`` (see :mod:`pytenscalc.debugging`):
 
-- ``backends``: one solve on each backend, from the same values: status and its flags, Newton
+- ``backends``: one solve on each backend, from the same values: exit reason, Newton
   steps, the scalar outputs, and the largest difference of each backend's outputs from the first
   backend's.
 - ``starts``: solves from the values perturbed by ``scale`` (relative, a different seed each
-  time): status, steps, the scalar outputs and the largest difference of the outputs from the
+  time): exit reason, steps, the scalar outputs and the largest difference of the outputs from the
   unperturbed solve. Different solutions from starts this close mean that rounding alone decides
   the Newton path.
 - ``trace``: solves with ``max_iter`` 1, 2, ..., ``steps`` from the same values on two backends,
@@ -87,12 +87,11 @@ def largest_difference(first: dict[str, np.ndarray], second: dict[str, np.ndarra
 
 
 def describe(result: Any, outputs: dict[str, np.ndarray]) -> str:
-    """One line: the status and its flags, the Newton steps and the scalar outputs."""
-    flags = "+".join(result.as_dict()["flags"])
+    """One line: why the solver stopped, the Newton steps and the scalar outputs."""
     scalars = ", ".join(
         f"{name} {float(value):.10g}" for name, value in outputs.items() if value.size == 1
     )
-    return f"status {int(result.status)} ({flags}), {result.iterations} steps; {scalars}"
+    return f"{result.reason.name} ({result.message}), {result.iterations} steps; {scalars}"
 
 
 def backends(problem: Any, names: list[str]) -> None:
@@ -142,7 +141,7 @@ def trace(problem: Any, names: list[str], steps: int) -> None:
     if len(names) != 2:
         raise SystemExit("trace compares two backends (--backends A,B)")
     solvers = [build_solver(problem, backend) for backend in names]
-    print(f"steps  {names[0]} status / {names[1]} status  outputs differ by")
+    print(f"steps  {names[0]} / {names[1]}  outputs differ by")
     for k in range(1, steps + 1):
         results, outputs = [], []
         for solver in solvers:
@@ -150,7 +149,7 @@ def trace(problem: Any, names: list[str], steps: int) -> None:
             outputs.append(outputs_of(solver))
         difference = largest_difference(outputs[0], outputs[1])
         print(
-            f"{k:5d}  {int(results[0].status):6d} / {int(results[1].status):6d}  {difference:.2e}",
+            f"{k:5d}  {results[0].reason.name} / {results[1].reason.name}  {difference:.2e}",
             flush=True,
         )
         if all(r.iterations < k for r in results):

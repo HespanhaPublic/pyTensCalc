@@ -19,7 +19,7 @@ coordinate, centered at the origin, and distances with noise of standard deviati
 starts from ``p = 0``.
 
 The solver options are the MATLAB script's: no multiple of the identity added to the Hessian.
-As the script, the solver takes an affine step (``skip_affine=False``).
+As the script, the solver takes an affine step (``affine_step=True``).
 
 Run from the repository root with (``N`` defaults to 100)::
 
@@ -48,9 +48,9 @@ M = BEACONS.shape[1]
 LAMBDA = 1.0
 BOX = np.array([[-1.0, 1.0]] * 3)  # shape: (3, 2), columns p_min and p_max
 OPTIONS = tc.OptimizeOptions(
-    skip_affine=False,
-    add_eye_to_hessian=False,
-    adjust_add_eye_to_hessian=False,
+    affine_step=True,
+    weight_correction=False,  # as TensCalc
+    regularization="none",
     verbose_level=0,
 )
 
@@ -102,7 +102,7 @@ def build(
     d = tc.sqrt(tc.tprod(pB, [-1, 1, 2], pB, [-1, 1, 2]))  # distances; shape: (N, M)
     v = p[:, 1:] - p[:, :-1]  # velocity
     a = v[:, 1:] - v[:, :-1]  # acceleration
-    J = tc.norm2(tilde_d - d) + lambda_ * tc.norm2(a)  # log-likelihood
+    J = tc.sum_squares(tilde_d - d) + lambda_ * tc.sum_squares(a)  # log-likelihood
     # constraints
     constraints = [
         p >= tc.tile(pbox[:, 0:1], (1, N)),

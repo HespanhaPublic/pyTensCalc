@@ -19,7 +19,7 @@ Solvers: Clarabel (an interior-point method, as pytenscalc's) and OSQP (first or
 both without warm starts, since pytenscalc starts every solve from the same initial values. Each
 solver's tolerances start at its defaults and are divided by 10, down to 1e-12, until the cost
 matches ``c``'s to ``COST_TOLERANCE`` (relative) or to ``c``'s own duality gap
-(``desired_duality_gap``), whichever is larger, as in ``bench_casadi.py``.
+(``gap_tolerance``), whichever is larger, as in ``bench_casadi.py``.
 
 The build time is the problem's construction and its first solve (the canonicalization); the
 solves of the four solvers are then interleaved, ``ROUNDS`` rounds, and the median and minimum go to
@@ -242,7 +242,7 @@ def run(name: str, folder: Path) -> dict[str, Any]:
         _, outcome = solve()
         costs[backend] = float(solver.get_outputs()["J"])
         if backend == "c":
-            duality_gap = float(solver.options.desired_duality_gap)
+            duality_gap = float(solver.options.gap_tolerance)
         steps[backend] = {"status": int(outcome.status), "newton_steps": outcome.iterations}
         solves[backend] = solve
     result["tolerance"] = {}

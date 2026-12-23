@@ -69,11 +69,6 @@ Substitution
 
 .. automodule:: pytenscalc.symbolic.substitute
 
-Functions of overlapping slices
--------------------------------
-
-.. automodule:: pytenscalc.symbolic.slices
-
 Numeric evaluation
 ------------------
 

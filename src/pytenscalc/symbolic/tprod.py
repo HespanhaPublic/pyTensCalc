@@ -45,8 +45,9 @@ def _sort_operands(
         range(len(operands)),
         key=lambda i: (
             _OPERAND_PRIORITY.get(operands[i].kind, 5),
-            operands[i].structural_hash,
+            operands[i].order_hash,
             tuple(labels[i]),
+            operands[i].structural_hash,
         ),
     )
     return [operands[i] for i in order], [tuple(labels[i]) for i in order]

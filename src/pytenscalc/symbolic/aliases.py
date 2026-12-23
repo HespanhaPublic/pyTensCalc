@@ -9,14 +9,14 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from .arithmetic import maximum, minimum, norm2, sum_squares, tensor_sum
+from .arithmetic import maximum, minimum, sum_squares, tensor_sum
 from .constructors import as_expression
 from .node import Expression
 from .shaping import concatenate, reshape
 
 
 def quad_form(x: Any, weight: Any) -> Expression:
-    """The quadratic form ``x' P x`` (CVXPY's ``quad_form``): :func:`norm2` with a weight.
+    """The quadratic form ``x' P x`` (CVXPY's ``quad_form``): :func:`sum_squares` with a weight.
 
     Args:
         x (Any): a vector.
@@ -25,7 +25,7 @@ def quad_form(x: Any, weight: Any) -> Expression:
     Returns:
         Expression: a scalar.
     """
-    return norm2(x, weight)
+    return sum_squares(x, weight)
 
 
 def sumsqr(x: Any) -> Expression:
@@ -65,19 +65,6 @@ def multiply(a: Any, b: Any) -> Expression:
         Expression: the product.
     """
     return as_expression(a) * b
-
-
-def square(x: Any) -> Expression:
-    """Entry-wise square (CVXPY's ``square``): ``x * x``.
-
-    Args:
-        x (Any): the tensor.
-
-    Returns:
-        Expression: the squares, with the shape of ``x``.
-    """
-    x = as_expression(x)
-    return x * x
 
 
 def fmax(a: Any, b: Any) -> Expression:

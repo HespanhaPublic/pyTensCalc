@@ -132,7 +132,7 @@ def test_least_squares_has_no_warning(tmp_path):
         warnings.simplefilter("error", StructureWarning)
         warnings.simplefilter("error", DecoupledWarning)
         tc.optimize(
-            objective=tc.norm2(A @ x - b),
+            objective=tc.sum_squares(A @ x - b),
             variables=[x],
             constraints=[x >= 0, tc.sum(x) == 1],
             parameters=[A, b],

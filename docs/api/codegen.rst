@@ -7,12 +7,28 @@ Code generation
 Declarations and dependency groups
 ----------------------------------
 
-.. automodule:: pytenscalc.codegen.core.csparse
+.. automodule:: pytenscalc.codegen.core.computation
+
+.. automodule:: pytenscalc.codegen.core.graphs
+
+.. automodule:: pytenscalc.codegen.core.precisions
+
+Alternative forms: the e-graph and its rules
+--------------------------------------------
+
+.. automodule:: pytenscalc.codegen.core.egraph
+
+.. automodule:: pytenscalc.codegen.core.rewrites
+
+Statistics of the generated code
+--------------------------------
+
+.. automodule:: pytenscalc.codegen.core.statistics
 
 Sparsity and scalar instructions
 --------------------------------
 
-.. automodule:: pytenscalc.codegen.core.scalarize
+.. automodule:: pytenscalc.codegen.core.scalarization
 
 Block sparsity
 --------------
@@ -34,7 +50,7 @@ Factorizations
 Groups of scalar instructions
 -----------------------------
 
-.. automodule:: pytenscalc.codegen.core.scalar_groups
+.. automodule:: pytenscalc.codegen.core.scalar_grouping
 
 Interpreter of scalar instructions
 ----------------------------------

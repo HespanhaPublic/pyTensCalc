@@ -17,7 +17,7 @@ option of ``nlpsol``, the flags of ``c``). The build time is the graph and ``nlp
 construction, with the generation and compilation of the C code for ``casadi-jit``. IPOPT's
 ``tol`` starts at its default (1e-8) and is divided by 10, down to 1e-12, until the cost matches
 ``c``'s, to ``COST_TOLERANCE`` (relative) or to ``c``'s own duality gap
-(``desired_duality_gap``), whichever is larger: ``c`` stops when its duality gap is below that
+(``gap_tolerance``), whichever is larger: ``c`` stops when its duality gap is below that
 bound, so its cost may be above the optimum by as much, and IPOPT's may be the more accurate; ``casadi-jit`` starts at the tolerance found for
 ``casadi-vm``, since each try compiles the C code again.
 
@@ -328,7 +328,7 @@ def run(problem: bench.Problem, folder: Path) -> dict[str, Any]:
         _, outcome = solve()
         costs[backend] = float(solver.get_outputs()["J"])
         if backend == "c":
-            duality_gap = float(solver.options.desired_duality_gap)
+            duality_gap = float(solver.options.gap_tolerance)
         steps[backend] = {"status": int(outcome.status), "newton_steps": outcome.iterations}
         solves[backend] = solve
     nlp = CasadiProblem(problem)

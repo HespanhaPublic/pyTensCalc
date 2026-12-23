@@ -10,16 +10,16 @@ structurally identical subexpressions are differentiated once.
 
 from __future__ import annotations
 
-from .arithmetic import full
+from .arithmetic import as_dense
 from .componentwise import function
 from .constructors import as_expression, eye, zeros
-from .linalg import det, inv, mldivide
+from .linalg import det, inv, solve
 from .node import FACTORIZATION_KINDS, Expression, ExpressionKey
 from .shaping import concatenate, reshape, subsref, vec2tensor
 from .tprod import tprod
 
 # kinds whose factorization operands are differentiated through the factorized matrix
-_USES_FACTORIZATION: frozenset[str] = frozenset({"det", "logdet", "traceinv", "inv", "mldivide"})
+_USES_FACTORIZATION: frozenset[str] = frozenset({"det", "logdet", "traceinv", "inv", "solve"})
 
 # factorizations that read only the lower triangle of their matrix
 _LOWER_TRIANGLE_KINDS: frozenset[str] = frozenset({"ldl", "lu_sym"})
@@ -154,8 +154,8 @@ def _gradient_rule(
     if kind == "vec2tensor":
         axis, shape, subscripts = f.parameters
         return vec2tensor(grad(operands[0]), shape, subscripts, axis)
-    if kind == "full":
-        return full(grad(operands[0]))
+    if kind == "as_dense":
+        return as_dense(grad(operands[0]))
     if kind == "cat":
         return concatenate([grad(operand) for operand in operands], axis=f.parameters)
     if kind == "plus":
@@ -181,7 +181,7 @@ def _gradient_rule(
         return result
     if kind == "ctranspose":
         return _gradient(tprod(operands[0], (2, 1)), x, memo)
-    if kind == "norm2":
+    if kind == "sum_squares":
         operand = operands[0]
         sums = tuple(range(-1, -operand.ndim - 1, -1))
         return 2 * tprod(grad(operand), sums + tuple(range(1, len(x_shape) + 1)), operand, sums)
@@ -194,7 +194,7 @@ def _gradient_rule(
         labels = tuple(range(1, operand.ndim + 1))
         return tprod(derivative(operand, *parameters), labels, grad(operand), labels + x_labels)
     # d logdet(A) = trace(inv(A) dA) = sum_ij inv(A)[j, i] dA[i, j]: the inverse and a sparse
-    # contraction cost n^3 + n^2 nU, where solving with the whole dA (trace(mldivide(F, dA)),
+    # contraction cost n^3 + n^2 nU, where solving with the whole dA (trace(solve(F, dA)),
     # TensCalc's rule) costs n^3 nU (fewer operands and faster Newton steps on the ellipsoid)
     if kind == "logdet":
         return tprod(inv(operands[0]), (-2, -1), grad(operands[0]), (-1, -2) + x_labels)
@@ -207,17 +207,15 @@ def _gradient_rule(
         inverse = inv(operands[0])
         square = tprod(inverse, (1, -1), inverse, (-1, 2))
         return -tprod(square, (-2, -1), grad(operands[0]), (-1, -2) + x_labels)
-    if kind == "mldivide":
+    if kind == "solve":
         a, b = operands
         sigma = len(f_shape)
         alpha = len(x_shape)
         trailing = tuple(range(sigma + 1, sigma + alpha + 1))
-        return mldivide(
+        return solve(
             a,
             grad(b)
-            - tprod(
-                grad(a), (1, -1) + trailing, mldivide(a, b), (-1,) + tuple(range(2, sigma + 1))
-            ),
+            - tprod(grad(a), (1, -1) + trailing, solve(a, b), (-1,) + tuple(range(2, sigma + 1))),
         )
     if kind == "inv":
         factor = operands[0]

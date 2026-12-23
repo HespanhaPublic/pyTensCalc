@@ -43,8 +43,7 @@ LAMBDA = 10.0
 BETA_BOUNDS = np.array([[1.0, 10.0]] * 5)  # shape: (5, 2), columns beta_min and beta_max
 NOISE = 0.01
 OPTIONS = tc.OptimizeOptions(
-    add_eye_to_hessian=False,
-    adjust_add_eye_to_hessian=False,
+    regularization="none",
     verbose_level=0,
 )
 
@@ -94,7 +93,7 @@ def build(
     y = tc.variable("y", N)
     beta = tc.variable("beta", 5)
     # criteria (log-likelihood)
-    J = tc.norm2(tilde_y - y) + lambda_ * tc.norm2(tilde_abc - abc)
+    J = tc.sum_squares(tilde_y - y) + lambda_ * tc.sum_squares(tilde_abc - abc)
     # constraints
     a, b, c = abc[:, 0], abc[:, 1], abc[:, 2]
     constraints = [

@@ -16,7 +16,7 @@ import tempfile
 import numpy as np
 
 import pytenscalc as tc
-from pytenscalc.codegen import CSparse, compile_c
+from pytenscalc.codegen import Computation, compile_c
 
 
 def matlab_rand(rng: np.random.RandomState, *shape: int) -> np.ndarray:
@@ -36,14 +36,14 @@ B = tc.variable("B", N, k)
 u = tc.variable("u", k)
 
 x = A @ x0 + B @ u
-J = tc.norm2(x) + tc.norm2(u)
+J = tc.sum_squares(x) + tc.sum_squares(u)
 g = tc.gradient(J, u)
 h = tc.gradient(g, u)
 factor = tc.ldl(h)  # faster than lu, but less robust and needs a symmetric matrix
-ustar = -tc.mldivide(factor, g)
+ustar = -tc.solve(factor, g)
 
 # Code generation
-code = CSparse()
+code = Computation()
 code.declare_set(A, "set_A")
 code.declare_set(x0, "set_x0")
 code.declare_set(B, "set_B")

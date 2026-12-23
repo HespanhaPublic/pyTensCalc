@@ -214,3 +214,75 @@ def test_dense_matrix_has_no_stages() -> None:
     indices = np.arange(n * n, dtype=np.int64)
     with pytest.raises(NoStages):
         stage_factor(n, blocks_from_indices(indices, (n, n)))
+
+
+def _arx_kkt_blocks(T: int) -> tuple[int, list[AffineBlock]]:
+    """The blocks of ``[[I, G'], [G, -e I]]``, the matrix of the least-squares start of the
+    equality multipliers of the TensCalc paper's ARX MPC (``examples/tenscalc_paper/mpc_arx.py``,
+    order 5, horizon ``T``): ``G`` the Jacobian of ``y1 = sum_i alpha_i y[...] + beta_i u[...]``
+    with respect to the inputs and outputs, whose first 5 rows also read the past (short rows)."""
+    import pytenscalc as tc
+    from pytenscalc.codegen import Computation
+    from pytenscalc.codegen.core.blocks import block_sparsities
+
+    n = 5
+    u_past, y0 = tc.variable("u_past", n - 1), tc.variable("y0", n)
+    alpha, beta = tc.variable("alpha", n), tc.variable("beta", n)
+    u_future, y1 = tc.variable("u_future", T), tc.variable("y1", T)
+    y = tc.concatenate([y0, y1])
+    u = tc.concatenate([u_past, u_future])
+    model = y[n - 1 : n - 1 + T] * alpha[0] + u[n - 1 : n - 1 + T] * beta[0]
+    for i in range(1, n):
+        model = (
+            model + y[n - 1 - i : n - 1 - i + T] * alpha[i] + u[n - 1 - i : n - 1 - i + T] * beta[i]
+        )
+    G = y1 - model
+    G_u = tc.concatenate([tc.gradient(G, u_future), tc.gradient(G, y1)], axis=1)
+    e = tc.variable("e")
+    top = tc.concatenate([tc.eye(2 * T, 2 * T), G_u.T], axis=1)
+    bottom = tc.concatenate([G_u, -e * tc.eye(T, T)], axis=1)
+    matrix = tc.concatenate([top, bottom], axis=0)
+    code = Computation()
+    for v in (u_past, y0, alpha, beta, u_future, y1, e):
+        code.declare_set(v)
+    code.rewrite_rules = ()  # keep the matrix as written, to find it in the graph
+    code.declare_get(matrix, "get")
+    graph = code.graph()
+    blocks = block_sparsities(graph)
+    k = next(k for k, node in enumerate(graph.nodes) if node.same_as(matrix))
+    return 3 * T, list(blocks.sparsities[k].blocks)
+
+
+@pytest.mark.parametrize("T", [31, 32, 63])
+def test_loop_bodies_read_only_written_entries(T: int) -> None:
+    """A repeated stage repeats the pattern of the fill, not always the earlier pivots that the
+    left-looking LDL reads: in the ARX MPC's matrix from ``T = 32`` on, a loop's first iteration
+    read a short row's pivot (row 67) whose column holds that iteration's row only, so the
+    later iterations read an entry that nothing writes (NaN on ``c-blocks``, whose memory starts
+    as NaN; 0 in a zeroed memory, which hid it). The slots without a matrix entry start as NaN
+    here."""
+    n, blocks = _arx_kkt_blocks(T)
+    rng = np.random.default_rng(0)
+    a = np.zeros((n, n))
+    for i, j in sorted(_entries(blocks)):
+        if j < i:
+            a[i, j] = a[j, i] = rng.standard_normal()
+    a += np.diag(1 + np.abs(a).sum(axis=1))
+    factor = stage_factor(n, blocks, ldl=True)
+    ldl = ldl_program(factor)
+    solve = solve_program(factor, ldl.slots)
+    slots = ldl.slots
+    slots.place()
+    folded = factor.fold.row if factor.fold is not None else (lambda row: row)
+    memory = np.full(slots.size, np.nan)
+    for i in range(n):
+        for j in range(i + 1):
+            if a[i, j] != 0:
+                memory[slots.slot(slots.key("F", folded(i), folded(j)))] = a[i, j]
+    run_program(ldl, memory)
+    b = rng.standard_normal(n)
+    for i in range(n):
+        memory[slots.slot(slots.key("y", folded(i)))] = b[i]
+    run_program(solve, memory)
+    x = np.array([memory[slots.slot(slots.key("y", folded(i)))] for i in range(n)])
+    np.testing.assert_allclose(x, np.linalg.solve(a, b), rtol=1e-10, atol=1e-12)

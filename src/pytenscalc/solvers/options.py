@@ -1,19 +1,73 @@
 """Options of the interior-point solvers (port of ``lib/private/parameters4*.m``).
 
-The defaults are TensCalc's: they affect iteration counts. Each field gives the TensCalc name of the
-option.
+The defaults are mostly TensCalc's (they affect iteration counts); the main exception is
+``regularization``. Each field gives the TensCalc name of the option.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from ..codegen.backends.c.c_backend import (
     MAX_OPERANDS_FOR_O1,
     MAX_OPERANDS_PER_FUNCTION,
     MIN_INSTRUCTIONS_FOR_LOOP,
+    COptions,
 )
+from ..codegen.core.computation import PRECISIONS
 from ..codegen.core.orderings import LDL_ORDERINGS
+from ..codegen.core.rewrites import DEFAULT_ROUNDS, DEFAULT_RULES, OBJECTIVES, check_rules
+
+MEASURED_OBJECTIVES: tuple[str, ...] = ("smallest_memory", "shortest_code")
+"""The values of ``rewrite_objective`` that measure the generated code."""
+
+REWRITE_OBJECTIVES: tuple[str, ...] = (*OBJECTIVES, *MEASURED_OBJECTIVES)
+"""Every value of ``rewrite_objective``."""
+
+MACHINE_EPSILON: dict[str, float] = {"double": 2.0**-52, "single": 2.0**-23, "mixed": 2.0**-23}
+"""The machine epsilon of the Newton direction in each value of ``precision``."""
+
+TINY: dict[str, float] = {"double": 1e-300, "single": 1e-30, "mixed": 1e-300}
+"""A positive number far below any value of the computations, in each value of ``precision``:
+the floor of the denominators of relative errors and sizes (1e-300 is 0 in single precision,
+whose smallest normal number is 1.2e-38)."""
+
+
+SOLVER_PRECISIONS: tuple[str, ...] = (*PRECISIONS, "mixed")
+"""The values of ``precision``."""
+
+CONVEXITIES: tuple[str, ...] = ("detect", "assume", "ignore")
+"""The values of ``convexity``: whether to leave out the inertia of a convex problem."""
+
+REGULARIZATIONS: tuple[str, ...] = ("none", "fixed", "curvature", "inertia", "inertia_refinement")
+"""The values of ``regularization``: whether multiples of the identity are added to the Newton
+matrix, and how they are adjusted."""
+
+FACTORIZATIONS: tuple[str, ...] = ("ldl", "lu")
+"""The values of ``factorization`` in ``tc.optimize`` and ``tc.minmax`` (``"lu"`` is not implemented
+yet)."""
+
+EQUILIBRIUM_FACTORIZATIONS: tuple[str, ...] = ("lu", "normal_equations")
+"""The values of ``factorization`` in ``tc.equilibrium``."""
+
+
+def precision_threshold(value: float, precision: str) -> float:
+    """A threshold on rounding errors, chosen for double precision, in another precision: the
+    same power of the machine epsilon, rounded to one significant digit (in single precision,
+    ``1e-7`` becomes ``8e-4``, ``1e-8`` becomes ``3e-4`` and ``1e-9`` becomes ``1e-4``).
+
+    Args:
+        value (float): the threshold in double precision (0 stays 0).
+        precision (str): ``"double"`` (the value unchanged), ``"single"`` or ``"mixed"``.
+
+    Returns:
+        float: the threshold.
+    """
+    if precision == "double" or value <= 0:
+        return value
+    power = math.log(value) / math.log(MACHINE_EPSILON["double"])
+    return float(f"{MACHINE_EPSILON[precision] ** power:.0e}")
 
 
 @dataclass(frozen=True)
@@ -22,55 +76,105 @@ class OptimizeOptions:
     ``parameters4optimize.m`` and ``class2optimizeCS.m``).
 
     Attributes:
-        grad_tolerance (float): largest infinity norm of the gradient of the Lagrangian at which
+        gradient_tolerance (float): largest infinity norm of the gradient of the Lagrangian at which
             the first-order optimality conditions hold (``gradTolerance``).
-        equal_tolerance (float): largest infinity norm of the equality constraints at which they
+        equalities_tolerance (float): largest infinity norm of the equality constraints at which they
             hold (``equalTolerance``).
-        desired_duality_gap (float): duality gap that ends the optimization
+        gap_tolerance (float): duality gap that ends the optimization
             (``desiredDualityGap``).
         scale_inequalities (bool): multiply each inequality by a constant so that it starts as
             ``1 >= 0`` (``scaleInequalities``).
         scale_cost (float): when nonzero, multiply the cost by a constant so that it starts at this
             value; the cost must not start at zero (``scaleCost``).
-        mu_factor_aggressive (float): factor of the barrier parameter after good progress, with
+        mu_factor_fast (float): factor of the barrier parameter after good progress, with
             the equalities satisfied and a small gradient (``muFactorAggressive``).
-        mu_factor_conservative (float): factor of the barrier parameter after good progress with a
+        mu_factor_slow (float): factor of the barrier parameter after good progress with a
             large gradient (``muFactorConservative``).
-        skip_affine (bool): skip the affine search direction (``skipAffine``, default ``True``,
-            as ``ipmPD_CStimesLambda``). With ``False``, each iteration first takes a step along
-            the affine direction (the Newton direction with ``mu = 0``), sets ``mu`` to
-            ``sigma * gap / nF`` with ``sigma`` the gap it would reach relative to the current one,
-            raised to ``delta``, and takes the step along the direction with Mehrotra's
-            correction, as ``ipmPD_CS.m``; the update of ``lambda`` stays multiplicative. Not on
-            the JAX backend.
-        delta (int): exponent of the barrier update after an affine step, 2 or 3 (``delta``);
-            unused when ``skip_affine``.
-        alpha_min (float): smallest step of the line search (``alphaMin``).
-        alpha_max (float): largest step of the line search (``alphaMax``).
-        coupled_alphas (bool): same step for the primal and dual variables
-            (``coupledAlphas``).
-        add_eye_to_hessian (bool): add small multiples of the identity to the Newton matrix
-            (``addEye2Hessian``).
-        adjust_add_eye_to_hessian (bool): adjust those multiples while solving
-            (``adjustAddEye2Hessian``).
-        use_inertia (bool): adjust them from the inertia of the Newton matrix instead of the
-            curvature (``useInertia``).
+        affine_step (bool): compute, without taking it, a step along the affine direction (the
+            Newton direction with ``mu = 0``) before the step of each iteration (the opposite of
+            ``skipAffine``; default ``False``, as ``ipmPD_CStimesLambda``). The affine step sets
+            ``mu`` to ``sigma * gap / nF`` with ``sigma`` the gap it would reach relative to the
+            current one, raised to ``affine_exponent``, and the step that follows is along the
+            direction with Mehrotra's correction, as ``ipmPD_CS.m``; the update of ``lambda`` stays
+            multiplicative. An iteration whose affine step is too short to set ``mu`` from ``sigma``
+            updates ``mu`` as with ``affine_step=False`` (not in TensCalc, which keeps ``mu``). Not
+            on the JAX backend.
+        affine_exponent (int): exponent of the barrier update after an affine step, 2 or 3
+            (``delta``); unused without ``affine_step``.
+        weight_correction (bool): multiply Mehrotra's correction by the affine step ``alpha_a``
+            (not in TensCalc): the correction cancels the second-order term of the
+            complementarity only for a full step, and a step ``alpha`` with the whole correction
+            leaves an error ``-alpha (1 - alpha) c``, largest after short affine steps. The affine
+            step is then also searched more finely (``AFFINE_BISECTIONS``), since a short one
+            weighs the correction less. ``True`` by default, but ``False`` in ``tc.equilibrium``;
+            unused without ``affine_step``.
+        affine_gradient_condition (bool): set ``mu`` from ``sigma`` only when the gradient is
+            also small (the test of the fast decrease of ``mu`` with ``affine_step=False``,
+            ``mu_factor_fast``), and otherwise update ``mu`` as with ``affine_step=False`` (not
+            in TensCalc, whose choice from ``sigma`` looks at the complementarity alone); unused
+            without ``affine_step``.
+        min_step (float): smallest step of the line search (``alphaMin``).
+        max_step (float): largest step of the line search (``alphaMax``).
+        same_step (bool): same step for the primal and dual variables
+            (``coupledAlphas``). With ``False``, the duals of the inequalities take the largest
+            step that keeps them positive (for the dual matrices of matrix inequalities, not in
+            TensCalc, a step halved until they are positive definite).
         check_inertia (bool): when the exit tests pass, check that the Newton matrix (and, for a
             min-max, the maximizer's block) has the inertia of a local solution, and return
             ``WRONG_INERTIA`` instead of ``SUCCESS`` when it does not (default ``True``, ``False``
             for the equilibrium solver; not in TensCalc, whose solvers return success at any
             stationary point). It costs almost nothing: it counts the signs of the pivots of the
-            last factorization. Pivots within ``1e-9`` times the largest one count as neither positive nor
-            negative, so the flat directions of convex problems do not fail the check. The
-            equilibrium solver has no such inertia and refuses it.
-        add_eye_to_hessian_tolerance (float): the solver only stops once the multiple added to the
+            last factorization. Pivots within ``1e-9`` times the largest entry of the
+            matrix (for a min-max, of its rows of the primal variables) count as neither positive
+            nor negative, so the flat directions of convex problems do not fail the check, except those
+            that come from an equality. When the factorization failed, the check is skipped, and the
+            printed summary says so. Left out when the problem is taken as convex (``convexity``).
+            The equilibrium solver has no such inertia and refuses it.
+        regularization_tolerance (float): the solver only stops once the multiple added to the
             Hessian is below this value (``addEye2HessianUtolerance``).
-        smaller_newton_matrix (bool): eliminate the inequality duals from the Newton matrix
-            (``smallerNewtonMatrix``); only ``False`` is implemented.
-        use_ldl (bool): factor the Newton matrix with LDL instead of LU (``useLDL``); only ``True``
-            is implemented.
+        relative_direction_error (bool): test the error of the Newton direction relative to the
+            sizes of the system's terms, ``|W dx - b| / (| |W| |dx| | + |b|)`` (infinity norms;
+            ``|W|`` and ``|dx|`` take the absolute values of the entries), instead of the absolute
+            ``|W dx - b|`` (default ``False``, as TensCalc). With ``regularization`` ``"curvature"``
+            or ``"inertia"``, the test raises the multiples of the identity when this error is above
+            ``1e-7``; with the relative error, it no longer depends on the units of the variables
+            and constraints. Not in TensCalc.
+        regularization (str): the small multiples of the identity added to the Newton matrix, which
+            keep it regular (``addEye2Hessian``), and how they are adjusted while solving
+            (``adjustAddEye2Hessian``):
+            ``"none"``, no multiples (a problem whose Newton matrix has pivots that are always 0
+            is then refused, or its solves fail);
+            ``"fixed"``, multiples that keep their initial values (``initial_regularization`` of
+            ``solve``);
+            ``"inertia_refinement"`` (the default, not in TensCalc), each adjusted for its own
+            purpose: the Hessian's only from the number of positive pivots (0 when there are
+            enough), the equalities' in proportion to the barrier parameter, raised only when the
+            direction stays inaccurate after iterative refinement, and times the sum of the squares
+            of each equality's row of the Jacobian, so that it follows the units of the equality;
+            ``"curvature"`` (TensCalc's default), both from the curvature along the Newton
+            direction and from the direction's error; or
+            ``"inertia"`` (TensCalc's ``useInertia``), the same with the inertia of the Newton
+            matrix, the numbers of its positive and negative pivots, read when the curvature is
+            not positive. ``relative_direction_error`` does not change ``"inertia_refinement"``.
+        convexity (str): a convex problem needs no inertia: every stationary point is a global
+            minimum. With ``"detect"`` (the default), the solver generator tries to prove that the
+            problem is convex (:mod:`~pytenscalc.solvers.convexity`) and, if it does, leaves out
+            ``check_inertia`` and, with ``regularization="inertia_refinement"``, the counts of the
+            pivots at each step. ``"assume"`` does it without a proof, on the user's word: on a
+            problem that is not convex, the solver may then report a saddle point or a maximum as
+            a solution. ``"ignore"`` never does it. The attribute ``convexity`` of the class says
+            what was found, and why. Only in :func:`~pytenscalc.solvers.optimize`; not in TensCalc.
+        refinement_steps (int): with ``regularization="inertia_refinement"``, the most steps of
+            iterative refinement of the Newton direction, with the same factors.
+        refinement_tolerance (float): with ``regularization="inertia_refinement"``, the direction is
+            refined only while its residual relative to the right-hand side,
+            ``|b - W dx| / |b|`` (infinity norms), is above this value.
+        factorization (str): the factorization of the Newton matrix (``useLDL``): ``"ldl"``, for
+            its symmetric form; ``"lu"``, which finds pivots also where the diagonal is 0, is not
+            implemented yet.
         verbose_level (int): 0 and 1 silent (TensCalc's level 1 only adds the solve time, which
-            pytenscalc always reports), 2 a summary of each solve, 3 a line per iteration
+            pytenscalc always reports), 2 the progress of the build and a summary of each solve,
+            3 a line per iteration
             (``solverVerboseLevel``).
         c_max_operands_per_function (int): C backend only: long dependency groups are split
             into C functions that read at most this number of operands (as TensCalc's
@@ -86,6 +190,16 @@ class OptimizeOptions:
             similar instructions, at constant steps in memory, are written as loops (TensCalc's
             ``minInstructions4loop``), and so are as many terms of a long instruction or
             entries of a copy; 0 writes no loops.
+        c_reuse_memory (bool): backend ``c`` only: values local to a dependency group share
+            memory slots (TensCalc's ``reuseMemory``); False gives each value a slot of its own
+            (more memory, the same values).
+        c_share_local_memory (bool): backend ``c`` only, with ``c_reuse_memory``: the local
+            values of all groups share one region of slots (TensCalc's ``reuseLocalMemory``),
+            not only those of each group: 10-24% fewer slots on the benchmarks.
+        c_unroll_loops (int | None): backend ``c-blocks`` only: the generator unrolls the
+            innermost loops by this factor (the same values); None (the default) unrolls by 8
+            with MSVC's default flags, which have no ``-funroll-loops``, and not otherwise
+            (``COptions.unroll_loops``).
         c_ldl_ordering (str): C backends only: the ordering of the Newton matrix's LDL
             factorization: ``"stages"`` (the default: on ``c-blocks``, ordered and factored on
             the stages of the matrix's blocks, ``codegen/core/stage_ldl.py``, where the matrix
@@ -94,65 +208,189 @@ class OptimizeOptions:
             ``c``, minimum degree), ``"minimum_degree"``
             (SuperLU's) or ``"grouped"`` (the grouped minimum degree, whose factor repeats stage
             by stage: 1.04 to 1.08 times the fill on the benchmarks).
+        rewrite_rules (tuple[str, ...]): the rules of the e-graph of code generation that add
+            alternative forms of the expressions before the cheapest is chosen, by name
+            (:data:`pytenscalc.codegen.core.rewrites.RULES`); not in TensCalc.
+        rewrite_rounds (int): the most rounds of the rules: with more, a rule applies to the forms
+            other rules added (a round adds at most one level of nested rewrites).
+        rewrite_objective (str): what the choice among the forms minimizes: an estimate made
+            before any code exists (``"operations"``, the arithmetic operations; ``"memory"``,
+            the entries stored; ``"code"``, the nodes), or a measure of the generated code:
+            ``"smallest_memory"`` (memory slots on the C backends, entries on the Python ones) or
+            ``"shortest_code"`` (bytes of the source) generates the code with each estimate and
+            keeps the best, which costs one more code generation per estimate.
+        precision (str): the floating-point type of the generated computations: ``"double"``
+            (the default, 64 bits) or ``"single"`` (32 bits, machine epsilon ``1.2e-7``; not in
+            TensCalc), on the backends ``c``, ``c-blocks`` (``float`` in C) and the Python
+            ones (float32 arrays; not on ``jax``). The solver loop keeps its scalars (the
+            barrier parameter, the gap, the norms, the steps and the tests) in double, and the
+            classes take and return float64 arrays either way. In single precision, the
+            solver's thresholds on rounding errors (on the error of the Newton direction, the
+            pivots counted by ``check_inertia``, and ``lu_pivot_threshold`` and
+            ``lu_refinement_tolerance``) become the same power of the machine epsilon
+            (:func:`precision_threshold`: ``1e-7`` becomes ``8e-4``); the tolerances of the
+            solution (``gradient_tolerance``, ``equalities_tolerance``, ``gap_tolerance``) keep
+            their values, which single precision may not reach on badly scaled problems
+            (loosen them then), and ``min_step`` (``1e-7``) is already about the machine
+            epsilon. With ``"mixed"``, only the factorization of the Newton matrix and the
+            solves with it are in single precision, and everything else (the variables, the
+            Newton matrix, the right-hand side) in double, with the thresholds of ``"single"``:
+            it reaches the tolerances of the solution where ``"single"`` often does not.
     """
 
-    grad_tolerance: float = 1e-4
-    equal_tolerance: float = 1e-4
-    desired_duality_gap: float = 1e-5
+    gradient_tolerance: float = 1e-4
+    equalities_tolerance: float = 1e-4
+    gap_tolerance: float = 1e-5
     scale_inequalities: bool = True
     scale_cost: float = 0.0
-    mu_factor_aggressive: float = 0.2
-    mu_factor_conservative: float = 0.95
-    skip_affine: bool = True
-    delta: int = 3
-    alpha_min: float = 1e-7
-    alpha_max: float = 1.0
-    coupled_alphas: bool = True
-    add_eye_to_hessian: bool = True
-    adjust_add_eye_to_hessian: bool = True
-    use_inertia: bool = False
+    mu_factor_fast: float = 0.2
+    mu_factor_slow: float = 0.95
+    affine_step: bool = False
+    affine_exponent: int = 3
+    weight_correction: bool = True
+    affine_gradient_condition: bool = False
+    min_step: float = 1e-7
+    max_step: float = 1.0
+    same_step: bool = True
     check_inertia: bool = True
-    add_eye_to_hessian_tolerance: float = 1e-6
-    smaller_newton_matrix: bool = False
-    use_ldl: bool = True
+    regularization_tolerance: float = 1e-6
+    relative_direction_error: bool = False
+    regularization: str = "inertia_refinement"
+    convexity: str = "detect"
+    refinement_steps: int = 2
+    refinement_tolerance: float = 1e-8
+    factorization: str = "ldl"
     verbose_level: int = 2
     c_max_operands_per_function: int = MAX_OPERANDS_PER_FUNCTION
     c_max_operands_for_o1: int = MAX_OPERANDS_FOR_O1
     c_flags: tuple[str, ...] | None = None
     c_min_instructions_for_loop: int = MIN_INSTRUCTIONS_FOR_LOOP
     c_ldl_ordering: str = "stages"
+    c_reuse_memory: bool = True
+    c_share_local_memory: bool = True
+    c_unroll_loops: int | None = None
+    rewrite_rules: tuple[str, ...] = DEFAULT_RULES
+    rewrite_rounds: int = DEFAULT_ROUNDS
+    rewrite_objective: str = "operations"
+    precision: str = "double"
 
     def __post_init__(self) -> None:
-        if self.smaller_newton_matrix:
-            raise NotImplementedError("smaller_newton_matrix=True is not implemented (ipmPD_CS.m)")
-        if not self.use_ldl:
-            raise NotImplementedError("use_ldl=False is not implemented (ipmPD_CS.m)")
-        if self.delta not in (2, 3):
-            raise ValueError(f"delta must be 2 or 3 (not {self.delta})")
+        self._check_common()
+        self._check_choice("factorization", FACTORIZATIONS)
+        if self.factorization == "lu":
+            raise NotImplementedError('factorization="lu" is not implemented yet: use "ldl"')
+        self._check_choice("regularization", REGULARIZATIONS)
+
+    def _check_choice(self, name: str, values: tuple[str, ...]) -> None:
+        """Check that an option has one of its values."""
+        if getattr(self, name) not in values:
+            raise ValueError(f"{name} must be one of {values} (not {getattr(self, name)!r})")
+
+    def _check_common(self) -> None:
+        """Check the options that every solver validates the same way."""
+        check_rules(self.rewrite_rules)
+        if self.rewrite_objective not in REWRITE_OBJECTIVES:
+            raise ValueError(
+                f"unknown rewrite_objective {self.rewrite_objective!r} "
+                f"(the objectives: {list(REWRITE_OBJECTIVES)})"
+            )
+        if self.rewrite_rounds < 1:
+            raise ValueError(f"rewrite_rounds must be at least 1 (not {self.rewrite_rounds})")
+        if self.affine_exponent not in (2, 3):
+            raise ValueError(f"affine_exponent must be 2 or 3 (not {self.affine_exponent})")
         if self.c_ldl_ordering not in LDL_ORDERINGS:
             raise ValueError(
                 f"c_ldl_ordering must be one of {LDL_ORDERINGS} (not {self.c_ldl_ordering!r})"
             )
+        if self.convexity not in CONVEXITIES:
+            raise ValueError(f"convexity must be one of {CONVEXITIES} (not {self.convexity!r})")
+        if self.convexity == "assume" and isinstance(self, (EquilibriumOptions, MinmaxOptions)):
+            raise ValueError('convexity="assume" is only for tc.optimize')
+        if self.refinement_steps < 0:
+            raise ValueError(f"refinement_steps must be >= 0 (not {self.refinement_steps})")
+        if not self.refinement_tolerance >= 0:
+            raise ValueError(f"refinement_tolerance must be >= 0 (not {self.refinement_tolerance})")
+        if self.precision not in SOLVER_PRECISIONS:
+            raise ValueError(
+                f"precision must be one of {SOLVER_PRECISIONS} (not {self.precision!r})"
+            )
+
+    def threshold(self, value: float) -> float:
+        """A threshold on rounding errors, chosen for double precision, in the options'
+        precision (:func:`precision_threshold`).
+
+        Args:
+            value (float): the threshold in double precision.
+
+        Returns:
+            float: the threshold.
+        """
+        return precision_threshold(value, self.precision)
+
+    def c_options(self) -> COptions:
+        """The options of the C generators, from the ``c_*`` options (except ``c_flags``, which
+        go to the compiler).
+
+        Returns:
+            COptions: the options.
+        """
+        return COptions(
+            max_operands_per_function=self.c_max_operands_per_function,
+            max_operands_for_o1=self.c_max_operands_for_o1,
+            min_instructions_for_loop=self.c_min_instructions_for_loop,
+            ldl_ordering=self.c_ldl_ordering,
+            reuse_memory=self.c_reuse_memory,
+            share_local_memory=self.c_share_local_memory,
+            unroll_loops=self.c_unroll_loops,
+        )
+
+    @property
+    def adds_multiples(self) -> bool:
+        """bool: whether multiples of the identity are added to the Newton matrix."""
+        return self.regularization != "none"
+
+    @property
+    def adjusts_multiples(self) -> bool:
+        """bool: whether those multiples are adjusted while solving."""
+        return self.regularization not in ("none", "fixed")
+
+    @property
+    def inertia_refinement(self) -> bool:
+        """bool: whether each multiple is adjusted for its own purpose
+        (``regularization="inertia_refinement"``)."""
+        return self.regularization == "inertia_refinement"
+
+    @property
+    def skips_inertia(self) -> bool:
+        """bool: whether the multiples are adjusted without counting the pivots: a convex problem
+        (``convexity="assume"``, also set when a proof was found) with ``inertia_refinement``."""
+        return self.convexity == "assume" and self.inertia_refinement
+
+    @property
+    def code_precision(self) -> str:
+        """str: the default precision of the computation
+        (:class:`~pytenscalc.codegen.core.computation.Computation`): ``"double"`` with
+        ``precision="mixed"``, whose conversions (``tc.single``) choose the single-precision
+        part."""
+        return "double" if self.precision == "mixed" else self.precision
 
 
 @dataclass(frozen=True)
 class EquilibriumOptions(OptimizeOptions):
     """Options of :func:`pytenscalc.solvers.equilibrium` (``parameters4all.m`` and
     ``parameters4equilibrium.m``): the fields of :class:`OptimizeOptions`, with these defaults
-    changed and ``use_inertia`` unused.
+    changed.
 
     Attributes:
-        add_eye_to_hessian (bool): declare the multiples of the identity (``addEye2Hessian``,
-            default ``False``). As in TensCalc, the full Newton matrix
-            (``smaller_newton_matrix=False``) does not use them.
-        adjust_add_eye_to_hessian (bool): adjust the second multiple from the error of the Newton
-            direction (``adjustAddEye2Hessian``, default ``False``).
-        add_eye_to_hessian_tolerance (float): ``addEye2Hessian1tolerance``.
-        use_ldl (bool): solve the normal equations ``W'W dx = W'b`` with LDL instead of factoring
-            the (non-symmetric) Newton matrix ``W`` with LU (``useLDL``, default ``False``).
+        regularization (str): ``"none"``, the only value: the Newton matrix of an equilibrium is not
+            symmetric, and TensCalc's multiples of the identity do not enter it either.
+        weight_correction (bool): ``False``: with ``True``, more solves of the unicycle's MPC-MHE
+            fail (49 of 370 instead of 30).
+        factorization (str): ``"lu"`` (the default) factors the (non-symmetric) Newton matrix ``W``;
+            ``"normal_equations"`` solves ``W'W dx = W'b`` with LDL (``useLDL``).
             Advised for sparse games: faster on ``python-sparse``, as fast on ``python-scipy``;
             for dense ones ``W'W`` is dense and LU is faster.
-        lu_pivot_threshold (float): with LU (``use_ldl=False``), the C backend, whose pivots are
+        lu_pivot_threshold (float): with LU (``factorization="lu"``), the C backend, whose pivots are
             fixed when the code is generated, replaces each pivot smaller in absolute value than
             ``lu_pivot_threshold`` times the largest absolute value in its column of ``W`` by
             that value, with its sign, instead of dividing by a pivot that may be 0 near the
@@ -171,10 +409,10 @@ class EquilibriumOptions(OptimizeOptions):
             every time; not in TensCalc).
     """
 
-    add_eye_to_hessian: bool = False
-    adjust_add_eye_to_hessian: bool = False
     check_inertia: bool = False  # the equilibrium solver has no such inertia
-    use_ldl: bool = False
+    regularization: str = "none"
+    weight_correction: bool = False
+    factorization: str = "lu"
     lu_pivot_threshold: float = 1e-8
     stage_lu_pivot_threshold: float = 0.0
     lu_refinement_steps: int = 2
@@ -184,13 +422,12 @@ class EquilibriumOptions(OptimizeOptions):
     def refines_direction(self) -> bool:
         """Whether the solver can refine the Newton direction: LU with ``lu_refinement_steps > 0``
         (the generated code then has ``_refine_direction``)."""
-        return not self.use_ldl and self.lu_refinement_steps > 0
+        return self.factorization == "lu" and self.lu_refinement_steps > 0
 
     def __post_init__(self) -> None:
-        if self.smaller_newton_matrix:
-            raise NotImplementedError(
-                "smaller_newton_matrix=True is not implemented (ipmPDeqlat_CS.m)"
-            )
+        self._check_common()
+        self._check_choice("factorization", EQUILIBRIUM_FACTORIZATIONS)
+        self._check_choice("regularization", ("none",))
         if self.check_inertia:
             raise ValueError("check_inertia is not available for the equilibrium solver")
         if not self.lu_pivot_threshold >= 0:
@@ -210,20 +447,37 @@ class EquilibriumOptions(OptimizeOptions):
 @dataclass(frozen=True)
 class MinmaxOptions(OptimizeOptions):
     """Options of :func:`pytenscalc.solvers.minmax` (``parameters4all.m`` and
-    ``parameters4minmax.m``): the fields of :class:`OptimizeOptions`, with these defaults changed
-    and ``use_inertia`` unused (the adjustment always uses the inertia).
+    ``parameters4minmax.m``): the fields of :class:`OptimizeOptions`, with these defaults changed.
 
     Attributes:
-        add_eye_to_hessian (bool): add multiples of the identity to the Hessians in the minimizer's
-            and the maximizer's variables and to the equality block (``addEye2Hessian``, default
-            ``True``).
-        adjust_add_eye_to_hessian (bool): adjust them from the inertia of the Newton matrix and of
-            the maximizer's block (``adjustAddEye2Hessian``, default ``False``).
-        add_eye_to_hessian_tolerance (float): the solver only stops once the multiple added for
+        regularization (str): the multiples of the identity added to the Hessians in the minimizer's
+            and the maximizer's variables and to the equality block: ``"fixed"`` (the default),
+            ``"none"``, or adjusted from the inertia of the Newton matrix and of the maximizer's
+            block, with ``"inertia_refinement"`` or ``"inertia"`` (TensCalc's rule), as in
+            :class:`OptimizeOptions`; there is no ``"curvature"``.
+        regularization_tolerance (float): the solver only stops once the multiple added for
             the minimizer is below this value (``addEye2HessianUtolerance``).
-        add_eye_to_hessian_d_tolerance (float): same for the maximizer
+        regularization_tolerance_max (float): same for the maximizer
             (``addEye2HessianDtolerance``).
+        relative_direction_error (bool): as in :class:`OptimizeOptions`, but ``True`` by default:
+            with ``"inertia"`` and the absolute error, the equalities' multiple grew until it broke
+            the inertia, and the others with it. Unused by ``"inertia_refinement"``.
+        repel_wrong_inertia (bool): with
+            ``regularization="inertia_refinement"``, raise the minimizer's multiple until a
+            stationary point that is not a local min-max repels the iterates (lines 7 and 8 of
+            Algorithm 1 of Chinchilla, Yang and Hespanha, 2024). Without it, the solver never
+            reports such a point as a solution either, but can stay at it until ``max_iter``. It
+            costs a few more factorizations in the steps that need the maximizer's multiple.
+            Not in TensCalc.
     """
 
-    adjust_add_eye_to_hessian: bool = False
-    add_eye_to_hessian_d_tolerance: float = 1e-6
+    regularization: str = "fixed"
+    repel_wrong_inertia: bool = False
+    relative_direction_error: bool = True
+    regularization_tolerance_max: float = 1e-6
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self._check_choice("regularization", ("none", "fixed", "inertia", "inertia_refinement"))
+        if self.repel_wrong_inertia and not self.inertia_refinement:
+            raise ValueError('repel_wrong_inertia=True needs regularization="inertia_refinement"')

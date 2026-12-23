@@ -47,7 +47,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common
 from scaling import PROBLEMS, Problem
 
-PAPER_PROBLEMS = ["lasso", "svm", "hougen_watson", "localization", "mpc_arx", "mpcmhe_arx"]
+PAPER_PROBLEMS = [
+    "lasso",
+    "svm",
+    "hougen_watson",
+    "localization",
+    "mpc_arx",
+    "mpcmhe_arx",
+    "mpcmhe_arx_minmax",
+]
 # study -> variants: the options changed, and the paper's flag, loop and function sizes
 FLAGS = ["-O0", "-O1", "-O2", "-O3", "-Os", "-Ofast"]
 STUDIES: dict[str, list[dict[str, Any]]] = {
@@ -112,14 +120,14 @@ def measure(
             np.random.default_rng(0),
             repeats,
             seconds,
-            add_eye_to_hessian=problem.add_eye_to_hessian,
+            initial_regularization=problem.initial_regularization,
         )
     kept = [
         k
-        for k in range(common.IGNORE_FIRST, len(run.statuses))
-        if run.statuses[k] == 0 and run.iterations[k] > 0
+        for k in range(common.IGNORE_FIRST, len(run.reasons))
+        if run.reasons[k] == 0 and run.iterations[k] > 0
     ]
-    row["solves"] = len(run.statuses)
+    row["solves"] = len(run.reasons)
     row["failures"] = run.failures
     row["median_time"] = run.median_time
     row["median_step_time"] = (

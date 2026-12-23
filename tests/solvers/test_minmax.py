@@ -37,14 +37,16 @@ CASES = {
 
 
 @pytest.mark.parametrize("case", list(CASES))
+@pytest.mark.parametrize("regularization", ["inertia_refinement", "inertia"])
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_minmax_test_cases(backend, case, tmp_path):
+def test_minmax_test_cases(backend, regularization, case, tmp_path):
     objective, min_constraints, max_constraints, with_x, (u_star, d_star), value = CASES[case]
     solver_class = tc.minmax(
         objective, [u], [d, x] if with_x else [d], min_constraints, max_constraints,
         parameters=[a], outputs={"u": u, "d": d, "J": objective},
         options=tc.MinmaxOptions(
-            verbose_level=0, adjust_add_eye_to_hessian=True, scale_inequalities=False
+            verbose_level=0, scale_inequalities=False,
+            regularization=regularization,
         ),
         backend=backend, classname=f"minmax_{case.replace('.', '_')}",
         folder=tmp_path if backend.startswith("c") else None,
@@ -55,7 +57,7 @@ def test_minmax_test_cases(backend, case, tmp_path):
     solver.set_d(0.1)
     if with_x:
         solver.set_x(0.1)
-    assert solver.solve(mu0=1.0, max_iter=30).status == 0
+    assert solver.solve(mu0=1.0, max_iter=30).success
     outputs = solver.get_outputs()
     assert outputs["u"] == pytest.approx(u_star, abs=1e-5)
     assert outputs["d"] == pytest.approx(d_star, abs=1e-5)
@@ -74,8 +76,8 @@ def test_minmax_affine_step(backend, case, tmp_path):
         objective, [u], [d, x] if with_x else [d], min_constraints, max_constraints,
         parameters=[a], outputs={"u": u, "d": d, "J": objective},
         options=tc.MinmaxOptions(
-            verbose_level=0, adjust_add_eye_to_hessian=True, scale_inequalities=False,
-            skip_affine=False,
+            verbose_level=0, regularization="inertia_refinement", scale_inequalities=False,
+            affine_step=True,
         ),
         backend=backend, classname=f"minmax_affine_{case.replace('.', '_')}",
         folder=tmp_path if backend.startswith("c") else None,
@@ -86,7 +88,7 @@ def test_minmax_affine_step(backend, case, tmp_path):
     solver.set_d(0.1)
     if with_x:
         solver.set_x(0.1)
-    assert solver.solve(mu0=1.0, max_iter=30).status == 0
+    assert solver.solve(mu0=1.0, max_iter=30).success
     outputs = solver.get_outputs()
     assert outputs["u"] == pytest.approx(u_star, abs=1e-5)
     assert outputs["d"] == pytest.approx(d_star, abs=1e-5)
@@ -105,7 +107,7 @@ def test_minmax_with_equalities_on_both_sides(backend, tmp_path):
     dd = tc.variable("dd", m)
     c = tc.variable("c", n)
     B = tc.variable("B", n, m)
-    objective = tc.norm2(uu - c) + uu @ B @ dd - tc.norm2(dd)
+    objective = tc.sum_squares(uu - c) + uu @ B @ dd - tc.sum_squares(dd)
     solver_class = tc.minmax(
         objective, [uu], [dd], [tc.sum(uu) == 1], [tc.sum(dd) == 0], parameters=[c, B],
         outputs={"u": uu, "d": dd, "nuU": tc.variable("minimizernu1_")},
@@ -117,7 +119,7 @@ def test_minmax_with_equalities_on_both_sides(backend, tmp_path):
     solver.set_B(B0)
     solver.set_uu(np.full(n, 1 / n))
     solver.set_dd(np.zeros(m))
-    assert solver.solve(max_iter=50).status == 0
+    assert solver.solve(max_iter=50).success
     outputs = solver.get_outputs()
     # 2 (u - c) + B d + nuU 1 = 0, B'u - 2 d + nuD 1 = 0, sum(u) = 1, sum(d) = 0
     kkt = np.block(
@@ -134,12 +136,12 @@ def test_minmax_with_equalities_on_both_sides(backend, tmp_path):
     assert outputs["nuU"] == pytest.approx(solution[n + m], abs=1e-5)
 
 
-# name -> (objective, check_inertia, expected status)
+# name -> (objective, check_inertia, expected reason)
 INERTIA_CASES = {
-    "saddle": (u**2 - d**2, True, tc.Status.SUCCESS),
-    "min": (-(u**2) + d**2, True, tc.Status.WRONG_INERTIA),
-    "max": (u**2 + d**2, True, tc.Status.WRONG_INERTIA),
-    "min, unchecked": (-(u**2) + d**2, False, tc.Status.SUCCESS),
+    "saddle": (u**2 - d**2, True, tc.ExitReason.SUCCESS),
+    "min": (-(u**2) + d**2, True, tc.ExitReason.WRONG_INERTIA),
+    "max": (u**2 + d**2, True, tc.ExitReason.WRONG_INERTIA),
+    "min, unchecked": (-(u**2) + d**2, False, tc.ExitReason.SUCCESS),
 }
 
 
@@ -151,7 +153,7 @@ def test_check_inertia(backend, case, tmp_path):
     maximizer's is positive). The default solver, without the inertia adjustment, reaches (0, 0)
     in all of them; with the check it reports ``WRONG_INERTIA`` in the last two, without it a
     success (TensCalc)."""
-    objective, check, status = INERTIA_CASES[case]
+    objective, check, reason = INERTIA_CASES[case]
     solver_class = tc.minmax(
         objective, [u], [d], outputs={"u": u, "d": d},
         options=tc.MinmaxOptions(verbose_level=0, check_inertia=check),
@@ -162,10 +164,31 @@ def test_check_inertia(backend, case, tmp_path):
     solver.set_u(0.3)
     solver.set_d(-0.2)
     result = solver.solve(max_iter=30)
-    assert result.status == status
+    assert result.reason == reason
     outputs = solver.get_outputs()
     assert outputs["u"] == pytest.approx(0, abs=1e-6)
     assert outputs["d"] == pytest.approx(0, abs=1e-6)
+
+
+@pytest.mark.filterwarnings("ignore::pytenscalc.StructureWarning")
+@pytest.mark.parametrize("curvature", [-0.1, 0.1])
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_check_inertia_large_pivot(backend, curvature, tmp_path):
+    """The maximizer's equality on a variable without curvature gives a pivot of 1 / (the multiple
+    of the identity) = 1e9, next to which the positive curvature of ``v[1]`` must not count as 0
+    (``examples/disturbance_attenuation.py`` had such false successes)."""
+    v = tc.variable("v", 3)
+    solver_class = tc.minmax(
+        u**2 - v[0] ** 2 + curvature * v[1] ** 2, [u], [v],
+        max_constraints=[v[0] + v[2] == 0], options=tc.MinmaxOptions(verbose_level=0),
+        backend=backend, classname="minmax_inertia_large_pivot",
+        folder=tmp_path if backend.startswith("c") else None,
+    )  # fmt: skip
+    solver = solver_class()
+    solver.set_u(0.0)
+    solver.set_v(np.zeros(3))
+    expected = tc.ExitReason.SUCCESS if curvature < 0 else tc.ExitReason.WRONG_INERTIA
+    assert solver.solve(max_iter=30).reason == expected
 
 
 def test_minmax_errors():
@@ -186,7 +209,7 @@ def test_scaling_is_transparent(backend, tmp_path):
     dd = tc.variable("dd", m)
     c = tc.variable("c", n)
     B = tc.variable("B", n, m)
-    objective = tc.norm2(uu - c) + uu @ B @ dd - tc.norm2(dd)
+    objective = tc.sum_squares(uu - c) + uu @ B @ dd - tc.sum_squares(dd)
     outputs = {
         "u": uu,
         "d": dd,
@@ -201,8 +224,8 @@ def test_scaling_is_transparent(backend, tmp_path):
                 verbose_level=0,
                 scale_cost=scale_cost,
                 scale_inequalities=scale_inequalities,
-                grad_tolerance=1e-10,
-                desired_duality_gap=1e-10,
+                gradient_tolerance=1e-10,
+                gap_tolerance=1e-10,
             )
             solver_class = tc.minmax(
                 objective, [uu], [dd], [tc.sum(uu) == 1, uu >= 0], [dd <= -0.1],
@@ -215,7 +238,7 @@ def test_scaling_is_transparent(backend, tmp_path):
             solver.set_uu(np.full(n, 1 / n))
             solver.set_dd(np.full(m, -0.5))
             result = solver.solve(max_iter=100)
-            assert result.status == 0, (scale_cost, scale_inequalities)
+            assert result.success, (scale_cost, scale_inequalities)
             values = solver.get_outputs()
             u1, d1 = values["u"], values["d"]
             # stationarity in u of |u - c|^2 + u'B d - lambdaU'u + nuU (sum(u) - 1)
@@ -254,9 +277,7 @@ def test_bilinear_game_without_add_eye(backend, tmp_path):
         max_constraints=[tc.sum(d) == 1, d >= 0],
         parameters=[A1],
         outputs={"J": J1, "u": u, "d": d},
-        options=tc.MinmaxOptions(
-            verbose_level=0, add_eye_to_hessian=False, adjust_add_eye_to_hessian=False
-        ),
+        options=tc.MinmaxOptions(verbose_level=0, regularization="none"),
         backend=backend,
         classname="bilinear_game",
         folder=tmp_path if backend.startswith("c") else None,
@@ -264,7 +285,7 @@ def test_bilinear_game_without_add_eye(backend, tmp_path):
     solver.set_A1(A0)
     solver.set_u(np.full(rows, 1 / rows))
     solver.set_d(np.full(columns, 1 / columns))
-    assert solver.solve(mu0=1.0, max_iter=30).status == 0
+    assert solver.solve(mu0=1.0, max_iter=30).success
     outputs = solver.get_outputs()
     # neither player gains by deviating
     assert np.max(A0.T @ outputs["u"]) == pytest.approx(outputs["J"], abs=1e-5)

@@ -19,17 +19,22 @@ import pickle
 from pathlib import Path
 from typing import Any
 
-from ...core.csparse import CSparse, Graph
+from ....symbolic.node import FACTORIZATION_KINDS
+from ...core.computation import Computation, Graph
+from ...core.precisions import conversion, single_nodes
+from ...core.statistics import file_statistics
 from .formats import DenseFormat, ValueFormat
 
 
 def generate_python(
-    code: CSparse, classname: str, value_format: type[ValueFormat] = DenseFormat
+    code: Computation,
+    classname: str,
+    value_format: type[ValueFormat] = DenseFormat,
 ) -> str:
     """Source of a Python class that performs the computations declared in ``code``.
 
     Args:
-        code (CSparse): the declarations.
+        code (Computation): the declarations.
         classname (str): name of the class.
         value_format (type[ValueFormat]): how the class stores its values.
 
@@ -40,22 +45,49 @@ def generate_python(
     return generate_python_with_data(code, classname, value_format)[0]
 
 
+def single_precision_source(source: str, classname: str, gets: list[str]) -> str:
+    """The source of a generated module (any value format but JAX's) in single precision: the
+    sets, copies and constant arrays in float32 (``dtype=np.float32`` for ``dtype=float``), and,
+    after the class, :func:`~pytenscalc.codegen.backends.python.runtime.single_precision`, which
+    turns its other constants (and its data) into float32. numpy keeps float32 through the
+    operations, as do the helpers of :mod:`~pytenscalc.codegen.backends.python.runtime`, except
+    where a library computes in double: the sums of ``python-sparse`` (``np.bincount``) and
+    QDLDL's LDL factorization (``python-sparse`` and ``python-scipy``), whose results are rounded
+    to float32. The gets return float64 arrays.
+
+    Args:
+        source (str): the source in double precision.
+        classname (str): the class it defines.
+        gets (list[str]): the names of its gets.
+
+    Returns:
+        str: the source in single precision.
+    """
+    source = source.replace("dtype=float)", "dtype=np.float32)")
+    return source + f"\n\nruntime.single_precision({classname}, {gets!r})\n"
+
+
 def generate_python_with_data(
-    code: CSparse, classname: str, value_format: type[ValueFormat] = DenseFormat
+    code: Computation,
+    classname: str,
+    value_format: type[ValueFormat] = DenseFormat,
 ) -> tuple[str, dict[str, Any]]:
     """Source of a Python class that performs the computations declared in ``code``, and the data
     it reads from its global ``_DATA`` (:meth:`ValueFormat.data`).
 
     Args:
-        code (CSparse): the declarations.
+        code (Computation): the declarations.
         classname (str): name of the class.
         value_format (type[ValueFormat]): how the class stores its values.
 
     Returns:
         tuple[str, dict[str, Any]]: the source of a module defining the class, and the data.
     """
+    declared = code
     code = value_format.rewrite(code)
     graph: Graph = code.graph()
+    # the statistics go to the declarations given, also when the format rewrote them
+    declared.statistics = code.statistics
     writer = value_format(code, graph)
 
     def value(k: int) -> str:
@@ -64,6 +96,28 @@ def generate_python_with_data(
             return f"self._input_{node.name}"
         return f"self._v{k}"
 
+    local = set() if writer.jit_groups else _group_local_nodes(code, graph)
+
+    def place(k: int) -> str:
+        """The name of a node's value inside its group's method: a local variable for a value
+        that only its group reads."""
+        return f"v{k}" if k in local else value(k)
+
+    # a computation with conversions (tc.single, tc.double): each value is computed with its
+    # constants in double, then converted to its precision. Without them, every value has the
+    # default precision, that of the arrays of the class
+    both = not writer.jit_groups and any(
+        conversion(node.kind, node.parameters) for node in graph.nodes
+    )
+    single = single_nodes(graph, code.precision)  # shape: (nodes,)
+
+    def precision_of(k: int) -> str:
+        return "single" if single[k] else "double"
+
+    def as_variable(value: str) -> str:
+        """The value of a variable, in the default precision."""
+        return f"runtime.{code.precision}({value})" if both else value
+
     group_methods = []
     for g, members in enumerate(graph.groups):
         if writer.jit_groups:
@@ -71,8 +125,10 @@ def generate_python_with_data(
             continue
         lines = [f"    def _group{g}(self) -> None:"]
         for k in members:
-            args = [value(i) for i in graph.operands[k]]
-            lines.append("        " + writer.statement(graph.nodes[k], value(k), args))
+            args = [place(i) for i in graph.operands[k]]
+            lines.append("        " + writer.statement(graph.nodes[k], place(k), args))
+            if both:
+                lines.append(f"        {place(k)} = runtime.{precision_of(k)}({place(k)})")
         lines.append(f"        self._valid[{g}] = True")
         group_methods.append("\n".join(lines))
 
@@ -99,6 +155,7 @@ def generate_python_with_data(
                 f"        value = structured_value({variable.name!r}, value, "
                 f"Structure({variable.structure.shape!r}, {variable.structure.pattern!r}))"
             )
+        stored = as_variable(writer.store(variable, "value"))
         lines += [
             f"        value = {writer.convert('value')}",
             f"        if value.shape != {variable.shape!r}:",
@@ -106,7 +163,7 @@ def generate_python_with_data(
                 f"            raise ValueError(f'{variable.name} must have shape "
                 f"{variable.shape}, not {{value.shape}}')"
             ),
-            f"        self._input_{variable.name} = {writer.store(variable, 'value')}",
+            f"        self._input_{variable.name} = {as_variable(writer.store(variable, 'value'))}",
         ]
         lines += invalidate({variable.name}, "        ")
         methods.append("\n".join(lines))
@@ -128,7 +185,7 @@ def generate_python_with_data(
         pairs = zip(declaration.sources, declaration.destinations)
         for k, (source, destination) in enumerate(pairs):
             stored = writer.copy(source, destination, value(graph.index[source.key]))
-            lines.append(f"        source{k} = {stored}")
+            lines.append(f"        source{k} = {as_variable(stored)}")
         for k, destination in enumerate(declaration.destinations):
             lines.append(f"        self._input_{destination.name} = source{k}")
         lines += invalidate({d.name for d in declaration.destinations}, "        ")
@@ -182,7 +239,40 @@ def generate_python_with_data(
         ]
     body = "\n\n".join(["\n".join(initial)] + methods + group_methods)
     source = "\n".join(header + description + writer.constants + [""]) + "\n" + body + "\n"
+    if code.precision == "single" and writer.jit_groups:
+        raise NotImplementedError("the JAX backend computes in double precision by default")
+    if code.precision == "single" and not both:
+        source = single_precision_source(source, classname, [d.name for d in code.gets])
     return source, writer.data_values
+
+
+def _group_local_nodes(code: Computation, graph: Graph) -> set[int]:
+    """The nodes whose values only their own group reads: no node of another group, no get and
+    no copy (they can be local variables of the group's method instead of attributes kept for
+    the life of the instance); factorizations excepted, whose analysis the sparse formats keep
+    from one call to the next.
+
+    Args:
+        code (Computation): the declarations (after the format's rewrite).
+        graph (Graph): its graph.
+
+    Returns:
+        set[int]: the nodes, by index.
+    """
+    group_of = {k: g for g, members in enumerate(graph.groups) for k in members}
+    outputs = {
+        graph.index[e.key]
+        for e in [e for d in code.gets for e in d.expressions]
+        + [s for d in code.copies for s in d.sources]
+    }
+    # a factorization stays an attribute: the sparse formats reuse its analysis at the next call
+    kept = {"variable"} | FACTORIZATION_KINDS
+    local = {k for k in group_of if k not in outputs and graph.nodes[k].kind not in kept}
+    for k, operands in enumerate(graph.operands):
+        for i in operands:
+            if i in local and group_of.get(k) != group_of[i]:
+                local.discard(i)
+    return local
 
 
 def _jitted_group(writer: ValueFormat, graph: Graph, g: int, members: list[int], value: Any) -> str:
@@ -244,7 +334,7 @@ _DATA_LOADER = [
 
 
 def compile_python(
-    code: CSparse,
+    code: Computation,
     classname: str,
     path: str | Path | None = None,
     value_format: type[ValueFormat] = DenseFormat,
@@ -252,23 +342,30 @@ def compile_python(
     """Generate the Python class of a computation and load it.
 
     Args:
-        code (CSparse): the declarations.
+        code (Computation): the declarations.
         classname (str): name of the class.
         path (str | Path | None): file where to save the source (optional); the data of the
             format, if any, goes next to it, pickled, with the suffix ``.pkl``.
         value_format (type[ValueFormat]): how the class stores its values.
 
     Returns:
-        type: the class; ``classname()`` creates an instance.
+        type: the class; ``classname()`` creates an instance; its attribute ``code_statistics``
+        holds the statistics of the code generation (``code.statistics``, with the ``files``
+        when ``path`` is given; :mod:`~pytenscalc.codegen.core.statistics`).
     """
     source, data = generate_python_with_data(code, classname, value_format)
+    statistics = dict(code.statistics)
     if path is not None:
-        _save(source, data, Path(path))
-    return _load_source(source, data, classname, str(path or f"<{classname}>"))
+        path = Path(path)
+        _save(source, data, path)
+        statistics["files"] = file_statistics([path, path.with_suffix(".pkl")])
+    generated = _load_source(source, data, classname, str(path or f"<{classname}>"))
+    generated.code_statistics = statistics
+    return generated
 
 
 def write_python(
-    code: CSparse,
+    code: Computation,
     classname: str,
     path: str | Path,
     value_format: type[ValueFormat] = DenseFormat,
@@ -277,7 +374,7 @@ def write_python(
     :func:`load_python`).
 
     Args:
-        code (CSparse): the declarations.
+        code (Computation): the declarations.
         classname (str): name of the class.
         path (str | Path): file where to save the source; the data of the format, if any, goes
             next to it, pickled, with the suffix ``.pkl``.

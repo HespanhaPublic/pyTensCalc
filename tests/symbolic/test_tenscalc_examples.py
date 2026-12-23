@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 
 import pytenscalc as tc
-from pytenscalc.codegen import CSparse, compile_c, compile_python
+from pytenscalc.codegen import Computation, compile_c, compile_python
 from pytenscalc.codegen.backends.python import VALUE_FORMATS
 
 BACKENDS = ["evaluate", *VALUE_FORMATS] + (["c"] if shutil.which("cc") else [])
@@ -33,7 +33,7 @@ def _compute(
     """Values of expressions with one backend."""
     if backend == "evaluate":
         return [np.asarray(v, dtype=float) for v in tc.evaluate(expressions, values)]
-    code = CSparse()
+    code = Computation()
     for variable in variables:
         code.declare_set(variable)
     code.declare_get(expressions, "get")
@@ -122,22 +122,22 @@ def _inverse_t(a):
 # differences: "close" or None; ldl reads the lower triangle of its matrix, and so do its
 # derivatives (``_lower``), which testLinearAlgebra.m's ``fixdiff`` works around for TensCalc
 LINEAR_ALGEBRA = {
-    "mldivide_lu": (
-        lambda A, As, B: tc.mldivide(tc.lu(A), B),
+    "solve_lu": (
+        lambda A, As, B: tc.solve(tc.lu(A), B),
         lambda a, s, b: np.linalg.solve(a, b),
         lambda a, s, b: np.einsum("akij,kb->abij", _d_inverse(a), b),
         _zero(N, n, N, N),
         "close",
     ),
-    "mldivide_ldl": (
-        lambda A, As, B: tc.mldivide(tc.ldl(As), B),
+    "solve_ldl": (
+        lambda A, As, B: tc.solve(tc.ldl(As), B),
         lambda a, s, b: np.linalg.solve(s, b),
         _zero(N, n, N, N),
         lambda a, s, b: _lower(np.einsum("akij,kb->abij", _d_inverse(s), b)),
         "close",
     ),
-    "mldivide_ldl_nonsymmetric": (
-        lambda A, As, B: tc.mldivide(tc.ldl(A), B),
+    "solve_ldl_nonsymmetric": (
+        lambda A, As, B: tc.solve(tc.ldl(A), B),
         lambda a, s, b: np.linalg.solve(_symmetric(a), b),
         lambda a, s, b: _lower(np.einsum("akij,kb->abij", _d_inverse(s), b)),
         _zero(N, n, N, N),
@@ -255,7 +255,7 @@ def test_linear_algebra(name: str, backend: str, tmp_path) -> None:
     y = expression(A, As, B)
     expressions = [y]
     if d_a is not None:
-        expressions += [tc.full(tc.gradient(y, A)), tc.full(tc.gradient(y, As))]
+        expressions += [tc.as_dense(tc.gradient(y, A)), tc.as_dense(tc.gradient(y, As))]
     got = _compute(expressions, [A, As, B], values, backend, tmp_path)
     a, s, b = values["A"], values["As"], values["B"]
     np.testing.assert_allclose(got[0], value(a, s, b), rtol=1e-10, atol=1e-12)
@@ -276,8 +276,8 @@ def test_linear_algebra(name: str, backend: str, tmp_path) -> None:
 
 # name: (function, first derivative, second derivative), all with numpy
 COMPONENTWISE = {
-    "srelu": (
-        lambda x: tc.srelu(x),
+    "softplus": (
+        lambda x: tc.softplus(x),
         lambda x: np.exp(x) / (1 + np.exp(x)),
         lambda x: np.exp(x) / (1 + np.exp(x)) ** 2,
     ),
@@ -287,7 +287,7 @@ COMPONENTWISE = {
         lambda x: (x**2 - 1) * np.exp(-(x**2) / 2) / np.sqrt(2 * np.pi),
     ),
     "atan": (lambda x: tc.atan(x), lambda x: 1 / (1 + x**2), lambda x: -2 * x / (1 + x**2) ** 2),
-    "sqr": (lambda x: tc.sqr(x), lambda x: 2 * x, lambda x: 2 * np.ones_like(x)),
+    "square": (lambda x: tc.square(x), lambda x: 2 * x, lambda x: 2 * np.ones_like(x)),
     "cube": (lambda x: tc.cube(x), lambda x: 3 * x**2, lambda x: 6 * x),
     "sqrt": (lambda x: tc.sqrt(x), lambda x: 0.5 / np.sqrt(x), lambda x: -0.25 * x**-1.5),
     "exp": (lambda x: tc.exp(x), np.exp, np.exp),
@@ -309,10 +309,10 @@ COMPONENTWISE = {
 }
 
 _NUMPY_FUNCTIONS: dict[str, Callable[[np.ndarray], np.ndarray]] = {
-    "srelu": lambda x: np.log(1 + np.exp(x)),
+    "softplus": lambda x: np.log(1 + np.exp(x)),
     "normpdf": lambda x: np.exp(-(x**2) / 2) / np.sqrt(2 * np.pi),
     "atan": np.arctan,
-    "sqr": lambda x: x**2,
+    "square": lambda x: x**2,
     "cube": lambda x: x**3,
     "sqrt": np.sqrt,
     "exp": np.exp,
@@ -339,7 +339,7 @@ def test_componentwise(name: str, backend: str, tmp_path) -> None:
     dy = tc.gradient(y, x)
     d2y = tc.gradient(dy, x)
     value = np.random.default_rng(1).random(2)
-    got = _compute([y, tc.full(dy), tc.full(d2y)], [x], {"x": value}, backend, tmp_path)
+    got = _compute([y, tc.as_dense(dy), tc.as_dense(d2y)], [x], {"x": value}, backend, tmp_path)
     expected_second = np.zeros((2, 2, 2))
     for i in range(2):
         expected_second[i, i, i] = second(value[i : i + 1])[0]
@@ -382,7 +382,7 @@ def test_registered_functions(backend: str, tmp_path) -> None:
     d_double = tc.gradient(double, a)
     d2_double = tc.gradient(d_double, a)
     expressions = [a, tc.componentwise(a, "example_cos"), sine, double]
-    expressions += [tc.full(e) for e in (d_sine, d2_sine, d_double, d2_double)]
+    expressions += [tc.as_dense(e) for e in (d_sine, d2_sine, d_double, d2_double)]
     value = np.array([2.0, 3.0])
     got = _compute(expressions, [a], {"a": value}, backend, tmp_path)
     second = np.zeros((2, 2, 2))
@@ -404,7 +404,7 @@ NORMS = {
     "p0.5": (lambda x: tc.norm(x, 0.5), lambda x: np.linalg.norm(x, 0.5), False, True),
     "1": (lambda x: tc.norm(x, 1), lambda x: np.linalg.norm(x, 1), True, True),
     "inf": (lambda x: tc.norm(x, np.inf), lambda x: np.linalg.norm(x, np.inf), True, False),
-    "norm2": (lambda x: tc.norm2(x), lambda x: np.sum(x**2), True, True),
+    "sum_squares": (lambda x: tc.sum_squares(x), lambda x: np.sum(x**2), True, True),
     "default": (lambda x: tc.norm(x), np.linalg.norm, False, True),
     "2": (lambda x: tc.norm(x, 2), lambda x: np.linalg.norm(x, 2), False, True),
 }
@@ -422,7 +422,7 @@ def test_norms(name: str, backend: str, tmp_path) -> None:
     expressions = [y]
     if differentiable:
         dy = tc.gradient(y, x)
-        expressions += [tc.full(dy), tc.full(tc.gradient(dy, x))]
+        expressions += [tc.as_dense(dy), tc.as_dense(tc.gradient(dy, x))]
     if matrix:
         expressions.append(function(xx))
     got = _compute(expressions, [x, xx], values, backend, tmp_path)
@@ -470,12 +470,12 @@ def test_vec2tensor(backend: str, tmp_path) -> None:
     )
     expressions = {
         "diagx": tc.diag(x0),
-        "ddiagx": tc.full(tc.gradient(tc.diag(x0), x)),
+        "ddiagx": tc.as_dense(tc.gradient(tc.diag(x0), x)),
         "xx": xx,
-        "dxx": tc.full(tc.gradient(xx, x)),
-        "dxxTimes": tc.full(tc.gradient(xx * xx, x)),
-        "dxxMtimes": tc.full(tc.gradient(xx @ xx, x)),
-        "dxxPlus": tc.full(tc.gradient(xx + xx, x)),
+        "dxx": tc.as_dense(tc.gradient(xx, x)),
+        "dxxTimes": tc.as_dense(tc.gradient(xx * xx, x)),
+        "dxxMtimes": tc.as_dense(tc.gradient(xx @ xx, x)),
+        "dxxPlus": tc.as_dense(tc.gradient(xx + xx, x)),
         "diagv": tc.diag(v1, 0),
         "diagvp1": tc.diag(v1, 1),
         "diagvm1": tc.diag(v1, -1),
@@ -539,21 +539,21 @@ def test_logdet(backend: str, tmp_path) -> None:
     A = tc.variable("A", size, size)
     AS = A * tc.constant(mask)
     expressions = {
-        "AS": tc.full(AS),
+        "AS": tc.as_dense(AS),
         "traceAS": tc.trace(AS),
-        "gtraceAS": tc.full(tc.gradient(tc.trace(AS), A)),
+        "gtraceAS": tc.as_dense(tc.gradient(tc.trace(AS), A)),
         "logdetLUAS": tc.logdet(tc.lu(AS)),
         "logdetLDLAS": tc.logdet(tc.ldl(AS)),
-        "mldLUAS": tc.mldivide(tc.lu(AS), tc.eye(size)),
-        "glogdetLDLAS": tc.full(tc.gradient(tc.logdet(tc.ldl(AS)), A)),
-        "glogdetLUAS": tc.full(tc.gradient(tc.logdet(tc.lu(AS)), A)),
+        "mldLUAS": tc.solve(tc.lu(AS), tc.eye(size)),
+        "glogdetLDLAS": tc.as_dense(tc.gradient(tc.logdet(tc.ldl(AS)), A)),
+        "glogdetLUAS": tc.as_dense(tc.gradient(tc.logdet(tc.lu(AS)), A)),
         "traceinvLUAS": tc.traceinv(tc.lu(AS)),
         "traceinvLDLAS": tc.traceinv(tc.ldl(AS)),
-        "gtraceinvLDLAS": tc.full(tc.gradient(tc.traceinv(tc.ldl(AS)), A)),
-        "gtraceinvLUAS": tc.full(tc.gradient(tc.traceinv(tc.lu(AS)), A)),
+        "gtraceinvLDLAS": tc.as_dense(tc.gradient(tc.traceinv(tc.ldl(AS)), A)),
+        "gtraceinvLUAS": tc.as_dense(tc.gradient(tc.traceinv(tc.lu(AS)), A)),
         "invLUAS": tc.inv(tc.lu(AS)),
         "invLDLAS": tc.inv(tc.ldl(AS)),
-        "ginvLDLAS": tc.full(tc.gradient(tc.inv(tc.ldl(AS)), A)),
+        "ginvLDLAS": tc.as_dense(tc.gradient(tc.inv(tc.ldl(AS)), A)),
     }
     rng = np.random.default_rng(4)
     a = rng.random((size, size))

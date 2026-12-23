@@ -14,12 +14,12 @@ def _relational(x: Any, y: Any, kind: str) -> Expression:
 
 
 def matrix_ge(x: Any, y: Any) -> Expression:
-    """Constraint ``x - y`` positive definite: its symmetric part (TensCalc's ``mge``); only
-    :func:`pytenscalc.solvers.optimize.optimize` accepts it."""
+    """Constraint ``x - y`` positive definite: its symmetric part (TensCalc's ``mge``);
+    ``tc.optimize``, ``tc.equilibrium`` and ``tc.minmax`` accept it, not as a latent constraint."""
     return _relational(x, y, "ispositivedefinite")
 
 
 def matrix_le(x: Any, y: Any) -> Expression:
-    """Constraint ``y - x`` positive definite: its symmetric part (TensCalc's ``mle``); only
-    :func:`pytenscalc.solvers.optimize.optimize` accepts it."""
+    """Constraint ``y - x`` positive definite: its symmetric part (TensCalc's ``mle``);
+    ``tc.optimize``, ``tc.equilibrium`` and ``tc.minmax`` accept it, not as a latent constraint."""
     return _relational(y, x, "ispositivedefinite")

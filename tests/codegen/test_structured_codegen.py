@@ -12,14 +12,14 @@ import pytenscalc as tc
 from pytenscalc.codegen.backends.c import build_c, load_c
 from pytenscalc.codegen.backends.python.formats import VALUE_FORMATS
 from pytenscalc.codegen.backends.python.python_backend import compile_python
-from pytenscalc.codegen.core.csparse import CSparse
-from pytenscalc.codegen.core.scalarize import scalarize
+from pytenscalc.codegen.core.computation import Computation
+from pytenscalc.codegen.core.scalarization import scalarize
 
 N = 4
 x, X = tc.symmetric("X", N)
 d, D = tc.diagonal("D", N)
 y = tc.variable("y", N)
-F = tc.norm2(X @ y) + tc.logdet(tc.ldl(X)) + tc.sum(D @ y)
+F = tc.sum_squares(X @ y) + tc.logdet(tc.ldl(X)) + tc.sum(D @ y)
 EXPRESSIONS = [X, X @ y, D, tc.gradient(F, x), tc.hessian(F, y), tc.hessian(F, x)]
 RNG = np.random.default_rng(1)
 _M = RNG.standard_normal((N, N))
@@ -36,8 +36,8 @@ BACKENDS = [
 ]
 
 
-def _code() -> CSparse:
-    code = CSparse()
+def _code() -> Computation:
+    code = Computation()
     code.declare_set(x)
     code.declare_set(d)
     code.declare_set(y)
@@ -68,7 +68,7 @@ def test_matches_evaluate(backend: str, tmp_path) -> None:
 def test_only_free_entries_are_stored() -> None:
     """One ``set`` instruction per free entry, and ``(i, j)`` above the diagonal reads the
     instruction of ``(j, i)``."""
-    code = CSparse()
+    code = Computation()
     code.declare_set(x)
     code.declare_get(X, "get_X")
     scalarization = scalarize(code)
@@ -78,7 +78,7 @@ def test_only_free_entries_are_stored() -> None:
 
 
 def test_structure_must_match() -> None:
-    code = CSparse()
+    code = Computation()
     code.declare_set(tc.variable("X", N * (N + 1) // 2))
     code.declare_get(tc.trace(X), "get_trace")
     with pytest.raises(ValueError, match="different structures"):
@@ -94,7 +94,7 @@ def test_symmetric_from(backend: str, tmp_path) -> None:
     expressions = [S, S @ y, tc.gradient(tc.logdet(tc.ldl(S)), below)]
     values = {"o": 0.1 * X0[np.tril_indices(N, -1)], "y": Y0}
     expected = tc.evaluate(expressions, values)
-    code = CSparse()
+    code = Computation()
     code.declare_set(below)
     code.declare_set(y)
     code.declare_get(expressions, "get_all")

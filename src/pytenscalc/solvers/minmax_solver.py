@@ -7,7 +7,7 @@ Example::
     u = tc.variable("u", 3)
     d = tc.variable("d", 3)
     Solver = tc.minmax(
-        objective=tc.norm2(u - 1) - tc.norm2(d) + tc.sum(u * d),
+        objective=tc.sum_squares(u - 1) - tc.sum_squares(d) + tc.sum(u * d),
         min_variables=[u],
         max_variables=[d],
         max_constraints=[d <= 0.1],
@@ -26,7 +26,7 @@ import pedigrees
 from ..symbolic.constructors import as_expression
 from ..symbolic.node import Expression
 from .minmax_build import declare_minmax
-from .optimize import (
+from .optimize_solver import (
     OptimizerMixin,
     _scalar,
     c_compiler,
@@ -43,8 +43,8 @@ from .problem import (
     pack_expressions,
     pack_variables,
     parse_constraints,
-    refuse_matrix_inequalities,
 )
+from .progress import start_build
 from .structure import Player, check_structure
 
 
@@ -53,13 +53,14 @@ class MinmaxMixin(OptimizerMixin):
     ``ipmPDminmax_CSsolver.m``).
 
     Attributes:
-        inertia_desired (tuple[int, int]): numbers of positive eigenvalues of the Newton matrix
+        inertia_desired (tuple[int, ...]): numbers of positive eigenvalues of the Newton matrix
             and of negative eigenvalues of the maximizer's block, at which the solver stops
-            increasing the multiples of the identity.
+            increasing the multiples of the identity (and, with ``regularization="inertia_refinement"``, of
+            the negative ones of the matrix and the positive ones of the block).
     """
 
     variant: str = "minmax"
-    inertia_desired: tuple[int, int]
+    inertia_desired: tuple[int, ...]
 
 
 @solver_generator("minmax", MinmaxMixin)
@@ -85,7 +86,8 @@ def minmax(
     have ``set_<name>`` for each parameter and each variable (its initial value), ``solve`` and
     ``get_outputs``, as those of :func:`~pytenscalc.solvers.optimize`. Output expressions may use
     the placeholders ``minimizerlambda1_``, ``minimizernu1_``, ``maximizerlambda1_``,
-    ``maximizernu1_``, ... (duals of the constraints, in order), ``mu_``, ``Hess_`` (Newton
+    ``maximizernu1_``, ... (duals of the constraints, in order), ``minimizerLambda1_``,
+    ``maximizerLambda1_``, ... (dual matrices of the matrix inequalities), ``mu_``, ``Hess_`` (Newton
     matrix), ``HessD_`` (maximizer's block), ``d_HessU_``, ``d_HessD_`` (their LDL diagonals),
     ``Lf_z_``, ``Lf_zz_`` (gradient and Hessian of the Lagrangian), ``b_``, ``dx_``,
     ``addEye2HessianU_``, ``addEye2HessianD_`` and ``addEye2HessianEq_``.
@@ -94,8 +96,10 @@ def minmax(
         objective (Any): scalar cost.
         min_variables (Sequence[Expression]): the minimizer's variables.
         max_variables (Sequence[Expression]): the maximizer's variables.
-        min_constraints (Sequence[Expression]): the minimizer's constraints.
-        max_constraints (Sequence[Expression]): the maximizer's constraints.
+        min_constraints (Sequence[Expression]): the minimizer's constraints, built with ``==``,
+            ``>=`` and ``<=``, and matrix inequalities built with ``matrix_ge`` and ``matrix_le``
+            (a log-det barrier, not in TensCalc's solvers).
+        max_constraints (Sequence[Expression]): the maximizer's constraints, of the same kinds.
         parameters (Sequence[Expression]): variables whose values are given before solving.
         outputs (Mapping[str, Any] | None): output expressions, by name.
         options (MinmaxOptions): solver options.
@@ -113,22 +117,22 @@ def minmax(
 
     Returns:
         type: the class (this function's body writes its code into ``folder``; its decorator
-        loads it, see :func:`~pytenscalc.solvers.optimize.solver_generator`).
+        loads it, see :func:`~pytenscalc.solvers.optimize_solver.solver_generator`).
     """
     compiler = c_compiler(compiler, backend)
     folder = pedigrees.checkpoint(compiler=compiler).folder
+    start_build(classname, backend, options)
     f = _scalar(objective, "objective")
     min_variables, max_variables = list(min_variables), list(max_variables)
     parameters = list(parameters)
     outputs = {name: as_expression(e) for name, e in (outputs or {}).items()}
     if not min_variables or not max_variables:
         raise ValueError("the minimizer and the maximizer need at least one variable each")
-    code = start_code(backend, [min_variables, max_variables, parameters])
+    code = start_code(backend, [min_variables, max_variables, parameters], options)
     output_expressions = list(outputs.values())
 
     parsed_min = parse_constraints(min_constraints, prefix="minimizer")
     parsed_max = parse_constraints(max_constraints, prefix="maximizer")
-    refuse_matrix_inequalities(parsed_min, parsed_max, solver="minmax")
     check_structure(
         {"min_variables": min_variables, "max_variables": max_variables},
         {"min_constraints": list(min_constraints), "max_constraints": list(max_constraints)},
@@ -140,10 +144,19 @@ def minmax(
     Fd = pack_expressions(parsed_max.inequalities)
 
     # pack the primal variables
-    expressions: list[Any] = [f, output_expressions, Fu, Gu, Fd, Gd]
+    expressions: list[Any] = [
+        f,
+        output_expressions,
+        Fu,
+        Gu,
+        Fd,
+        Gd,
+        parsed_min.matrix_inequalities,
+        parsed_max.matrix_inequalities,
+    ]
     u = pack_variables(min_variables, "u__", expressions)
     d = pack_variables(max_variables, "d__", expressions)
-    f, output_expressions, Fu, Gu, Fd, Gd = expressions
+    f, output_expressions, Fu, Gu, Fd, Gd, Mu, Md = expressions
     for v in (u, d):
         code.declare_set(v, f"_set_{v.name.rstrip('_')}")
     code.declare_copy(
@@ -174,16 +187,19 @@ def minmax(
         ),
     }
 
-    special = declare_minmax(code, f, (u, d), (Gu, Gd), (Fu, Fd), duals, options)
+    special = declare_minmax(code, f, (u, d), (Gu, Gd), (Fu, Fd), duals, options, (Mu, Md))
     output_expressions = unscale_duals(
         output_expressions, list(duals.values()), special["duals"], list(duals)
     )
     output_expressions = replace_placeholders(output_expressions, special)
     if output_expressions:
         code.declare_get(output_expressions, "_get_outputs")
+    nM = int(special["nM"])
     info = {
-        "sizes": [int(special["nZ"]), int(special["nG"]), int(special["nF"])],
+        # the solver loop counts an n by n matrix inequality as n inequalities
+        "sizes": [int(special["nZ"]), int(special["nG"]), int(special["nF"]) + nM],
         "inertia_desired": [int(n) for n in special["inertia_desired"]],
+        "matrix_inequalities": nM,
         "blocks": {
             "u": u.size,
             "d": d.size,
@@ -199,7 +215,9 @@ def minmax(
         "doc": (
             f"Min-max solver generated by pytenscalc.minmax ({backend} backend): "
             f"{u.size} minimizer and {d.size} maximizer variables, {special['nG']} equality "
-            f"constraints, {special['nF']} inequality constraints."
+            f"constraints, {special['nF']} inequality constraints"
+            + (f", matrix inequalities of total size {nM}" if nM else "")
+            + "."
         ),
     }
     write_solver(code, backend, classname, Path(folder), "minmax", options, info, compiler)

@@ -49,19 +49,19 @@ class RunStatistics:
     """Results of the repeated solves of one solver.
 
     Attributes:
-        statuses (list[int]): exit status of each solve.
+        reasons (list[int]): why each solve stopped (:class:`pytenscalc.ExitReason`).
         iterations (list[int]): Newton steps of each solve.
         times (list[float]): time of each solve (seconds), as the solver reports it.
     """
 
-    statuses: list[int] = field(default_factory=list)
+    reasons: list[int] = field(default_factory=list)
     iterations: list[int] = field(default_factory=list)
     times: list[float] = field(default_factory=list)
 
     def _kept(self) -> list[int]:
         """Indices of the solves in the statistics: successes after the first ``IGNORE_FIRST``."""
-        start = IGNORE_FIRST if len(self.statuses) > IGNORE_FIRST else 0
-        return [i for i in range(start, len(self.statuses)) if self.statuses[i] == 0]
+        start = IGNORE_FIRST if len(self.reasons) > IGNORE_FIRST else 0
+        return [i for i in range(start, len(self.reasons)) if self.reasons[i] == 0]
 
     @property
     def median_time(self) -> float:
@@ -77,13 +77,13 @@ class RunStatistics:
 
     @property
     def failures(self) -> int:
-        """Number of solves with a nonzero status."""
-        return sum(status != 0 for status in self.statuses)
+        """Number of solves that failed."""
+        return sum(reason != 0 for reason in self.reasons)
 
     def summary(self) -> str:
         """One line with the number of solves, failures, median time and mean iterations."""
         return (
-            f"{len(self.statuses)} solves, {self.failures} failed, median time "
+            f"{len(self.reasons)} solves, {self.failures} failed, median time "
             f"{1e6 * self.median_time:.1f} us, mean iterations {self.mean_iterations:.1f}"
         )
 
@@ -96,7 +96,7 @@ def run_instances(
     seconds: float = 60.0,
     mu0: float = 1.0,
     max_iter: int = 100,
-    add_eye_to_hessian: float | tuple[float, ...] | None = None,
+    initial_regularization: float | tuple[float, ...] | None = None,
 ) -> RunStatistics:
     """Solve random instances until ``repeats`` solves or ``seconds`` have passed.
 
@@ -109,21 +109,21 @@ def run_instances(
         seconds (float): the solves stop once this time has passed (60 in the MATLAB scripts).
         mu0 (float): initial barrier parameter.
         max_iter (int): largest number of Newton steps of a solve (100 in the paper).
-        add_eye_to_hessian (float | tuple[float, ...] | None): initial multiples of the identity
+        initial_regularization (float | tuple[float, ...] | None): initial multiples of the identity
             given to ``solve``, or ``None`` for the solver's default.
 
     Returns:
-        RunStatistics: the status, iterations and time of each solve.
+        RunStatistics: the exit reason, iterations and time of each solve.
     """
     keywords: dict[str, Any] = {"mu0": mu0, "max_iter": max_iter}
-    if add_eye_to_hessian is not None:
-        keywords["add_eye_to_hessian"] = add_eye_to_hessian
+    if initial_regularization is not None:
+        keywords["initial_regularization"] = initial_regularization
     stats = RunStatistics()
     end = time.perf_counter() + seconds
-    while len(stats.statuses) < repeats and time.perf_counter() < end:
+    while len(stats.reasons) < repeats and time.perf_counter() < end:
         set_instance(solver, rng)
         result = solver.solve(**keywords)
-        stats.statuses.append(int(result.status))
+        stats.reasons.append(int(result.reason))
         stats.iterations.append(result.iterations)
         stats.times.append(result.time)
     return stats
@@ -154,7 +154,7 @@ def run_example(module: Any, description: str, default_size: int = 100) -> RunSt
 
     Args:
         module (Any): the example's module, with ``build``, ``set_fixed``, ``set_instance`` and,
-            optionally, ``ADD_EYE_TO_HESSIAN``.
+            optionally, ``INITIAL_REGULARIZATION``.
         description (str): the description shown by ``--help``.
         default_size (int): the default of ``N``.
 
@@ -174,7 +174,7 @@ def run_example(module: Any, description: str, default_size: int = 100) -> RunSt
         rng,
         arguments.repeats,
         arguments.seconds,
-        add_eye_to_hessian=getattr(module, "ADD_EYE_TO_HESSIAN", None),
+        initial_regularization=getattr(module, "INITIAL_REGULARIZATION", None),
     )
     print(stats.summary())
     return stats

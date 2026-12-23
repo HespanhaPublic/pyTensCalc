@@ -23,13 +23,13 @@ What changes
 symbols for all the data, and returns it as a class: generating the code (and, with
 ``backend="c"``, compiling it) takes from a fraction of a second to minutes, once; each solve then
 only sets values and runs the generated code. CasADi's ``nlpsol`` with parameters ``p`` and CVXPY's
-parametrized problems (DPP) work the same way, but in pyTensCalc everything that may change between
+parametrized problems (disciplined parametrized programming, DPP) work the same way, but in pyTensCalc everything that may change between
 solves must be a parameter, since the problem's expressions are fixed when the code is generated.
 The generated solvers are cached (see :doc:`guide/optimization`, "The cache of generated
 solvers"), so building the same problem again in a later session loads it.
 
 **Variables and parameters are the same kind of symbol.** Both are created with ``tc.variable``;
-the call to :func:`tc.optimize <pytenscalc.solvers.optimize.optimize>` says which are optimized
+the call to :func:`tc.optimize <pytenscalc.solvers.optimize_solver.optimize>` says which are optimized
 (``variables``) and which are given (``parameters``). Their values, and the initial values of the
 optimization variables, are set on the solver instance by name.
 
@@ -52,19 +52,21 @@ and the Hessian symbolically and solves with an interior-point method (described
   infinity norms and maxima are written with slack variables and inequalities (see
   :ref:`optimization-smoothness`).
 
-**No convexity check.** pyTensCalc accepts nonconvex problems, as CasADi. With its default options,
+**Convexity is not required.** pyTensCalc accepts nonconvex problems, as CasADi. It tries to prove a
+minimization convex, with CVXPY's rules, only to leave out checks that a convex problem does not need
+(:doc:`guide/optimization`, "Convex problems"). With its default options,
 the optimization solver seeks a local minimum, a point that satisfies the second-order conditions:
-whenever the Newton direction has zero or negative curvature, it adds a larger multiple of the
-identity to the Hessian (``adjust_add_eye_to_hessian``), so that its steps go downhill, and it
-stops only once that multiple is small again. The curvature is checked only along the step, so the
-solver can still stop at a point that is not a local minimum; it then reports the status
+whenever the Hessian has zero or negative curvature in a direction that the constraints allow, it
+adds a larger multiple of the identity to it (the option ``regularization``), so that its steps go
+downhill, and it stops only once that multiple is small again. If it still stops at a point that is
+not a local minimum, it reports the reason
 ``WRONG_INERTIA`` (the option ``check_inertia``, on by default).
 
-**Beyond minimization.** :func:`tc.equilibrium <pytenscalc.solvers.equilibrium.equilibrium>` and
-:func:`tc.minmax <pytenscalc.solvers.minmax.minmax>` compute Nash equilibria and min-max solutions
+**Beyond minimization.** :func:`tc.equilibrium <pytenscalc.solvers.equilibrium_solver.equilibrium>` and
+:func:`tc.minmax <pytenscalc.solvers.minmax_solver.minmax>` compute Nash equilibria and min-max solutions
 with the same kind of solver; neither CasADi's ``nlpsol`` nor CVXPY poses them.
 
-**Familiar names.** ``tc.quad_form``, ``tc.sumsqr``, ``tc.dot``, ``tc.multiply``, ``tc.square``,
+**Familiar names.** ``tc.quad_form``, ``tc.sumsqr``, ``tc.dot``, ``tc.multiply``,
 ``tc.fmax``, ``tc.fmin``, ``tc.vertcat`` and ``tc.horzcat`` take CVXPY's and CasADi's names; each
 returns the same expression as the pyTensCalc operation the tables below give.
 
@@ -103,7 +105,7 @@ through ``Opti`` or ``nlpsol``. The table translates the ``Opti`` stack; ``nlpso
    * - ``opti.set_initial(x, value)``
      - ``solver.set_x(value)`` (required: there is no default initial value)
    * - ``sol = opti.solve()``
-     - ``result = solver.solve()``; ``result.status`` is 0 on success (it raises no error)
+     - ``result = solver.solve()``; ``result.success`` tells whether it succeeded (it raises no error)
    * - ``sol.value(x)``, ``sol.value(f)``
      - ``solver.get_outputs()["x"]``, for the expressions given as ``outputs={"x": x, ...}``
        when the class is built
@@ -113,8 +115,7 @@ through ``Opti`` or ``nlpsol``. The table translates the ``Opti`` stack; ``nlpso
    * - ``ca.mtimes(A, x)``, ``A @ x``; ``A * x``
      - ``A @ x``; ``A * x`` (entry by entry, as in CasADi)
    * - ``ca.sumsqr(e)``, ``ca.dot(a, b)``
-     - ``tc.sumsqr(e)`` (or ``tc.norm2(e)``, ``tc.sum_squares(e)``: the sum of squares, without a
-       square root), ``tc.dot(a, b)`` (``tc.sum(a * b)``)
+     - ``tc.sumsqr(e)`` (or ``tc.sum_squares(e)``: the sum of squares, without a square root), ``tc.dot(a, b)`` (``tc.sum(a * b)``)
    * - ``ca.sum1``, ``ca.sum2``
      - ``tc.sum(e, 0)``, ``tc.sum(e, 1)``
    * - ``ca.vertcat(a, b)``, ``ca.horzcat(a, b)``
@@ -162,7 +163,8 @@ duration :math:`\delta`, minimize :math:`\sum_k p_k^2 + 0.1 \sum_k u_k^2` from t
    print(np.round(sol.value(u)[:3], 4))  # [-1. -1. -1.]
 
 In pyTensCalc, the controls are a vector (shape ``(T,)``, not 1 by :math:`T`), the bounds two
-inequalities, and the initial values of ``x`` and ``u`` are given:
+inequalities, and the initial values of ``x`` and ``u`` are given. The build warns that the last velocity
+and the last control affect nothing in the cost; this is harmless here:
 
 .. code-block:: python
 
@@ -170,7 +172,7 @@ inequalities, and the initial values of ``x`` and ``u`` are given:
    x = tc.variable("x", 2, T + 1)  # states: position and velocity
    u = tc.variable("u", T)  # accelerations
    x0 = tc.variable("x0", 2)  # measured state
-   J = tc.norm2(x[0, :]) + 0.1 * tc.norm2(u)
+   J = tc.sum_squares(x[0, :]) + 0.1 * tc.sum_squares(u)
 
    DoubleIntegratorMPC = tc.optimize(
        objective=J,
@@ -191,7 +193,7 @@ inequalities, and the initial values of ``x`` and ``u`` are given:
    solver = DoubleIntegratorMPC()
    solver.set(x0=np.array([1.0, 0.0]), x=np.zeros((2, T + 1)), u=np.zeros(T))
    result = solver.solve()
-   print(result.status)  # 0
+   print(result.success)  # True
    outputs = solver.get_outputs()
    print(np.round(outputs["u"][:3], 4))  # [-1. -1. -1.]
 
@@ -212,7 +214,7 @@ at the bounds :math:`\pm 1` are pulled back to :math:`\pm 0.9`.
        u=np.clip(np.append(outputs["u"][1:], 0.0), -0.9, 0.9),  # shifted, inside the bounds
    )
    result = solver.solve()
-   print(result.status)  # 0
+   print(result.success)  # True
 
 The examples ``examples/mpc_*.py`` compute such warm starts as outputs of the solver itself.
 
@@ -233,6 +235,8 @@ none of this rewriting: the problem is solved as written, with its derivatives.
      - ``x = tc.variable("x", n)``, ``tc.variable("x", n, m)``, listed in ``variables=[...]``
    * - ``p = cp.Parameter(n)``; ``p.value = value``
      - ``p = tc.variable("p", n)``, listed in ``parameters=[...]``; ``solver.set_p(value)``
+   * - ``cp.Parameter(n, nonneg=True)``
+     - ``tc.variable("p", n, nonneg=True)``
    * - ``cp.Minimize(f)``, ``cp.Maximize(f)``
      - ``objective=f``, ``objective=-f``
    * - ``constraints = [A @ x == b, x >= 0]``
@@ -243,16 +247,16 @@ none of this rewriting: the problem is solved as written, with its derivatives.
      - ``result = solver.solve()`` (after ``solver.set(...)`` with the parameters and an initial
        value of the variables)
    * - ``problem.status``
-     - ``result.status`` (0 on success)
+     - ``result.reason`` (and ``result.success``)
    * - ``x.value``, ``problem.value``
      - ``solver.get_outputs()["x"]``, ``solver.get_outputs()["J"]``, for ``outputs={"x": x, "J":
        J}``
    * - ``constraint.dual_value``
      - the outputs ``lambda1_``, ``nu1_``, ... (see :doc:`guide/optimization`)
    * - ``cp.sum_squares(e)``, ``cp.quad_form(x, P)``
-     - ``tc.sum_squares(e)`` (or ``tc.norm2(e)``), ``tc.quad_form(x, P)`` (``tc.norm2(x, P)``)
+     - ``tc.sum_squares(e)``, ``tc.quad_form(x, P)`` (``tc.sum_squares(x, P)``)
    * - ``cp.multiply(a, b)``, ``cp.square(e)``, ``a @ b``, ``cp.sum(e)``
-     - ``tc.multiply(a, b)`` (``a * b``), ``tc.square(e)`` (``e * e``), ``a @ b``, ``tc.sum(e)``
+     - ``tc.multiply(a, b)`` (``a * b``), ``tc.square(e)``, ``a @ b``, ``tc.sum(e)``
    * - ``cp.hstack``, ``cp.vstack``
      - ``tc.hstack``, ``tc.vstack`` (as numpy: ``tc.hstack`` of vectors is a longer vector)
    * - ``cp.exp``, ``cp.log``, ``cp.sqrt``, ...
@@ -302,7 +306,7 @@ In pyTensCalc the 1-norm becomes the sum of slack variables :math:`v` with :math
 
    A = tc.variable("A", m, n)
    b = tc.variable("b", m)
-   gamma = tc.variable("gamma")
+   gamma = tc.variable("gamma", nonneg=True)
    x = tc.variable("x", n)
    v = tc.variable("v", n)  # slack variables of the 1-norm
    J = tc.sum_squares(A @ x - b) + gamma * tc.sum(v)
@@ -320,9 +324,9 @@ In pyTensCalc the 1-norm becomes the sum of slack variables :math:`v` with :math
    solver = Lasso()
    solver.set(A=A0, b=b0, gamma=np.array(2.0), x=np.zeros(n), v=np.ones(n))
    result = solver.solve()
-   print(result.status)  # 0
+   print(result.success)  # True
    print(round(float(solver.get_outputs()["J"]), 4))  # 22.0343
 
 The cost agrees with CVXPY's to the solvers' tolerances: pyTensCalc stops when its duality gap is
-below ``desired_duality_gap`` (default ``1e-5``), so its cost may exceed the optimum by about as
-much; tighten that option, and ``grad_tolerance`` and ``equal_tolerance``, for more digits.
+below ``gap_tolerance`` (default ``1e-5``), so its cost may exceed the optimum by about as
+much; tighten that option, and ``gradient_tolerance`` and ``equalities_tolerance``, for more digits.

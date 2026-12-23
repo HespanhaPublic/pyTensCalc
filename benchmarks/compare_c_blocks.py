@@ -34,7 +34,7 @@ import bench_pytenscalc as bench
 
 from pytenscalc.codegen.backends.c import c_backend, c_blocks
 
-optimize_module = importlib.import_module("pytenscalc.solvers.optimize")
+optimize_module = importlib.import_module("pytenscalc.solvers.optimize_solver")
 
 # the variants compared: (name, backend, compiler flags or None for the default)
 VARIANTS = (("c", "c", None), ("c-blocks", "c-blocks", None), ("c-blocks -O2", "c-blocks", "-O2"))
@@ -145,7 +145,7 @@ def main(output: Path, names: list[str]) -> None:
             solver.set(**problem.data)
             result = solver.solve(mu0=problem.mu0, max_iter=problem.max_iter)
             info["newton_steps"] = result.iterations
-            info["status"] = int(result.status)
+            info["reason"] = int(result.reason)
             info["cost"] = float(solver.get_outputs()["J"])
             solvers[variant] = solver
             row[variant] = info
@@ -177,7 +177,7 @@ def main(output: Path, names: list[str]) -> None:
                 f"state {info['state_bytes'] / 1e6:6.2f} MB, "
                 f"solve {1000 * info['solve_median']:8.3f} ms ({1000 * info['solve_min']:8.3f}), "
                 f"per step {1000 * info['step_median']:8.4f} ms, "
-                f"{info['newton_steps']:3d} steps, status {info['status']}, "
+                f"{info['newton_steps']:3d} steps, exit reason {info['reason']}, "
                 f"cost {info['cost']:.10g}",
                 flush=True,
             )

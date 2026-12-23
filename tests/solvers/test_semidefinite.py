@@ -9,6 +9,7 @@ import shutil
 import numpy as np
 import pytest
 import scipy.linalg
+import scipy.optimize
 
 import pytenscalc as tc
 from pytenscalc.codegen.backends.python import VALUE_FORMATS
@@ -68,7 +69,7 @@ def _largest_eigenvalue(backend: str, tmp_path) -> object:
 def test_largest_eigenvalue(backend, tmp_path):
     solver = _largest_eigenvalue(backend, tmp_path)
     result = solver.solve(max_iter=50)
-    assert result.status == tc.Status.SUCCESS
+    assert result.success
     assert result.iterations <= 15
     outputs = solver.get_outputs()
     values, vectors = np.linalg.eigh(A0)
@@ -86,7 +87,7 @@ def test_largest_eigenvalue_loops_agree(tmp_path):
     in_c = solver.solve(max_iter=50, loop="c")
     t_c = solver.get_outputs()["t"]
     in_python = solver.solve(max_iter=50, loop="python")
-    assert in_python.status == in_c.status == tc.Status.SUCCESS
+    assert in_python.success and in_c.success
     assert in_python.iterations == in_c.iterations
     np.testing.assert_allclose(solver.get_outputs()["t"], t_c, rtol=1e-12)
 
@@ -102,7 +103,7 @@ def test_eigenvalue_with_scalar_constraints(backend, tmp_path):
     )  # fmt: skip
     solver.set(A=A0, B=B0, t=np.abs(A0).sum() + np.abs(B0).sum() + 1, s=1.0)
     result = solver.solve(max_iter=50)
-    assert result.status == tc.Status.SUCCESS
+    assert result.success
     outputs = solver.get_outputs()
     np.testing.assert_allclose(outputs["s"], 0.5, atol=1e-8)
     np.testing.assert_allclose(outputs["t"], np.linalg.eigvalsh(A0 + 0.5 * B0)[-1], atol=1e-5)
@@ -118,7 +119,7 @@ def test_lyapunov_inequality(backend, tmp_path):
     Ah = tc.variable("Ah", k, k)
     P = tc.variable("P", k, k)
     solver = _solver(
-        backend, tmp_path, "sdp_lyap", objective=tc.trace(P) + tc.norm2(P - P.T), variables=[P],
+        backend, tmp_path, "sdp_lyap", objective=tc.trace(P) + tc.sum_squares(P - P.T), variables=[P],
         constraints=[tc.matrix_le(Ah.T @ P + P @ Ah + tc.eye(k, k), tc.zeros(k, k)),
                      tc.trace(P) <= 1e3],
         parameters=[Ah], outputs={"P": P},
@@ -126,23 +127,19 @@ def test_lyapunov_inequality(backend, tmp_path):
     expected = scipy.linalg.solve_continuous_lyapunov(Ah0.T, -np.eye(k))
     solver.set(Ah=Ah0, P=2 * expected)  # A'P + PA + I = -I there
     result = solver.solve(max_iter=50)
-    assert result.status == tc.Status.SUCCESS
+    assert result.success
     np.testing.assert_allclose(solver.get_outputs()["P"], expected, atol=1e-5)
 
 
 def test_infeasible_start():
     solver = _largest_eigenvalue("python", None)
     solver.set_t(np.linalg.eigvalsh(A0)[-1] - 0.1)
-    assert solver.solve(max_iter=50).status == tc.Status.VIOLATED_CONSTRAINTS
+    assert solver.solve(max_iter=50).reason == tc.ExitReason.VIOLATED_INEQUALITIES
 
 
 def test_matrix_inequality_errors():
     eig = {"objective": t, "variables": [t], "constraints": [tc.matrix_ge(t * tc.eye(K, K), A)]}
     eig["parameters"] = [A]
-    with pytest.raises(NotImplementedError, match="skip_affine=True"):
-        tc.optimize(**eig, options=tc.OptimizeOptions(skip_affine=False), cache=False)
-    with pytest.raises(NotImplementedError, match="coupled_alphas=True"):
-        tc.optimize(**eig, options=tc.OptimizeOptions(coupled_alphas=False), cache=False)
     with pytest.raises(ValueError, match="square matrix"):
         tc.optimize(
             objective=t, variables=[t], constraints=[tc.matrix_ge(t * tc.ones(K, 2), A[:, :2])],
@@ -150,8 +147,244 @@ def test_matrix_inequality_errors():
         )  # fmt: skip
     x = tc.variable("x", 2)
     y = tc.variable("y", 2)
-    with pytest.raises(NotImplementedError, match="minmax does not accept matrix inequalities"):
-        tc.minmax(
-            objective=tc.norm2(x) - tc.norm2(y), min_variables=[x], max_variables=[y],
-            min_constraints=[tc.matrix_ge(tc.diag(x), tc.zeros(2, 2))], cache=False,
+    game = {
+        "objective": tc.sum_squares(x) - tc.sum_squares(y),
+        "min_variables": [x],
+        "max_variables": [y],
+    }
+    with pytest.raises(ValueError, match="minimizer's matrix inequality constraints cannot"):
+        tc.minmax(**game, min_constraints=[tc.matrix_ge(tc.diag(x + y), tc.zeros(2, 2))])
+
+
+# min_x max_D |x - c|^2 + x'Dx - EPS/2 |D|_F^2 subject to x x' < R^2 I (the minimizer's) and
+# -RHO I < D < RHO I (the maximizer's): for a given x, the best D is t x x'/|x|^2 with
+# t = min(|x|^2/EPS, RHO), and the best x is a multiple of c
+N_GAME = 3
+C_GAME = np.array([2.0, 1.0, -1.0])
+R_GAME, EPS_GAME, RHO_GAME = 1.0, 0.5, 0.5
+
+
+def _robust_saddle() -> tuple[np.ndarray, np.ndarray]:
+    """The saddle point (x, D) of the game above, from a scalar minimization."""
+    norm_c = np.linalg.norm(C_GAME)
+
+    def value(alpha: float) -> float:
+        t_best = min(alpha**2 / EPS_GAME, RHO_GAME)
+        return (alpha - norm_c) ** 2 + t_best * alpha**2 - EPS_GAME * t_best**2 / 2
+
+    alpha = scipy.optimize.minimize_scalar(
+        value, bounds=(0, R_GAME), method="bounded", options={"xatol": 1e-12}
+    ).x
+    x_best = alpha * C_GAME / norm_c
+    t_best = min(alpha**2 / EPS_GAME, RHO_GAME)
+    return x_best, t_best * np.outer(x_best, x_best) / alpha**2
+
+
+def _robust_game(
+    backend: str, tmp_path, scalar: bool, affine_step: bool, coupled: bool = True
+) -> object:
+    """The min-max above, with inactive scalar inequalities for each player when ``scalar``."""
+    n = N_GAME
+    x = tc.variable("x", n)
+    D = tc.variable("D", n, n)
+    c = tc.variable("c", n)
+    xx = tc.reshape(x, (n, 1)) @ tc.reshape(x, (1, n))
+    objective = tc.sum_squares(x - c) + tc.sum(x * (D @ x)) - EPS_GAME / 2 * tc.sum_squares(D)
+    min_constraints = [tc.matrix_ge(tc.eye(n, n), xx / R_GAME**2)]
+    max_constraints = [
+        tc.matrix_le(D, RHO_GAME * tc.eye(n, n)),
+        tc.matrix_ge(D, -RHO_GAME * tc.eye(n, n)),
+    ]
+    if scalar:
+        min_constraints.append(x >= -10)
+        max_constraints.append(tc.sum_squares(D) <= 100)
+    name = f"sdp_game_{int(scalar)}{int(affine_step)}"
+    solver_class = tc.minmax(
+        objective, [x], [D], min_constraints, max_constraints, parameters=[c],
+        outputs={"x": x, "D": D, "Lambda_x": tc.variable("minimizerLambda1_", n, n),
+                 "Lambda_D": tc.variable("maximizerLambda1_", n, n)},
+        options=tc.MinmaxOptions(
+            verbose_level=0, affine_step=affine_step, same_step=coupled
+        ),
+        backend=backend, classname=name, folder=tmp_path if backend.startswith("c") else None,
+    )  # fmt: skip
+    solver = solver_class()
+    solver.set(c=C_GAME, x=np.zeros(n), D=np.zeros((n, n)))
+    return solver
+
+
+@pytest.mark.parametrize("affine_step", [False, True])
+@pytest.mark.parametrize("scalar", [False, True])
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_minmax_matrix_inequalities(backend, scalar, affine_step, tmp_path):
+    if backend == "jax" and affine_step:
+        pytest.skip("the JAX loop has no affine step")
+    solver = _robust_game(backend, tmp_path, scalar, affine_step)
+    result = solver.solve(max_iter=50)
+    assert result.success
+    assert result.iterations == ((8 if scalar else 7) if affine_step else 14)
+    outputs = solver.get_outputs()
+    x_best, D_best = _robust_saddle()
+    np.testing.assert_allclose(outputs["x"], x_best, atol=1e-5)
+    np.testing.assert_allclose(outputs["D"], D_best, atol=1e-5)
+    # complementarity: each dual matrix vanishes on the range of its matrix
+    x_value = outputs["x"]
+    eye = np.eye(N_GAME)
+    np.testing.assert_allclose(
+        outputs["Lambda_x"] @ (eye - np.outer(x_value, x_value) / R_GAME**2), 0, atol=1e-4
+    )
+    np.testing.assert_allclose(outputs["Lambda_D"] @ (RHO_GAME * eye - outputs["D"]), 0, atol=1e-4)
+
+
+@NEEDS_CC
+@pytest.mark.parametrize("affine_step", [False, True])
+def test_minmax_matrix_inequalities_loops_agree(affine_step, tmp_path):
+    solver = _robust_game("c", tmp_path, True, affine_step)
+    in_c = solver.solve(max_iter=50, loop="c")
+    x_c = solver.get_outputs()["x"]
+    solver.set(x=np.zeros(N_GAME), D=np.zeros((N_GAME, N_GAME)))
+    in_python = solver.solve(max_iter=50, loop="python")
+    assert in_python.success and in_c.success
+    assert in_python.iterations == in_c.iterations
+    np.testing.assert_allclose(solver.get_outputs()["x"], x_c, rtol=1e-10)
+
+
+# a game in which player 1 minimizes |x - a|^2 + x'y and player 2 minimizes |y - b|^2 - x'y (not
+# zero-sum), each in a ball written as a matrix inequality (x x' < I, y y' < I): the equilibrium is
+# the fixed point of the best responses x = proj(a - y/2), y = proj(b + x/2), a contraction
+A_GAME = np.array([2.0, 0.0, 1.0])
+B_GAME = np.array([0.0, -2.0, 1.0])
+
+
+def _ball_equilibrium() -> tuple[np.ndarray, np.ndarray]:
+    """The equilibrium of the game above, by iterating the best responses."""
+
+    def project(v: np.ndarray) -> np.ndarray:
+        return v / max(1.0, np.linalg.norm(v))
+
+    x_best = y_best = np.zeros(N_GAME)
+    for _ in range(100):
+        x_best = project(A_GAME - y_best / 2)
+        y_best = project(B_GAME + x_best / 2)
+    return x_best, y_best
+
+
+def _ball_game(
+    backend: str, tmp_path, variant: str, affine_step: bool, coupled: bool = True
+) -> object:
+    """The game above; ``variant`` ``"latent"`` writes player 2's ``y`` in the costs and in its
+    constraint as a latent variable ``w = y``, ``"scalar"`` adds inactive scalar inequalities, and
+    ``"ldl"`` factors the normal equations (``factorization``)."""
+    n = N_GAME
+    x = tc.variable("x", n)
+    y = tc.variable("y", n)
+    w = tc.variable("w", n)
+    a = tc.variable("a", n)
+    b = tc.variable("b", n)
+    other = w if variant == "latent" else y
+
+    def outer(v: tc.Expression) -> tc.Expression:
+        return tc.reshape(v, (n, 1)) @ tc.reshape(v, (1, n))
+
+    constraints1 = [tc.matrix_ge(tc.eye(n, n), outer(x))]
+    constraints2 = [tc.matrix_ge(tc.eye(n, n), outer(other))]
+    if variant == "scalar":
+        constraints1.append(x >= -10)
+        constraints2.append(y <= 10)
+    latent = (
+        {"latent_variables": [w], "latent_constraints": [w == y]} if variant == "latent" else {}
+    )
+    # a gap of 1e-7: with the affine step, the iterates are off the central path, and the rank-one
+    # dual matrices then give errors of the order of the square root of the gap
+    options = tc.EquilibriumOptions(
+        verbose_level=0, affine_step=affine_step, factorization="normal_equations" if variant == "ldl" else "lu",
+        gap_tolerance=1e-7, same_step=coupled,
+    )  # fmt: skip
+    solver_class = tc.equilibrium(
+        tc.sum_squares(x - a) + tc.sum(x * other), tc.sum_squares(y - b) - tc.sum(x * other), [x], [y],
+        constraints1, constraints2, parameters=[a, b],
+        outputs={"x": x, "y": y, "Lambda1": tc.variable("P1Lambda1_", n, n),
+                 "Lambda2": tc.variable("P2Lambda1_", n, n)},
+        options=options, backend=backend, classname=f"sdp_nash_{variant}{int(affine_step)}",
+        folder=tmp_path if backend.startswith("c") else None, **latent,
+    )  # fmt: skip
+    solver = solver_class()
+    solver.set(a=A_GAME, b=B_GAME, x=np.zeros(n), y=np.zeros(n))
+    if variant == "latent":
+        solver.set_w(np.zeros(n))
+    return solver
+
+
+@pytest.mark.parametrize("affine_step", [False, True])
+@pytest.mark.parametrize("variant", ["plain", "latent", "scalar", "ldl"])
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_equilibrium_matrix_inequalities(backend, variant, affine_step, tmp_path):
+    if backend == "jax" and affine_step:
+        pytest.skip("the JAX loop has no affine step")
+    solver = _ball_game(backend, tmp_path, variant, affine_step)
+    result = solver.solve(max_iter=50)
+    assert result.success
+    assert result.iterations == (9 if affine_step else (17 if variant == "scalar" else 18))
+    outputs = solver.get_outputs()
+    x_best, y_best = _ball_equilibrium()
+    np.testing.assert_allclose(outputs["x"], x_best, atol=1e-5)
+    np.testing.assert_allclose(outputs["y"], y_best, atol=1e-5)
+    # player 1's stationarity: 2 (x - a) + y + 2 Lambda1 x = 0, as player 2's
+    x_value, y_value = outputs["x"], outputs["y"]
+    np.testing.assert_allclose(
+        2 * (x_value - A_GAME) + y_value + 2 * outputs["Lambda1"] @ x_value, 0, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        2 * (y_value - B_GAME) - x_value + 2 * outputs["Lambda2"] @ y_value, 0, atol=1e-5
+    )
+
+
+@NEEDS_CC
+@pytest.mark.parametrize("affine_step", [False, True])
+def test_equilibrium_matrix_inequalities_loops_agree(affine_step, tmp_path):
+    solver = _ball_game("c", tmp_path, "latent", affine_step)
+    in_c = solver.solve(max_iter=50, loop="c")
+    x_c = solver.get_outputs()["x"]
+    solver.set(x=np.zeros(N_GAME), y=np.zeros(N_GAME), w=np.zeros(N_GAME))
+    in_python = solver.solve(max_iter=50, loop="python")
+    assert in_python.success and in_c.success
+    assert in_python.iterations == in_c.iterations
+    np.testing.assert_allclose(solver.get_outputs()["x"], x_c, rtol=1e-10)
+
+
+def test_equilibrium_matrix_inequality_errors():
+    x = tc.variable("x", 2)
+    y = tc.variable("y", 2)
+    w = tc.variable("w", 2)
+    game = {"objective1": tc.sum_squares(x - y), "objective2": tc.sum_squares(y), "variables1": [x],
+            "variables2": [y]}  # fmt: skip
+    with pytest.raises(ValueError, match="latent constraints cannot be inequalities"):
+        tc.equilibrium(
+            **game, latent_variables=[w],
+            latent_constraints=[w == x, tc.matrix_ge(tc.diag(w), tc.zeros(2, 2))], cache=False,
         )  # fmt: skip
+
+
+@NEEDS_CC
+@pytest.mark.parametrize("affine_step", [False, True])
+def test_games_uncoupled_alphas(affine_step, tmp_path):
+    """With same_step=False, the dual matrices of a min-max and of an equilibrium take a
+    step of their own; the solutions are the same, and the C and Python loops agree."""
+    x_best, D_best = _robust_saddle()
+    solver = _robust_game("c", tmp_path, True, affine_step, coupled=False)
+    in_c = solver.solve(max_iter=50, loop="c")
+    np.testing.assert_allclose(solver.get_outputs()["D"], D_best, atol=1e-5)
+    solver.set(x=np.zeros(N_GAME), D=np.zeros((N_GAME, N_GAME)))
+    in_python = solver.solve(max_iter=50, loop="python")
+    assert in_python.success and in_c.success
+    assert in_python.iterations == in_c.iterations
+    np.testing.assert_allclose(solver.get_outputs()["x"], x_best, atol=1e-5)
+    x_best, y_best = _ball_equilibrium()
+    solver = _ball_game("c", tmp_path, "plain", affine_step, coupled=False)
+    in_c = solver.solve(max_iter=50, loop="c")
+    np.testing.assert_allclose(solver.get_outputs()["y"], y_best, atol=1e-5)
+    solver.set(x=np.zeros(N_GAME), y=np.zeros(N_GAME))
+    in_python = solver.solve(max_iter=50, loop="python")
+    assert in_python.success and in_c.success
+    assert in_python.iterations == in_c.iterations
+    np.testing.assert_allclose(solver.get_outputs()["x"], x_best, atol=1e-5)

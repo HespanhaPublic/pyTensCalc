@@ -12,7 +12,7 @@ standard normal distributions and the labels ``y_i`` as the signs of standard no
 ``lambda = 1``, and starts from ``beta = 0``, ``b = 0``, ``zeta = 2``.
 
 The solver options are the MATLAB script's: no multiple of the identity added to the Hessian.
-As the script, the solver takes an affine step (``skip_affine=False``).
+As the script, the solver takes an affine step (``affine_step=True``).
 
 Run from the repository root with (``N`` defaults to 100)::
 
@@ -32,9 +32,9 @@ import pytenscalc as tc
 FEATURES = 20  # K
 LAMBDA = 1.0
 OPTIONS = tc.OptimizeOptions(
-    skip_affine=False,
-    add_eye_to_hessian=False,
-    adjust_add_eye_to_hessian=False,
+    affine_step=True,
+    weight_correction=False,  # as TensCalc
+    regularization="none",
     verbose_level=0,
 )
 
@@ -63,13 +63,13 @@ def build(
     # parameters
     y = tc.variable("y", N)
     X = tc.variable("X", N, K)
-    lambda_ = tc.variable("lambda")
+    lambda_ = tc.variable("lambda", nonneg=True)
     # optimization variables
     beta = tc.variable("beta", K)
     b = tc.variable("b")
     zeta = tc.variable("zeta", N)
     # criteria
-    J = tc.sum(zeta) / N + lambda_ * tc.norm2(beta)
+    J = tc.sum(zeta) / N + lambda_ * tc.sum_squares(beta)
     # constraints
     constraints = [y * (X @ beta + b) >= 1 - zeta, zeta >= 0]
     return tc.optimize(

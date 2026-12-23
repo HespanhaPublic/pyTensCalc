@@ -76,10 +76,10 @@ with tempfile.TemporaryDirectory() as folder:
     outputs = solver.get_outputs()
     u1, d1, j1 = outputs["u"], outputs["d"], outputs["J1"]
     print(
-        f"j1 = {j1:.4f} (status {int(result.status)}, {result.iterations} iterations, "
+        f"j1 = {j1:.4f} ({result.reason.name}, {result.iterations} iterations, "
         f"{1e6 * result.time:.0f} us)"
     )
-    assert result.status == tc.Status.SUCCESS
+    assert result.success
 
     # verification with a linear program: min_u max_j (A1' u)_j over the simplex
     linear_program = scipy.optimize.linprog(
@@ -105,7 +105,7 @@ with tempfile.TemporaryDirectory() as folder:
     u = tc.variable("u", N)  # policy for P1
     d = tc.variable("d", N)  # policy for P2
 
-    Ju = tc.norm2(u + d - 2) - 10 * tc.norm2(d)
+    Ju = tc.sum_squares(u + d - 2) - 10 * tc.sum_squares(d)
 
     print(f"({N},{N}) quadratic saddle-point")
     QuadraticSaddle = tc.equilibrium(
@@ -127,10 +127,10 @@ with tempfile.TemporaryDirectory() as folder:
     outputs = solver.get_outputs()
     u1, d1, ju = outputs["u"], outputs["d"], outputs["Ju"]
     print(
-        f"ju = {ju:.4f} (status {int(result.status)}, {result.iterations} iterations, "
+        f"ju = {ju:.4f} ({result.reason.name}, {result.iterations} iterations, "
         f"{1e6 * result.time:.0f} us)"
     )
-    assert result.status == tc.Status.SUCCESS
+    assert result.success
     # closed form: u = 1, d = -1/9, Ju = 200 * 10/9
     print(
         f"  max |u - 1| = {np.max(np.abs(u1 - 1)):.1e}, max |d + 1/9| = "
@@ -146,8 +146,8 @@ with tempfile.TemporaryDirectory() as folder:
     d = tc.variable("d", N)  # policy for P2
     x = tc.variable("x", N)  # latent variables (constrained to be u + d)
 
-    Ju = tc.norm2(x - 2) - 10 * tc.norm2(d)
-    Jd = tc.norm2(x - 2) - 10 * tc.norm2(d)
+    Ju = tc.sum_squares(x - 2) - 10 * tc.sum_squares(d)
+    Jd = tc.sum_squares(x - 2) - 10 * tc.sum_squares(d)
 
     print(f"({N},{N}) quadratic saddle-point with state")
     QuadraticSaddleState = tc.equilibrium(
@@ -173,10 +173,10 @@ with tempfile.TemporaryDirectory() as folder:
     outputs = solver.get_outputs()
     u1, d1, x1, ju, jd = (outputs[name] for name in ("u", "d", "x", "Ju", "Jd"))
     print(
-        f"ju = {ju:.4f}, jd = {jd:.4f} (status {int(result.status)}, "
+        f"ju = {ju:.4f}, jd = {jd:.4f} ({result.reason.name}, "
         f"{result.iterations} iterations, {1e6 * result.time:.0f} us)"
     )
-    assert result.status == tc.Status.SUCCESS
+    assert result.success
     print(
         f"  max |u - 1| = {np.max(np.abs(u1 - 1)):.1e}, max |d + 1/9| = "
         f"{np.max(np.abs(d1 + 1 / 9)):.1e}, max |x - u - d| = {np.max(np.abs(x1 - u1 - d1)):.1e}"

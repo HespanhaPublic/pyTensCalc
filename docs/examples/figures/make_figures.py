@@ -1,6 +1,6 @@
-"""Regenerate the figures of the examples page (``docs/guide/examples.rst``).
+"""Regenerate the figures of the examples (``docs/examples/``).
 
-Each example runs with ``--plot`` into a temporary folder; the figures that the page shows are then
+Each example runs with ``--plot`` into a temporary folder; the figures that the pages show are then
 shrunk (to at most ``WIDTH`` pixels wide, with a palette of at most 256 colors) and saved in this
 folder as ``<example>_<figure>.png``. The plots of the scaling study are made by
 ``examples/tenscalc_paper/scaling.py OUTPUT_FOLDER`` (hours of solves); give that folder with
@@ -8,7 +8,7 @@ folder as ``<example>_<figure>.png``. The plots of the scaling study are made by
 
 Run from the repository root with (minutes; the examples build C solvers)::
 
-    uv run --group examples python docs/guide/figures/make_figures.py [--scaling FOLDER]
+    uv run --group examples python docs/examples/figures/make_figures.py [--scaling FOLDER]
         [--only EXAMPLE ...]
 """
 
@@ -25,15 +25,16 @@ from PIL import Image
 HERE = Path(__file__).resolve().parent
 WIDTH = 1000  # pixels: the width of the page's text, at twice the resolution of a screen
 
-# example: (script, its arguments, the figures the page shows)
+# example: (script, its arguments, the figures the pages show)
 EXAMPLES: dict[str, tuple[str, list[str], list[str]]] = {
     "sls": ("examples/sls.py", [], ["solutions"]),
     "l1l2estimationCS": ("examples/l1l2estimationCS.py", [], ["estimates"]),
     "mpc_dcmotor": ("examples/mpc_dcmotor.py", [], ["closed_loop"]),
-    "mpc_quadcopter": ("examples/mpc_quadcopter.py", [], ["closed_loop"]),
+    "mpc_quadcopter": ("examples/mpc_quadcopter.py", [], ["closed_loop_3d", "closed_loop"]),
     "mpc_unicycle": ("examples/mpc_unicycle.py", [], ["closed_loop"]),
-    "mpcmhe_dcmotor": ("examples/mpcmhe_dcmotor.py", ["--minmax"], ["closed_loop"]),
-    "mpcmhe_unicycle": ("examples/mpcmhe_unicycle.py", ["--minmax"], ["closed_loop"]),
+    "mpcmhe_dcmotor": ("examples/mpcmhe_dcmotor.py", [], ["closed_loop"]),
+    "mpcmhe_unicycle": ("examples/mpcmhe_unicycle.py", [], ["closed_loop"]),
+    "tutorialNN1": ("examples/csparse/tutorialNN1.py", [], ["costs", "test"]),
     "disturbance_attenuation": (
         "examples/disturbance_attenuation.py",
         ["gain"],
@@ -41,7 +42,7 @@ EXAMPLES: dict[str, tuple[str, list[str], list[str]]] = {
     ),
 }
 
-# the plots of examples/tenscalc_paper/scaling.py that the page shows
+# the plots of examples/tenscalc_paper/scaling.py that the pages show
 SCALING = ["scaling_lasso", "scaling_mpcmhe_arx"]
 
 

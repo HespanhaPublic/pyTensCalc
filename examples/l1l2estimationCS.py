@@ -52,8 +52,8 @@ arguments = parser.parse_args()
 plots = plotting.Plots("l1l2estimationCS", arguments.plot, arguments.show)
 
 N = 200
-SKIP_AFFINE = True  # the affine step does not seem to speed up the solver
-ADJUST_ADD_EYE_TO_HESSIAN = True  # may not be needed for a convex problem, but more robust
+AFFINE_STEP = False  # it does not seem to speed up the solver
+REGULARIZATION = "inertia_refinement"  # may not be needed for a convex problem, but more robust
 VERBOSE_LEVEL = 2  # <= 2 for speed tests
 WEIGHT2ACCELERATION = 10.0
 WEIGHT1ACCELERATION = 1.0
@@ -80,8 +80,8 @@ this_measurement[k_outlier] = np.round(10 * rng.randn(len(k_outlier)))
 this_dt1 = 1 / (t[1:] - t[:-1])  # shape: (N - 1,)
 
 options = tc.OptimizeOptions(
-    skip_affine=SKIP_AFFINE,
-    adjust_add_eye_to_hessian=ADJUST_ADD_EYE_TO_HESSIAN,
+    affine_step=AFFINE_STEP,
+    regularization=REGULARIZATION,
     verbose_level=VERBOSE_LEVEL,
 )
 
@@ -101,7 +101,7 @@ def solve_repeatedly(solver: OptimizerMixin, mu0: float, max_iter: int) -> tc.So
     result = results[-1]
     times = [each.time for each in results]
     print(
-        f"  {NUMBER_OF_SOLVES} solves: status={int(result.status)}, "
+        f"  {NUMBER_OF_SOLVES} solves: {result.reason.name}, "
         f"{result.iterations} iterations, times (us) = "
         + ", ".join(f"{1e6 * time:.1f}" for time in times)
     )
@@ -181,7 +181,9 @@ with tempfile.TemporaryDirectory() as folder:
 
     measurement = tc.variable("measurement", N)  # measurements
     dt1 = tc.variable("dt1", N - 1)  # 1/time differences
-    weight2acceleration = tc.variable("weight2acceleration")  # weight of the acceleration's l2 norm
+    weight2acceleration = tc.variable(
+        "weight2acceleration", nonneg=True
+    )  # weight of the acceleration's l2 norm
     position = tc.variable("position", N)  # positions (to be optimized)
 
     velocity = (position[1:] - position[:-1]) * dt1  # shape: (N - 1,)
@@ -189,7 +191,7 @@ with tempfile.TemporaryDirectory() as folder:
 
     noise2 = measurement - position  # l2 measurement noise
     acceleration2 = acceleration  # l2 acceleration
-    J = tc.norm2(noise2) + weight2acceleration * tc.norm2(acceleration2)
+    J = tc.sum_squares(noise2) + weight2acceleration * tc.sum_squares(acceleration2)
 
     print("l2 estimation")
     MinL2 = tc.optimize(
@@ -214,7 +216,7 @@ with tempfile.TemporaryDirectory() as folder:
     J_star = outputs["J"]
     position_l2_star = outputs["position"]
     print(f"  J* = {J_star:.6g}")
-    assert result.status == tc.Status.SUCCESS
+    assert result.success
 
     # check: the l2 estimate solves the normal equations (I + w2 D'D) position = measurement
     first = np.diff(np.eye(N), axis=0) * this_dt1[:, None]  # velocity = first @ position
@@ -234,8 +236,10 @@ with tempfile.TemporaryDirectory() as folder:
     # L1-L2 optimization
     # -----------------------------------------------------------------------------------------
 
-    weight1acceleration = tc.variable("weight1acceleration")  # weight of the acceleration's l1 norm
-    weight1noise = tc.variable("weight1noise")  # weight of the noise's l1 norm
+    weight1acceleration = tc.variable(
+        "weight1acceleration", nonneg=True
+    )  # weight of the acceleration's l1 norm
+    weight1noise = tc.variable("weight1noise", nonneg=True)  # weight of the noise's l1 norm
     noise1 = tc.variable("noise1", N)  # l1 measurement noise (to be optimized)
     acceleration1 = tc.variable("acceleration1", N - 2)  # l1 acceleration (to be optimized)
     noise1abs = tc.variable("noise1abs", N)  # absolute values of noise1 (to be optimized)
@@ -244,8 +248,8 @@ with tempfile.TemporaryDirectory() as folder:
     noise2 = measurement - position - noise1  # l2 measurement noise
     acceleration2 = acceleration - acceleration1  # l2 acceleration
     J = (
-        tc.norm2(noise2)
-        + weight2acceleration * tc.norm2(acceleration2)
+        tc.sum_squares(noise2)
+        + weight2acceleration * tc.sum_squares(acceleration2)
         + weight1noise * tc.sum(noise1abs)
         + weight1acceleration * tc.sum(acceleration1abs)
     )
@@ -276,10 +280,10 @@ with tempfile.TemporaryDirectory() as folder:
             "acceleration1abs": acceleration1abs,
         },
         options=tc.OptimizeOptions(
-            skip_affine=SKIP_AFFINE,
-            adjust_add_eye_to_hessian=ADJUST_ADD_EYE_TO_HESSIAN,
+            affine_step=AFFINE_STEP,
+            regularization=REGULARIZATION,
             scale_cost=1,
-            desired_duality_gap=1e-3,
+            gap_tolerance=1e-3,
             verbose_level=VERBOSE_LEVEL,
         ),
         backend="c",
@@ -307,7 +311,7 @@ with tempfile.TemporaryDirectory() as folder:
     noise1_star = outputs["noise1"]
     acceleration1_star = outputs["acceleration1"]
     print(f"  J* = {J_star:.6g}")
-    assert result.status == tc.Status.SUCCESS
+    assert result.success
 
     # check: minimizing over the l1 variables leaves Huber functions of the position
     def huber(r: np.ndarray, w: float) -> np.ndarray:

@@ -82,6 +82,7 @@ def build_solver(
     horizon: int = T,
     classname: str = "tmp_mpc_dcmotor",
     verbose_level: int = 0,
+    regularization: str = "inertia_refinement",
 ) -> type:
     """Generate the MPC solver (``cmex2optimizeCS`` in the MATLAB example).
 
@@ -91,12 +92,14 @@ def build_solver(
         horizon (int): the horizon length in time steps (``T``).
         classname (str): the name of the solver class.
         verbose_level (int): the solver's verbose level.
+        regularization (str): how the multiples of the identity are adjusted (the MATLAB example's:
+            ``"curvature"``).
 
     Returns:
         type: the solver class.
     """
     T = horizon
-    Ts = tc.variable("Ts")  # sampling time
+    Ts = tc.variable("Ts", nonneg=True)  # sampling time
     x = tc.variable("x", NX, T)  # state: [x(1) x(2) ... x(T)]
     u = tc.variable("u", NU, T - 1)  # control: [u(1) ... u(T-1)] (zero-order hold)
     xinit = tc.variable("xinit", NX)  # initial state x(1)
@@ -121,7 +124,7 @@ def build_solver(
     ]
 
     ref = tc.variable("ref", T)  # reference angle
-    lambda_u = tc.variable("lambda_u")  # weight of the input
+    lambda_u = tc.variable("lambda_u", nonneg=True)  # weight of the input
     Jx2 = ts.integral((x[0, :] - ref) ** 2, Ts)  # integral of the angle error^2
     Ju2 = ts.integral(tc.sum(u**2, axis=0), Ts)  # integral of the control^2
     J = Jx2 + lambda_u * Ju2
@@ -150,8 +153,7 @@ def build_solver(
             "uWarm": u_warm,
         },
         options=tc.OptimizeOptions(
-            add_eye_to_hessian=True,
-            adjust_add_eye_to_hessian=True,
+            regularization=regularization,
             scale_inequalities=True,
             verbose_level=verbose_level,
         ),
@@ -241,7 +243,7 @@ def main(reference: Path | None, plots: plotting.Plots | None = None) -> None:
                 "J",
                 "Jx2",
                 "Ju2",
-                "status",
+                "reason",
                 "iterations",
                 "time",
             )
@@ -268,11 +270,11 @@ def main(reference: Path | None, plots: plotting.Plots | None = None) -> None:
             history["J"].append(outputs["J"])
             history["Jx2"].append(outputs["Jx2"])
             history["Ju2"].append(outputs["Ju2"])
-            history["status"].append(int(result.status))
+            history["reason"].append(int(result.reason))
             history["iterations"].append(result.iterations)
             history["time"].append(result.time)
-            if result.status != tc.Status.SUCCESS:
-                raise RuntimeError(f"step {step + 1}: the optimization failed ({result.status})")
+            if not result.success:
+                raise RuntimeError(f"step {step + 1}: the optimization failed ({result.message})")
             xinit = simulate(xinit, outputs["u"][0, 0])
             t += SAMPLING_TIME
             x_warm = outputs["xWarm"]

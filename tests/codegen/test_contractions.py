@@ -9,7 +9,7 @@ import pytest
 from helpers import random_values
 
 import pytenscalc as tc
-from pytenscalc.codegen import CSparse, compile_python
+from pytenscalc.codegen import Computation, compile_python
 from pytenscalc.codegen.backends.python import VALUE_FORMATS
 from pytenscalc.codegen.backends.python.contractions import rewrite_contractions
 
@@ -51,7 +51,7 @@ EXPRESSIONS = {
         w,
     ),
     # a matrix variable times a matrix: the merges and the splits of reshapes once looped forever
-    "matrix product": tc.hessian(tc.norm2(M @ Z - N), w),
+    "matrix product": tc.hessian(tc.sum_squares(M @ Z - N), w),
     # a Jacobian of a matrix contracted over part of the split dimension
     "jacobian": tc.gradient(tc.tprod(v, (-1,), Z**3, (-1, 1)), w),
     # divisions by scalars (mpc_unicycle's dynamics: v * (cos + cos) / 2) once kept 3-D tensors
@@ -62,7 +62,7 @@ EXPRESSIONS = {
 
 
 def _compile(expression: tc.Expression, value_format: str) -> object:
-    code = CSparse()
+    code = Computation()
     for variable in VARIABLES:
         code.declare_set(variable)
     code.declare_get([expression], "get_all")
@@ -88,7 +88,7 @@ PARTLY_REWRITTEN = {"matrix product"}
 @pytest.mark.parametrize("name", sorted(set(EXPRESSIONS) - PARTLY_REWRITTEN))
 def test_no_tensor_of_3_dimensions_is_contracted(name: str) -> None:
     """After the rewrite, no tprod reduces a tensor of more than 2 dimensions to a matrix."""
-    code = CSparse()
+    code = Computation()
     for variable in VARIABLES:
         code.declare_set(variable)
     code.declare_get([EXPRESSIONS[name]], "get_all")
@@ -103,8 +103,8 @@ def test_no_tensor_of_3_dimensions_is_contracted(name: str) -> None:
 
 
 def test_unchanged_without_such_contractions() -> None:
-    code = CSparse()
+    code = Computation()
     for variable in VARIABLES:
         code.declare_set(variable)
-    code.declare_get([tc.gradient(tc.norm2(w * w), w)], "get_all")
+    code.declare_get([tc.gradient(tc.sum_squares(w * w), w)], "get_all")
     assert rewrite_contractions(code) is code

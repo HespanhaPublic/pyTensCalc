@@ -23,11 +23,11 @@ POSITIVE = random_values(VARIABLES, seed=4, positive=True)
     "build",
     [
         lambda: A @ x,
-        lambda: tc.norm2(A @ x - y),
+        lambda: tc.sum_squares(A @ x - y),
         lambda: x * x,
         lambda: s * x,
         lambda: x @ S @ x,
-        lambda: tc.norm2(x, S),
+        lambda: tc.sum_squares(x, S),
         lambda: (A @ x) * y,
         lambda: x[1:] * x[:2],
         lambda: x[[0, 0, 2]] * x[1],
@@ -44,8 +44,8 @@ POSITIVE = random_values(VARIABLES, seed=4, positive=True)
         lambda: tc.exp(x) + tc.sin(x) * tc.cos(x),
         lambda: tc.atan(x) + tc.tan(x / 4),
         lambda: tc.componentwise(x, "ddatan"),
-        lambda: tc.sqr(x) + tc.cube(x),
-        lambda: tc.srelu(x) + tc.sheaviside(x),
+        lambda: tc.square(x) + tc.cube(x),
+        lambda: tc.softplus(x) + tc.sigmoid(x),
         lambda: tc.normpdf(x),
         lambda: x / (1 + x * x),
         lambda: s / (2 + x * x),
@@ -76,7 +76,7 @@ def test_gradient_positive(build) -> None:
 
 
 def test_gradient_matrix_variable() -> None:
-    check_gradient(tc.norm2(A @ x - y), A, VALUES)
+    check_gradient(tc.sum_squares(A @ x - y), A, VALUES)
     check_gradient(A.T @ y, A, VALUES)
     check_gradient(tc.tprod(T, (1, -1, -2), A, (-2, -1)), T, VALUES)
 
@@ -92,7 +92,7 @@ SPD = S @ S.T + 3 * tc.eye(3)
         lambda F: tc.det(F),
         lambda F: tc.traceinv(F),
         lambda F: tc.inv(F),
-        lambda F: tc.mldivide(F, x),
+        lambda F: tc.solve(F, x),
     ],
 )
 def test_gradient_linear_algebra(factorize, build) -> None:
@@ -111,7 +111,7 @@ NONSYMMETRIC = SPD + 0.5 * S
         lambda F: tc.det(F),
         lambda F: tc.traceinv(F),
         lambda F: tc.inv(F),
-        lambda F: tc.mldivide(F, x),
+        lambda F: tc.solve(F, x),
     ],
 )
 def test_gradient_lower_triangle_factorizations(factorize, build) -> None:
@@ -120,8 +120,8 @@ def test_gradient_lower_triangle_factorizations(factorize, build) -> None:
 
 def test_gradient_mldivide_matrix_rhs() -> None:
     M = SPD + tc.tprod(x, (1,), x, (2,))
-    check_gradient(tc.mldivide(tc.lu(M), tc.tprod(x, (1,), x, (2,))), x, VALUES, tolerance=1e-5)
-    check_gradient(tc.mldivide(M, x), x, VALUES, tolerance=1e-5)
+    check_gradient(tc.solve(tc.lu(M), tc.tprod(x, (1,), x, (2,))), x, VALUES, tolerance=1e-5)
+    check_gradient(tc.solve(M, x), x, VALUES, tolerance=1e-5)
 
 
 def test_gradient_of_other_variable_is_zero() -> None:
@@ -130,12 +130,12 @@ def test_gradient_of_other_variable_is_zero() -> None:
 
 
 def test_gradient_cache() -> None:
-    f = tc.norm2(A @ x - y)
+    f = tc.sum_squares(A @ x - y)
     assert tc.gradient(f, x) is tc.gradient(f, x)
 
 
 def test_hessian_shapes() -> None:
-    f = tc.norm2(A @ x - y)
+    f = tc.sum_squares(A @ x - y)
     assert tc.hessian(f, x).shape == (3, 3)
     assert tc.hessian(f, x, A).shape == (3, 4, 3)
     np.testing.assert_allclose(
@@ -151,7 +151,7 @@ def test_not_differentiable() -> None:
 
 
 def test_substitute() -> None:
-    f = tc.norm2(A @ x - y)
+    f = tc.sum_squares(A @ x - y)
     z = tc.variable("z", 3)
     g = tc.substitute(f, x, z * 2)
     values = {**VALUES, "z": VALUES["x"] / 2}
@@ -186,5 +186,5 @@ def test_gradient_with_sparse_constant() -> None:
     import scipy.sparse
 
     P = tc.constant(scipy.sparse.csr_array([[1.0, 0.0, 2.0], [0.0, 0.0, 3.0], [4.0, 0.0, 0.0]]))
-    check_gradient(tc.norm2(P @ (x * x) - y[:3]), x, VALUES)
+    check_gradient(tc.sum_squares(P @ (x * x) - y[:3]), x, VALUES)
     check_gradient(P * S, S, VALUES)

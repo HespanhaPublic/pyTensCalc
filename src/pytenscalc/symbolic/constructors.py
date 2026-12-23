@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import numbers
-import warnings
 from collections.abc import Sequence
 from typing import Any
 
@@ -12,10 +11,10 @@ import numpy as np
 from .node import Expression, _as_shape, is_sparse
 
 
-def variable(name: str, *shape: Any) -> Expression:
+def variable(name: str, *shape: Any, nonneg: bool = False) -> Expression:
     """Symbolic variable (TensCalc's ``Tvariable``).
 
-    Two variables with the same name and shape are the same variable. A structured matrix
+    Two variables with the same name, shape and ``nonneg`` are the same variable. A structured matrix
     (symmetric, diagonal, Toeplitz, ...) is built from a variable of its free entries by
     :func:`~pytenscalc.symbolic.structured.structured` and its wrappers.
 
@@ -23,6 +22,10 @@ def variable(name: str, *shape: Any) -> Expression:
         name (str): a valid Python identifier.
         *shape (Any): its shape, as ``variable("x", 3, 4)`` or ``variable("x", (3, 4))``; none
             for a scalar.
+        nonneg (bool): declare that every entry is nonnegative. It is for the parameters of a
+            solver, such as the weights of a cost, whose sign can prove an optimization convex
+            (option ``convexity``); the solver's ``set_<name>`` then refuses negative values. A
+            variable to optimize takes a constraint ``x >= 0`` instead.
 
     Returns:
         Expression: the variable.
@@ -32,7 +35,7 @@ def variable(name: str, *shape: Any) -> Expression:
     """
     if not isinstance(name, str) or not name.isidentifier():
         raise ValueError(f"variable name must be a valid identifier (not {name!r})")
-    return Expression("variable", _as_shape(shape), name)
+    return Expression("variable", _as_shape(shape), (name, None, True) if nonneg else name)
 
 
 def zeros(*shape: Any) -> Expression:
@@ -86,30 +89,19 @@ def eye(*shape: Any) -> Expression:
 
 
 class ConstantZerosWarning(UserWarning):
-    """A constant tensor has some entries equal to 0 (see :func:`constant`)."""
-
-
-def _warn_zeros(shape: tuple[int, ...], zeros: int, stacklevel: int = 3) -> None:
-    """Warn that a constant of ``shape`` has ``zeros`` entries equal to 0, at the caller's
-    ``stacklevel``."""
-    size = int(np.prod(shape, dtype=int))
-    warnings.warn(
-        f"constant of shape {shape} has {zeros} of its {size} entries equal to 0: the block "
-        "code generation treats a constant as dense, so its zeros are not structural and the "
-        "pivoting of ldl and lu does not see them; pass it as a parameter if that matters",
-        ConstantZerosWarning,
-        stacklevel=stacklevel,
-    )
+    """A constant with zeros that the block code generation takes as one dense block reaches a
+    factorization, whose pivoting then does not see those zeros (see :func:`constant`)."""
 
 
 def constant(value: Any, shape: Sequence[int] | None = None) -> Expression:
     """Constant tensor (TensCalc's ``Tconstant``).
 
     Constants with all entries 0 or 1, and identity matrices, become :func:`zeros`, :func:`ones` and
-    :func:`eye`, which simplify further operations. Other constants with some entries equal to 0
-    give a :class:`ConstantZerosWarning`: the block code generation treats a constant as one dense
-    block, so its zeros are values, not structural zeros, and the factorizations' pivoting does not
-    see them. As in TensCalc, a constant keeps the storage it
+    :func:`eye`, which simplify further operations. The block code generation (``c-blocks``) takes
+    the nonzeros of a constant as its pattern when they form few blocks, else the constant as one
+    dense block; a constant of that kind with zeros that reaches a factorization gives a
+    :class:`ConstantZerosWarning` there, since the factorization's pivoting does not see those
+    zeros. As in TensCalc, a constant keeps the storage it
     is given: a 2-D SciPy sparse matrix or array stays sparse (its value is a canonical
     ``scipy.sparse.csr_array``), which the ``python-scipy`` backend keeps sparse; other backends
     see its dense value (:func:`constant_array`).
@@ -142,9 +134,6 @@ def constant(value: Any, shape: Sequence[int] | None = None) -> Expression:
         and np.array_equal(array, np.eye(array.shape[0]))
     ):
         return eye(array.shape)
-    zero_count = int(np.sum(array == 0))
-    if zero_count:
-        _warn_zeros(array.shape, zero_count)
     array = array.copy()
     array.flags.writeable = False
     return Expression("constant", array.shape, array)
@@ -170,8 +159,6 @@ def _sparse_constant(value: Any) -> Expression:
         and np.all(matrix.diagonal() == 1)
     ):
         return eye(shape)
-    if matrix.nnz < shape[0] * shape[1]:
-        _warn_zeros(shape, shape[0] * shape[1] - matrix.nnz, stacklevel=4)
     matrix.indices = matrix.indices.astype(np.int64)
     matrix.indptr = matrix.indptr.astype(np.int64)
     for array in (matrix.data, matrix.indices, matrix.indptr):

@@ -25,7 +25,7 @@ initial outputs, past disturbances and measurement noise of standard deviation 0
 from ``u = 0``, ``d = 0`` and the outputs that the model gives from the first ``n`` measurements.
 
 The solver options are the MATLAB script's: no multiple of the identity added to the Hessian.
-As the script, the solver takes an affine step (``skip_affine=False``) and factors the Newton
+As the script, the solver takes an affine step (``affine_step=True``) and factors the Newton
 matrix with LU. On ``c``, the LU's pivot order comes from a typical instance
 (:func:`typical_instance`, the default of :func:`build`): with its order fixed from random values,
 the default of :func:`tc.equilibrium` without a typical instance, the entries of its factors grow
@@ -34,7 +34,7 @@ The game is zero-sum, so :func:`tc.equilibrium` warns that :func:`tc.minmax` wou
 faster: :mod:`mpcmhe_arx_minmax` does, with the latent outputs among the maximizer's variables
 (time per Newton step on ``c``: 87, 270 and 992 us at ``N = 158``, 398 and 1000, against 140, 607
 and 2,041 for LU with a typical instance; 1,664 at ``N = 158`` for LDL on the normal equations,
-``use_ldl=True``).
+``factorization="normal_equations"``).
 
 Run from the repository root with (``N`` defaults to 100)::
 
@@ -65,9 +65,8 @@ N_MAX = 1.0
 NOISE_D = 0.01
 NOISE_N = 0.01
 OPTIONS = tc.EquilibriumOptions(
-    skip_affine=False,
-    add_eye_to_hessian=False,
-    adjust_add_eye_to_hessian=False,
+    affine_step=True,
+    regularization="none",
     verbose_level=0,
 )
 
@@ -99,7 +98,7 @@ def build(
         (T + L - n); outputs ``J``, ``u_future``, ``d``, ``noise``, ``y0`` and ``y1``.
     """
     n, T, L = ORDER, N, N
-    if typical is None and backend == "c" and not options.use_ldl:
+    if typical is None and backend == "c" and options.factorization == "lu":
         typical = typical_instance(N)
     # parameters
     tilde_y = tc.variable("tilde_y", L)  # y(k-L+1) ... y(k)
@@ -122,10 +121,10 @@ def build(
     noise = y[:L] - tilde_y
     # criteria
     J = (
-        tc.norm2(y[L:])
-        + lambda_u * tc.norm2(u_future)
-        - lambda_n * tc.norm2(noise)
-        - lambda_d * tc.norm2(d)
+        tc.sum_squares(y[L:])
+        + lambda_u * tc.sum_squares(u_future)
+        - lambda_n * tc.sum_squares(noise)
+        - lambda_d * tc.sum_squares(d)
     )
     # constraints of the minimizer, of the maximizer, and of the latent variables
     constraints1 = [-umax <= u_future, u_future <= umax]

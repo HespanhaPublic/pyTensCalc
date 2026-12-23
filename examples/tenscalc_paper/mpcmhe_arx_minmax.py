@@ -33,9 +33,9 @@ from mpcmhe_arx import ORDER, set_fixed, set_instance  # noqa: F401 (used by com
 import pytenscalc as tc
 
 OPTIONS = tc.MinmaxOptions(
-    skip_affine=False,
-    add_eye_to_hessian=False,
-    adjust_add_eye_to_hessian=False,
+    affine_step=True,
+    weight_correction=False,  # as TensCalc
+    regularization="none",
     verbose_level=0,
 )
 
@@ -81,10 +81,10 @@ def build(
     u = tc.concatenate([u_past, u_future])  # u(k-L+1) ... u(k+T-1)
     noise = y[:L] - tilde_y
     J = (
-        tc.norm2(y[L:])
-        + lambda_u * tc.norm2(u_future)
-        - lambda_n * tc.norm2(noise)
-        - lambda_d * tc.norm2(d)
+        tc.sum_squares(y[L:])
+        + lambda_u * tc.sum_squares(u_future)
+        - lambda_n * tc.sum_squares(noise)
+        - lambda_d * tc.sum_squares(d)
     )
     return tc.minmax(
         objective=J,

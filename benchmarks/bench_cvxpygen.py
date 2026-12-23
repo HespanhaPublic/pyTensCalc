@@ -166,7 +166,7 @@ def run(name: str, folder: Path) -> dict[str, Any]:
         outcome = solver.solve(mu0=problem.mu0, max_iter=problem.max_iter)
         costs[backend] = float(solver.get_outputs()["J"])
         if backend == "c":
-            duality_gap = float(solver.options.desired_duality_gap)
+            duality_gap = float(solver.options.gap_tolerance)
         steps[backend] = {"status": int(outcome.status), "newton_steps": outcome.iterations}
         solves[backend] = solve
 

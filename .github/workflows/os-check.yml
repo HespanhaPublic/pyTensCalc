@@ -1,5 +1,7 @@
 # Builds and runs a small computation and a small solver with the C backend on Linux, macOS and
-# Windows, with several compilers (.github/os_check.py). Started by hand: gh workflow run os-check.yml
+# Windows, with several compilers (.github/os_check.py), and runs the tests of the JAX backend on
+# Linux, on the CPU (JAX does not install on x86_64 macOS). Started by hand:
+# gh workflow run os-check.yml
 name: os-check
 
 on:
@@ -34,3 +36,18 @@ jobs:
         run: uv sync --locked
       - name: Check the C backend
         run: uv run python .github/os_check.py ${{ matrix.compiler }}
+
+  jax:
+    runs-on: ubuntu-latest
+    name: ubuntu-latest / jax (CPU)
+    env:
+      JAX_PLATFORMS: cpu
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+      - name: Install
+        run: uv sync --locked
+      - name: JAX version
+        run: uv run python -c "import jax; print(jax.__version__, jax.devices())"
+      - name: Test the JAX backend
+        run: uv run python -m pytest tests/codegen/test_codegen_jax.py tests/solvers/test_jax_solver.py

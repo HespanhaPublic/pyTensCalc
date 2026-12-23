@@ -1,1 +1,1 @@
-"""Code generators, one subpackage per target language (``python``, ``c``; ``jax`` planned)."""
+"""Code generators, one subpackage per target language (``python``, ``c``, ``jax``)."""

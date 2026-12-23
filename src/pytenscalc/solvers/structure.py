@@ -2,7 +2,7 @@
 make the Newton matrix singular or hard to order, in terms of the problem as the user wrote it.
 
 The checks look at the sparsity patterns of the costs, of the constraints and of the Newton matrix
-(computed with patterns only, :func:`~pytenscalc.codegen.core.scalarize.scalarize`), and at the
+(computed with patterns only, :func:`~pytenscalc.codegen.core.scalarization.scalarize`), and at the
 Jacobian of the equalities at random values. Each entry of a variable belongs to one or more
 *players* (one for :func:`~pytenscalc.solvers.optimize` and
 :func:`~pytenscalc.solvers.minmax`, whose Newton matrix is that of a single Lagrangian; two for
@@ -42,8 +42,8 @@ import numpy as np
 import scipy.sparse
 import scipy.sparse.csgraph
 
-from ..codegen.core.csparse import CSparse
-from ..codegen.core.scalarize import scalarize
+from ..codegen.core.computation import Computation
+from ..codegen.core.scalarization import scalarize
 from ..symbolic.arithmetic import tensor_sum
 from ..symbolic.constructors import variable
 from ..symbolic.evaluate import evaluate
@@ -283,7 +283,7 @@ def check_structure(
     jacobians = [gradient(flat(c.expression), z) for c in scalar]
     matrix_jacobians = [gradient(c.expression, z) for c in matrices]
 
-    code = CSparse()
+    code = Computation()
     gets = [newton, *objective_gradients, *objective_hessians, *jacobians, *matrix_jacobians]
     for v in variables_in(gets).values():
         code.declare_set(v)
@@ -562,7 +562,7 @@ def reaches_latent(
     h, c = expressions
     h_z = gradient(h, z)
     c_z = gradient(c, z)
-    code = CSparse()
+    code = Computation()
     for v in variables_in([h_z, c_z]).values():
         code.declare_set(v)
     code.declare_get([h_z, c_z], "patterns")

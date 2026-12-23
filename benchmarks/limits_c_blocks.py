@@ -2,7 +2,7 @@
 10 and 100 times the examples' horizons and ``l1l2`` at N = 10000 and 100000.
 
 Each run goes in a process of its own, with a time limit, smallest first; the results (build time,
-solve times, time per Newton step, size of the state, peak memory, status) are appended to
+solve times, time per Newton step, size of the state, peak memory, exit reason) are appended to
 ``benchmarks/results/limits_c_blocks.json`` as they come. Run from the repository root::
 
     uv run python benchmarks/limits_c_blocks.py [--limit SECONDS] [--only NAME ...]
@@ -105,8 +105,8 @@ def main() -> None:
                     f"{name:26s} {backend:9s} build {result['build']:8.1f} s, solve "
                     f"{1e3 * result['solve_median']:9.2f} ms, {result['newton_steps']} steps, "
                     f"{1e3 * result['per_newton_step']:8.3f} ms/step, state "
-                    f"{result['state_doubles']}, peak {result['peak_rss_mb']:.0f} MB, status "
-                    f"{result['status']}",
+                    f"{result['state_doubles']}, peak {result['peak_rss_mb']:.0f} MB, exit reason "
+                    f"{result['reason']}",
                     flush=True,
                 )
 

@@ -22,13 +22,12 @@ of :func:`ode`, are held constant over each step (zero-order hold).
 
 from __future__ import annotations
 
-import warnings
 from collections.abc import Callable
 from typing import Any
 
 import numpy as np
 
-from .symbolic.constructors import ConstantZerosWarning, as_expression, ones
+from .symbolic.constructors import as_expression, ones
 from .symbolic.node import Expression
 from .symbolic.shaping import concatenate, diag
 
@@ -356,9 +355,7 @@ def integrate(x: Series, x0: Series, ts: Times, method: str = "forward_euler") -
         x0 = np.asarray(x0, dtype=float)
         return np.column_stack([x0, x0[:, None] + np.asarray(terms) @ upper])
     x0 = as_expression(x0)
-    with warnings.catch_warnings():  # the zeros of the triangle are known
-        warnings.simplefilter("ignore", ConstantZerosWarning)
-        upper = as_expression(upper)
+    upper = as_expression(upper)
     starts = x0.reshape(n, 1) @ ones(1, N - 1)  # shape: (n, N - 1)
     return concatenate([x0.reshape(n, 1), starts + terms @ upper], axis=1)
 
@@ -461,9 +458,7 @@ def ode(
     h = _steps(ts, N)
     times = ts
     if with_time and _is_scalar(ts):
-        with warnings.catch_warnings():  # the first time is 0
-            warnings.simplefilter("ignore", ConstantZerosWarning)
-            times = ts * as_expression(np.arange(N, dtype=float))  # shape: (N,)
+        times = ts * as_expression(np.arange(N, dtype=float))  # shape: (N,)
     held = [] if u_zoh is None else [u_zoh[:, : N - 1]]
     if u_zoh is not None and u_zoh.shape[1] not in (N - 1, N):
         raise ValueError(f"u_zoh has {u_zoh.shape[1]} columns, not {N - 1} or {N}")

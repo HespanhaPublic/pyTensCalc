@@ -18,7 +18,7 @@ import tempfile
 import numpy as np
 
 import pytenscalc as tc
-from pytenscalc.codegen import CSparse, compile_c
+from pytenscalc.codegen import Computation, compile_c
 
 
 def matlab_rand(rng: np.random.RandomState, *shape: int) -> np.ndarray:
@@ -26,7 +26,7 @@ def matlab_rand(rng: np.random.RandomState, *shape: int) -> np.ndarray:
     return rng.rand(*reversed(shape)).T
 
 
-def print_help(cls: type, code: CSparse) -> None:
+def print_help(cls: type, code: Computation) -> None:
     """Print the methods of a generated class, as MATLAB's ``help`` on a TensCalc class."""
     print(cls.__doc__)
     for declaration in code.sets:
@@ -50,16 +50,16 @@ B = tc.variable("B", N, k)
 u = tc.variable("u", k)
 
 x = A @ x0 + B @ u
-J = tc.norm2(x) + tc.norm2(u)
+J = tc.sum_squares(x) + tc.sum_squares(u)
 g = tc.gradient(J, u)
 h = tc.gradient(g, u)
 factor1 = tc.lu(h)
-ustar1 = -tc.mldivide(factor1, g)
+ustar1 = -tc.solve(factor1, g)
 factor2 = tc.ldl(h)
-ustar2 = -tc.mldivide(factor2, g)
+ustar2 = -tc.solve(factor2, g)
 
 # Code generation
-code = CSparse()
+code = Computation()
 code.declare_set(A, "set_A")
 code.declare_set(x0, "set_x0")
 code.declare_set(B, "set_B")

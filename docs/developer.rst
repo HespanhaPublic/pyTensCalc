@@ -21,10 +21,12 @@ The package follows the layers of TensCalc:
 
 ``src/pytenscalc/codegen/core/``
    Code generation shared by all backends, the port of ``@csparse``: the declarations of sets,
-   gets and copies and the dependency groups (``csparse.py``), the sparsity patterns and scalar
-   instructions (``scalarize.py``), the symbolic LDL and LU factorizations
+   gets and copies (``computation.py``), the interface shared by the graphs of the three levels
+   (expressions, scalar instructions, units of the block program) and the dependency groups and
+   reachable order written once on it (``graphs.py``), the sparsity patterns and scalar
+   instructions (``scalarization.py``), the symbolic LDL and LU factorizations
    (``factorizations.py``), the dependency groups of the scalar instructions
-   (``scalar_groups.py``), a numpy interpreter of the scalar instructions
+   (``scalar_grouping.py``), a numpy interpreter of the scalar instructions
    (``interpreter.py``), the reference for the C backend, the sparsity patterns as affine
    blocks (``blocks.py``) and the loop
    nests over these blocks (``block_instructions.py``), for the backend ``c-blocks`` (see
@@ -67,19 +69,20 @@ A computation or a solver goes through these steps:
 1. **Expressions.** The user builds a graph of
    :class:`~pytenscalc.symbolic.node.Expression` nodes with operators and functions; derivatives
    are new expressions built by :func:`~pytenscalc.symbolic.gradient.gradient`.
-2. **Declarations.** A :class:`~pytenscalc.codegen.core.csparse.CSparse` object collects the
+2. **Declarations.** A :class:`~pytenscalc.codegen.core.computation.Computation` object collects the
    variables the user sets (``declare_set``), the expressions the user gets (``declare_get``) and
    the copies of expressions into variables (``declare_copy``). The solvers make these
    declarations themselves, for the variables, the parameters and the Newton system.
-3. **Dependency groups.** :meth:`~pytenscalc.codegen.core.csparse.CSparse.graph` collects the
+3. **Dependency groups.** :meth:`~pytenscalc.codegen.core.computation.Computation.graph` collects the
    unique nodes, de-duplicated by structural key, and groups them by the sets that they depend on
    and the gets and copies that need them. A generated class recomputes only the groups that a set
-   or copy invalidated.
-4. **Scalarization** (sparse backends). :func:`~pytenscalc.codegen.core.scalarize.scalarize`
+   or copy invalidated. Before that, the e-graph of :mod:`pytenscalc.codegen.core.rewrites` adds
+   equivalent forms of the expressions and keeps the cheapest (option ``rewrite_rules``).
+4. **Scalarization** (sparse backends). :func:`~pytenscalc.codegen.core.scalarization.scalarize`
    computes the structural nonzeros of each node, in row-major order, and one scalar instruction
    per nonzero, with the LDL and LU factorizations unrolled into instructions for a fixed
    ordering. The C backend groups these instructions again by dependency
-   (:func:`~pytenscalc.codegen.core.scalar_groups.scalar_groups`). The dense ``python`` and the
+   (:func:`~pytenscalc.codegen.core.scalar_grouping.scalar_groups`). The dense ``python`` and the
    ``python-scipy`` formats skip this step and work on whole tensors.
 5. **Backend code.** The Python backend writes a class with ``set_*``, ``get_*`` and ``copy_*``
    methods and one method per group; the C backend writes a ``.c`` and a ``.h`` file with a state
@@ -90,20 +93,20 @@ A computation or a solver goes through these steps:
    cache.
 
 The functions :func:`~pytenscalc.codegen.backends.python.python_backend.compile_python` and
-:func:`~pytenscalc.codegen.backends.c.c_backend.compile_c` run steps 3 to 5 on a ``CSparse``:
+:func:`~pytenscalc.codegen.backends.c.c_backend.compile_c` run steps 3 to 5 on a ``Computation``:
 
 .. code-block:: python
 
    import numpy as np
    import pytenscalc as tc
-   from pytenscalc.codegen import CSparse, compile_python
+   from pytenscalc.codegen import Computation, compile_python
 
    A = tc.variable("A", 4, 3)
    x = tc.variable("x", 3)
    y = tc.variable("y", 4)
-   J = tc.norm2(A @ x - y)
+   J = tc.sum_squares(A @ x - y)
 
-   code = CSparse()
+   code = Computation()
    for v in (A, x, y):
        code.declare_set(v)
    code.declare_get([J, tc.gradient(J, x)], "get_J_and_gradient")
@@ -133,8 +136,9 @@ not depend on the sizes of the blocks (patterned sparsification). It goes throug
 3. **Block instructions** (``codegen/core/block_instructions.py``): the computation of each node
    as loop nests over its blocks, then passes over the program that merge sums, remove dead fills
    and compute copied values in place. (Entry-by-entry functions of overlapping slices of one
-   tensor are already one function of their union, for every backend:
-   ``symbolic/slices.py``, applied when the graph is built.) Nodes
+   tensor are already one function of their union, for every backend: one of the rules of the e-graph of
+   ``codegen/core/rewrites.py``, applied when the graph is built: option ``rewrite_rules``, by default all but
+   ``as_products``.) Nodes
    with no rule (factorizations aside) become scalar instructions, as on ``c``, with a
    :class:`~pytenscalc.codegen.core.block_instructions.ScalarNodesWarning`.
 4. **C code** (``codegen/backends/c/c_blocks.py``): each loop nest is a C loop nest; the state,
@@ -153,16 +157,16 @@ Design rules
 ------------
 
 - **No global state.** An expression is an immutable node that holds its operands; there is no
-  module-level table of expressions, unlike TensCalc's global table of ``@Tcalculus``. Identical
+  module-level table of expressions. Identical
   subexpressions are recognized by a deterministic structural hash (blake2b, independent of
   ``PYTHONHASHSEED``, so generated code is reproducible), with ``Expression.key`` and
-  ``Expression.same_as``. Tables built during code generation belong to their ``CSparse`` object,
+  ``Expression.same_as``. Tables built during code generation belong to their ``Computation`` object,
   and the caches of derivatives and substitutions live on the nodes.
 - **Operators.** Expressions are built with Python's operators where one exists (``+ - * / **``,
   ``@``, ``.T``, ``[]``, and ``== >= <=`` for constraints), not with function calls.
 - **numpy conventions.** Indices and axes are 0-based, ``reshape`` is row-major, shapes are tuples,
   and names follow numpy where numpy has the concept (``sum``, ``maximum``, ``concatenate``);
-  TensCalc's names stay for its own concepts (``tprod``, ``norm2``, ``vec2tensor``, ``ldl``).
+  TensCalc's names stay for its own concepts (``tprod``, ``vec2tensor``, ``ldl``).
 - **Componentwise functions by name.** A componentwise function is registered with its numpy
   function, its C template and its derivative
   (:func:`~pytenscalc.symbolic.componentwise.register`), so nodes stay hashable and every backend
@@ -173,7 +177,9 @@ Adding an operation
 
 An operation is a function that returns an ``Expression``. When it can be written with existing
 operations (as ``norm1`` or ``trace``), the function is all it needs, besides its tests. A new kind
-of node (a new value of ``Expression.kind``) also needs a case in each place that handles kinds:
+of node (a new value of ``Expression.kind``) is first added to ``NODE_KINDS`` in
+``symbolic/node.py``, the list of every kind with what it computes (a node of another kind is an
+error). It also needs a case in each place that handles kinds:
 
 - the numpy value in :func:`~pytenscalc.symbolic.evaluate.evaluate` (``symbolic/evaluate.py``);
 - its derivative in ``symbolic/gradient.py``, when it is differentiable;
@@ -182,7 +188,7 @@ of node (a new value of ``Expression.kind``) also needs a case in each place tha
   the two), and its loop nests in ``codegen/core/block_instructions.py`` (without them, the node is
   computed by scalar instructions; ``tests/codegen/test_block_instructions.py`` compares their
   values with ``scalarize``'s);
-- its sparsity pattern and scalar instructions in ``codegen/core/scalarize.py`` (and, for a new
+- its sparsity pattern and scalar instructions in ``codegen/core/scalarization.py`` (and, for a new
   type of scalar instruction, its value in ``codegen/core/interpreter.py`` and its C statement in
   ``codegen/backends/c/c_backend.py``);
 - its statement in each value format of ``codegen/backends/python/formats.py``, and in the JAX
@@ -200,7 +206,11 @@ Every new operation needs these tests:
   every value format of the Python backend, and the tests of scalarization
   (``tests/codegen/test_scalarize.py``), of the C backend (``tests/codegen/test_codegen_c.py``) and
   of the JAX backend (``tests/codegen/test_codegen_jax.py``, run only where JAX is installed) run
-  them too.
+  them too;
+- **every backend, by kind**: an example of the new kind in ``EXAMPLES`` of
+  ``tests/codegen/test_kinds.py``, which must hold one example of each kind of ``NODE_KINDS``; it
+  is compared with ``evaluate`` on every backend (Python formats, ``c``, ``c-blocks``, JAX), and a
+  backend that does not support the kind is listed there with the error it raises.
 
 A gradient test, written as in ``tests/symbolic/test_gradient.py``:
 
@@ -217,11 +227,11 @@ A gradient test, written as in ``tests/symbolic/test_gradient.py``:
 Adding a backend
 ----------------
 
-A backend reads the declarations of a ``CSparse`` and writes code with the same interface as the
+A backend reads the declarations of a ``Computation`` and writes code with the same interface as the
 existing ones: a class whose instances have a ``set_<name>`` method per set, a ``get_<name>``
 method per get (returning numpy arrays of the expressions' shapes) and a ``copy_<name>`` method per
 copy, and recompute only the groups that a set or copy invalidated. It goes in its own folder,
-``codegen/backends/<language>/``, and uses the core: ``CSparse.graph()`` for the vectorized nodes
+``codegen/backends/<language>/``, and uses the core: ``Computation.graph()`` for the vectorized nodes
 and their dependency groups, or ``scalarize`` and ``scalar_groups`` for scalar instructions.
 Its tests compare its values with ``evaluate`` on the expressions of
 ``tests/codegen/test_codegen_python.py``, as ``tests/codegen/test_codegen_c.py`` does.
@@ -233,7 +243,7 @@ stored value is returned by ``get_*``. Adding it to ``VALUE_FORMATS`` (in ``form
 name a value of the solvers' ``backend`` argument, and the solver and backend tests run on it.
 
 For the solvers, a backend also needs a branch in ``write_code`` and ``load_code``
-(``solvers/optimize.py``), and its name in ``BACKENDS``.
+(``solvers/optimize_solver.py``), and its name in ``BACKENDS``.
 
 Tests, formatting and documentation
 -----------------------------------
@@ -263,9 +273,9 @@ The documentation is built with Sphinx from ``docs/``:
 
 The API reference (``docs/api/``) is generated from the docstrings, which use Google style with
 the types in the ``Args`` sections. The ``.. code-block:: python`` examples of every page run in
-``tests/test_docs.py``: the blocks of a page run in order, in one namespace, in a temporary folder.
+``tests/test_docs.py``: the blocks of a page run in order, in one namespace (a block with ``:class: fresh`` in a namespace of its own), in a temporary folder.
 A block that should be shown but not run (one that needs a long run or a file the reader has)
 takes the option ``:class: no-test``.
 
-TensCalc's LaTeX notes (``doc/*.tex``) are out of date and are not ported; use its code and its
+TensCalc's LaTeX notes (``doc/*.tex``) are out of date; use its code and its
 Sphinx user guide as the reference.

@@ -57,7 +57,7 @@ Solve speed
    ``l1l2_1000``: solve 17.3 to 14.0 ms (20%), with a 5 times faster build and a machine code 2.6
    times smaller (below). On by default.
 5. **Reductions with independent accumulators.** The loops of ``min``, ``max``, ``norminf`` and
-   ``clp`` keep four partial results, so that the processor can run them in parallel; TensCalc's
+   ``largest_step`` keep four partial results, so that the processor can run them in parallel; TensCalc's
    loops have one. Reductions take 2 to 3 times less time, whole solves 11 to 17% less
    (``l1l2_200`` on ``c``: 1.33 to 1.17 ms), with the same results bit for bit and 1-5% more C
    source. On both C backends, always.
@@ -72,6 +72,9 @@ Solve speed
    for the LDL: 1.8 times faster than TensCalc's MATLAB code (``class2optimizeCS``) on
    ``l1l2_1000`` (239 against 421 ms) and 1.3 times on ``l1l2_200``. Slower on the small problems
    (see Losses).
+8. **Convex problems recognized.** When rules prove that a minimization is convex, the solver leaves
+   out the inertia of the Newton matrix (option ``convexity``), which makes each Newton step 1.1 to 1.3
+   times faster on the benchmarks tried.
 
 Size of the generated code
 --------------------------
@@ -123,7 +126,7 @@ Build time
 7. **Patterns only in** ``python-sparse``. Nodes whose values are not needed entry by entry are
    traced for their patterns only: ``examples/slseq.py`` builds in 4.5 to 7.7 s, where scalarizing
    every node would take about 10 hours.
-8. ``python-scipy``. SciPy's sparse matrices, with no scalarization: builds in 0.03 to 0.27 s on the
+8. ``python-scipy``. SciPy's sparse matrices, with no scalarization: builds in 0.03 to 0.37 s on the
    benchmarks, against 2 to 14 s for TensCalc's MATLAB code.
 
 Robustness
@@ -131,7 +134,7 @@ Robustness
 
 1. **Perturbed static pivots and conditional refinement in the equilibrium solver's LU** (C
    backends). The pivots of the LU are fixed when the code is generated. Near a solution one of them
-   can cancel, and TensCalc then divides by zero and stops (``SINGULAR_HESSIAN`` on the matrix game
+   can cancel, and TensCalc then divides by zero and stops (status 4 on the matrix game
    of ``test_scaling_is_transparent``, solved to :math:`10^{-9}`). pyTensCalc replaces each pivot
    smaller than :math:`10^{-8}` times the largest entry of its column, and refines the Newton
    direction at most twice while its relative residual is above :math:`10^{-8}`, a test made at run
@@ -152,18 +155,20 @@ Robustness
    calls functions that are never generated, so ``cmex2minmaxCS`` cannot link (verified in the
    code); pyTensCalc's min-max solver runs in C.
 4. **Fixes in the min-max solver.** The regularization update compares the multiple, not its flag,
-   with its maximum; the equality constraints of the two players are stacked, not put side by side;
+   with its maximum; the multiple of the maximizer's equalities has the sign of their pivots; the equality constraints of the two players are stacked, not put side by side;
    and an error message names the right constraints. Iterates can differ from TensCalc's.
 5. **A start on or outside the boundary is reported.** The solvers stop at once with
-   ``VIOLATED_CONSTRAINTS``, where TensCalc divides by :math:`F = 0` and returns NaN.
+   ``VIOLATED_INEQUALITIES``, where TensCalc divides by :math:`F = 0` and returns NaN. During the
+   solve, a trial step that reaches a point where an inequality is NaN is shortened, where TensCalc
+   stops with status 4.
 6. **Outputs that do not depend on the scaling.** The multipliers are returned for the problem as
    written; TensCalc returns them for the scaled problem (0.4667 instead of 1.4 in the projection
    example).
 7. **Errors in TensCalc's symbolic layer, fixed.** Wrong values: a product of two ``ones`` (1
    instead of 3), ``permute`` (the inverse permutation), ``rdivide`` of a scalar 0 (the wrong
    size), ``ldl`` (which read the upper triangle). Failures: ``mpower(X,3)`` (an undefined
-   variable), third derivatives of ``atan``, ``srelu`` and ``sheaviside`` (chains that end early),
-   ``clp`` with a structurally zero operand. ``lu_d`` changes sign consistently across backends.
+   variable), third derivatives of ``atan``, ``softplus`` and ``sigmoid`` (chains that end early),
+   ``largest_step`` with a structurally zero operand. ``lu_d`` changes sign consistently across backends.
    The differences they make in results are listed in :doc:`tenscalc-users`.
 8. **Sums of products without the whole product.** A sum over an index of a product is merged into
    one ``tprod``, where TensCalc first builds the product's whole tensor: in ``python-scipy`` that
@@ -173,16 +178,21 @@ Robustness
    contains a later variable; its line searches are correct only because of an alias.
 10. **Sizes checked on the binary** ``min`` **and** ``max``. TensCalc checks none, which hides
     errors such as the clipping with a tensor of the wrong size in ``mpcmhe_dcmotor.m``.
-11. **The second-order condition checked at the exit** (option ``check_inertia``, on by default
+11. **Another default rule for the regularization.** The multiples of the identity added to the
+    Newton matrix follow ``regularization="inertia_refinement"``: the Hessian's from the inertia
+    alone, the equalities' from the barrier parameter, with iterative refinement of the direction.
+    TensCalc's default is ``"curvature"``, up to 1.4 times faster per Newton step, but it ended at a
+    local minimum on 57 of 200 small nonconvex programs, against all 200.
+12. **The second-order condition checked at the exit** (option ``check_inertia``, on by default
     for the optimization and min-max solvers, at the cost of counting the signs of the last
     factorization's pivots). They return ``WRONG_INERTIA`` instead of success at a
     stationary point whose Newton matrix does not have the inertia of a local solution (or saddle).
     ``pytenscalc.debugging.second_order_directions`` then gives each player's wrong curvatures and
     their directions in its variables.
-12. **NaN before the first value.** Variables that are set or copied start as NaN, so that a read
+13. **NaN before the first value.** Variables that are set or copied start as NaN, so that a read
     before the first set shows; in TensCalc they start as zeros, garbage or empty, depending on the
     backend.
-13. **Solves with matrices that are not factored.** ``mldivide`` and ``mrdivide`` of a matrix that
+14. **Solves with matrices that are not factored.** ``solve`` and ``mrdivide`` of a matrix that
     is not factored factor it with LU; TensCalc raises an error.
 
 The stage LDL also converges on ``mpcmhe_unicycle_160_60`` (177 Newton steps, to the cost of
@@ -193,7 +203,7 @@ so this is not listed as a robustness property.
 Losses
 ------
 
-Where pyTensCalc is slower, larger or does less than TensCalc:
+Where pyTensCalc is slower or larger than TensCalc:
 
 - **Python backends on small problems.** Dense ``python`` solves 76 times slower than TensCalc's
   MATLAB code on ``l1l2_200``, since TensCalc's MATLAB code uses sparse matrices. ``python-scipy``
@@ -201,11 +211,5 @@ Where pyTensCalc is slower, larger or does less than TensCalc:
   ``python-sparse`` 1.2 and 2.0 times slower. On ``examples/slseq.py``, ``python-sparse`` takes
   121 to 127 ms per Newton step and ``python-scipy`` 150 to 185 ms, against about 100 ms for
   TensCalc's MATLAB code.
-- ``jax`` **on the CPU.** 2.2 times faster than TensCalc's MATLAB code on the dense
-  ``sls_box_400_32``, but 37 times slower on the sparse ``l1l2_200`` and 10 times slower than ``c``;
-  its first solve compiles for 0.7 to 7.9 s. Not timed on a GPU, its target.
 - ``c-blocks``. Its state is 1.3 to 2.1 times larger than ``c``'s, and it solves ``sls_box_400_32``
   slightly slower than TensCalc's C code (0.66 against 0.62 ms).
-- **Not ported.** The smaller Newton matrix; the sensitivity outputs; UMFPACK's atomic factorizations; the typical values
-  that guide the orderings (``tc.equilibrium``'s ``typical_instance`` sets the pivot order of its LU on ``"c"`` instead); the MATLAB, cmex and Simulink targets. The full list is in
-  :doc:`tenscalc-users`.

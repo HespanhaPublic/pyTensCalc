@@ -1,16 +1,28 @@
 Installation
 ============
 
-pyTensCalc needs Python 3.12 or later. It is on PyPI, as ``pytenscalc``; its repository,
+With Python 3.12 or later, make a virtual environment and install the package in it:
+
+.. code-block:: sh
+
+   python3 -m venv .venv
+   source .venv/bin/activate   # on Windows: .venv\Scripts\activate
+   pip install pytenscalc
+
+That is all that the Python backends need; the faster C code also needs a C compiler (below). To check the
+installation, save the example at the end of `A C compiler for the C backend`_ as ``check.py`` and run
+``python check.py``; without a C compiler, first change ``backend="c"`` to ``backend="python"`` in it. The
+rest of this page is about other ways to install, and details.
+
+The package is on PyPI, as ``pytenscalc``; its repository,
 `<https://github.com/HespanhaPublic/pyTensCalc>`_, has the changes made since the last release, the
-examples and the tests. Its dependencies are numpy, SciPy, ``qdldl`` (the
-QDLDL sparse LDL factorization of symmetric matrices, used to solve the linear systems, for the ``"python-sparse"`` and ``"python-scipy"`` backends) and
+examples and the tests. These pages describe the repository's version: an option or function described
+here that your installed version lacks is newer than the last release (then install from the
+repository, below). Its dependencies are numpy, SciPy, ``qdldl`` (the
+QDLDL sparse LDL :term:`factorization` of symmetric matrices, used to solve the linear systems, for the ``"python-sparse"`` and ``"python-scipy"`` :term:`backends <backend>`) and
 ``pedigrees``, a small package of the same repository (in ``packages/pedigrees``, also on PyPI)
 that keeps the cache of generated solvers. Unlike TensCalc, which needs the MATLAB toolboxes FunParTools and
-CmexTools, pyTensCalc needs no other toolbox. The backend ``"jax"`` needs JAX, installed with the
-extra ``jax`` (``uv add "<path to pyTensCalc>[jax]"``, or ``pip install "<path>[jax]"``; for
-GPUs, install JAX's CUDA version as JAX's documentation explains). JAX has no recent version for
-macOS on Intel processors, so the extra installs nothing there.
+CmexTools, pyTensCalc needs no other toolbox.
 
 With uv
 -------
@@ -41,7 +53,7 @@ With pip
 --------
 
 In a virtual environment of your choice, install the last release from PyPI, which brings
-``pedigrees`` with it (``"pytenscalc[jax]"`` adds JAX):
+``pedigrees`` with it:
 
 .. code-block:: sh
 
@@ -59,7 +71,7 @@ Add the option ``-e`` before each path for an editable install.
 A C compiler for the C backend
 ------------------------------
 
-The backends ``"python"``, ``"python-sparse"`` and ``"python-scipy"`` need nothing besides the
+The :term:`backends <backend>` ``"python"``, ``"python-sparse"`` and ``"python-scipy"`` need nothing besides the
 Python packages. The backend ``"c"`` compiles the code it generates with the command ``cc`` (or
 the one given by the argument ``compiler`` of the solver generators, or by the environment variable
 ``CC``), which must be on the ``PATH``: on macOS it comes with the Xcode command line tools
@@ -80,7 +92,7 @@ squares problem with the C backend, compiles it (about a second) and solves it o
    A = tc.variable("A", 5, 3)
    b = tc.variable("b", 5)
    x = tc.variable("x", 3)
-   J = tc.norm2(A @ x - b)  # the squared Euclidean norm ||Ax - b||^2
+   J = tc.sum_squares(A @ x - b)  # the squared Euclidean norm ||Ax - b||^2
    Solver = tc.optimize(
        objective=J,
        variables=[x],
@@ -88,30 +100,32 @@ squares problem with the C backend, compiles it (about a second) and solves it o
        parameters=[A, b],
        outputs={"J": J, "x": x},
        backend="c",
-       cache="solver-cache",
+       cache="solver-cache",  # optional: the folder that keeps the generated solver
    )
    solver = Solver()
    rng = np.random.default_rng(0)
    # x starts strictly inside the inequality x > 0, which the solver requires
    solver.set(A=rng.random((5, 3)), b=rng.random(5), x=np.full(3, 0.1))
    result = solver.solve()
-   print(result.status == tc.Status.SUCCESS)  # True
+   print(result.success)  # True
    print(solver.get_outputs()["x"])  # [1.37e-04 3.76e-01 5.75e-01], approximately
 
-The solver prints a summary of each solve (its options, the number of iterations, the status and
-the cost); the options of :class:`~pytenscalc.solvers.options.OptimizeOptions` control how much it
-prints. If ``cc`` is missing, the call to :func:`~pytenscalc.solvers.optimize.optimize` fails with
-an error from the compilation; the Python backends still work.
+The solver prints a summary of each solve (its options, the number of iterations, why it stopped and
+the cost); the option ``verbose_level`` of :class:`~pytenscalc.solvers.options.OptimizeOptions`
+controls how much it prints (0 silences it, 3 prints a line per iteration). If there is no C compiler, the call to
+:func:`~pytenscalc.solvers.optimize_solver.optimize` fails with ``FileNotFoundError: ... 'cc'``: install one
+as above, or change ``backend="c"`` to ``backend="python"``, which needs none.
 
 The cache of generated solvers
 ------------------------------
 
 The solver generators save each solver they generate in a cache, a folder, and a later call for the
-same problem loads it instead of generating it again. The folder is the argument ``cache`` of the
-generator (as ``"solver-cache"`` in the example above), else the environment variable
-``PYTENSCALC_CACHE``, else ``.pytenscalc-cache`` next to the virtual environment that runs Python;
-outside a virtual environment, one of the first two must be given, or the generator raises a
-``RuntimeError``. :doc:`optimization` describes the cache in full.
+same problem loads it instead of generating it again. There is nothing to set: the
+folder is next to the virtual environment made by ``venv`` or uv, and elsewhere, including in a conda
+environment, it is a folder of the user, shared by all projects (``~/Library/Caches/pytenscalc`` on
+macOS, ``~/.cache/pytenscalc`` on Linux). The generator prints where it saves each solver. To choose
+another folder, use the argument ``cache`` of the generator or the environment variable
+``PYTENSCALC_CACHE``. The rest is in :doc:`optimization`, "The cache of generated solvers".
 
 Optional: the debugging skill for coding agents
 -----------------------------------------------
@@ -122,7 +136,7 @@ applies it; :doc:`debugging` explains how to install and use them.
 Known issues
 ------------
 
-* pyTensCalc has been developed on macOS. The C backend is checked on Linux (GCC, Clang), macOS
+* pyTensCalc has been developed on macOS. The C :term:`backend` is checked on Linux (GCC, Clang), macOS
   (Apple Clang, Intel and Apple Silicon) and Windows (MSVC's ``cl`` and MinGW's ``gcc``), by
   building and running small solvers of each kind; the full test suite runs on macOS. The Python
   backends do not depend on the operating system.
@@ -134,8 +148,7 @@ Known issues
   keeps, with a warning, the entries whose solvers are loaded in a running Python process.
 * The builds of ``"python-sparse"`` and ``"c"`` scalarize the computation, writing one
   instruction per structural nonzero, so they get slow for large problems (about 6 and 17 seconds
-  for the largest benchmark, a smoothing of 1000 measurements); ``"python-scipy"`` builds it in
-  half a second.
+  for the largest benchmark, a smoothing of 1000 measurements); ``"python-scipy"`` builds it in about 0.4 seconds.
 * The dense ``"python"`` backend ignores sparsity, so it is very slow on large sparse problems.
 
 Any help in fixing bugs is welcome, through the issues of the repository.

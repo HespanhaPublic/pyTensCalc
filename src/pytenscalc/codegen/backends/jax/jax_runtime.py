@@ -286,7 +286,7 @@ def factorize(kind: str, matrix: jax.Array) -> JaxFactor:
     return JaxFactor(kind, matrix, *_lu_factors(matrix))
 
 
-def clp(x: jax.Array, dx: jax.Array) -> jax.Array:
+def largest_step(x: jax.Array, dx: jax.Array) -> jax.Array:
     """Largest step ``a`` with ``x + a dx >= 0``: the minimum of ``-x / dx`` over the negative
     entries of ``dx``, or the largest float when there are none.
 

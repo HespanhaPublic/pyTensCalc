@@ -20,7 +20,7 @@ zeros uniform in ``[0, 0.5]``) and standard normal past inputs and outputs, and 
 ``u = 0`` and the outputs that the model gives for those inputs.
 
 The solver options are the MATLAB script's: ``1e-7`` times the identity added to the Hessian and
-to the equality block, not adjusted. As the script, the solver takes an affine step (``skip_affine=False``).
+to the equality block, not adjusted. As the script, the solver takes an affine step (``affine_step=True``).
 
 Run from the repository root with (``N`` defaults to 100)::
 
@@ -40,11 +40,11 @@ import pytenscalc as tc
 ORDER = 5  # n
 LAMBDA_U = 0.1
 U_MAX = 1.0
-ADD_EYE_TO_HESSIAN = (1e-7, 1e-7)
+INITIAL_REGULARIZATION = (1e-7, 1e-7)
 OPTIONS = tc.OptimizeOptions(
-    skip_affine=False,
-    add_eye_to_hessian=True,
-    adjust_add_eye_to_hessian=False,
+    affine_step=True,
+    weight_correction=False,  # as TensCalc
+    regularization="fixed",
     verbose_level=0,
 )
 
@@ -146,7 +146,7 @@ def build(
     # parameters
     u_past = tc.variable("u_past", n - 1)  # u(k-n+1) ... u(k-1)
     y0 = tc.variable("y0", n)  # y(k-n+1) ... y(k)
-    lambda_u = tc.variable("lambda_u")
+    lambda_u = tc.variable("lambda_u", nonneg=True)
     alpha = tc.variable("alpha", n)
     beta = tc.variable("beta", n)
     umax = tc.variable("umax")
@@ -156,7 +156,7 @@ def build(
     y = tc.concatenate([y0, y1])  # y(k-n+1) ... y(k+T)
     u = tc.concatenate([u_past, u_future])  # u(k-n+1) ... u(k+T-1)
     # criteria
-    J = tc.norm2(y1) + lambda_u * tc.norm2(u_future)
+    J = tc.sum_squares(y1) + lambda_u * tc.sum_squares(u_future)
     # constraints
     constraints = [
         -umax <= u_future,

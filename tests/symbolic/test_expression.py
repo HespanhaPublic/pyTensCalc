@@ -36,13 +36,34 @@ def value(expression: tc.Expression) -> np.ndarray:
 
 
 def test_structural_identity() -> None:
-    e1 = tc.norm2(A @ x - y)
-    e2 = tc.norm2(tc.variable("A", 4, 3) @ tc.variable("x", 3) - tc.variable("y", 4))
+    e1 = tc.sum_squares(A @ x - y)
+    e2 = tc.sum_squares(tc.variable("A", 4, 3) @ tc.variable("x", 3) - tc.variable("y", 4))
     assert e1 is not e2
     assert e1.same_as(e2)
     assert e1.key == e2.key
     assert hash(e1) == hash(e2)
     assert not (A @ x).same_as(A @ tc.variable("z", 3))
+
+
+def _shared_chain(levels: int) -> tc.Expression:
+    """``e = sin(e) * e`` repeated: a graph of about ``3 levels`` nodes whose unfolded tree has
+    about ``2**levels``."""
+    e = tc.variable("x", 3)
+    for _ in range(levels):
+        e = tc.sin(e) * e
+    return e
+
+
+def test_structural_identity_of_shared_and_deep_graphs() -> None:
+    """Two copies of a graph built apart compare in time proportional to their nodes, not to
+    their unfolded trees (2**60 here), and without recursion (3000 levels)."""
+    assert _shared_chain(60).same_as(_shared_chain(60))
+    assert not _shared_chain(60).same_as(_shared_chain(59))
+    deep = [tc.variable("x", 3), tc.variable("x", 3)]
+    for _ in range(3000):
+        deep = [tc.sin(e) + 1 for e in deep]
+    assert deep[0] is not deep[1]
+    assert deep[0].same_as(deep[1])
 
 
 def test_variables_differ_by_shape() -> None:
@@ -54,7 +75,7 @@ def test_hash_is_deterministic() -> None:
     import subprocess
     import sys
 
-    code = "import pytenscalc as tc; print(tc.norm2(tc.variable('x', 3)).structural_hash)"
+    code = "import pytenscalc as tc; print(tc.sum_squares(tc.variable('x', 3)).structural_hash)"
     outputs = {
         subprocess.run(
             [sys.executable, "-c", code],
@@ -88,19 +109,17 @@ def test_constant_simplifies() -> None:
     assert tc.constant(5).shape == ()
 
 
-def test_constant_with_zeros_warns() -> None:
-    """Some entries 0: a warning (the block code generation sees no structural zeros); none for
-    constants without zeros or that become zeros, ones or eye."""
+def test_constant_with_zeros_does_not_warn() -> None:
+    """Constants with zeros do not warn when made: the block code generation warns, for those it
+    takes as dense and that reach a factorization (tests/codegen/test_blocks.py)."""
     import warnings
 
     import scipy.sparse as sp
 
-    with pytest.warns(tc.ConstantZerosWarning, match="1 of its 4 entries"):
-        tc.constant([[1.0, 0.0], [3.0, 4.0]])
-    with pytest.warns(tc.ConstantZerosWarning, match="2 of its 4 entries"):
-        tc.constant(sp.csr_array(np.array([[2.0, 0.0], [0.0, 3.0]])))
     with warnings.catch_warnings():
         warnings.simplefilter("error", tc.ConstantZerosWarning)
+        tc.constant([[1.0, 0.0], [3.0, 4.0]])
+        tc.constant(sp.csr_array(np.array([[2.0, 0.0], [0.0, 3.0]])))
         tc.constant([[1.0, 2.0], [3.0, 4.0]])
         tc.constant(np.zeros((2, 3)))
         tc.constant(np.eye(3))
@@ -397,7 +416,7 @@ def test_transpose_simplifications() -> None:
         ("cos", np.cos),
         ("tan", np.tan),
         ("atan", np.arctan),
-        ("sqr", np.square),
+        ("square", np.square),
         ("cube", lambda v: v**3),
         ("abs", np.abs),
         ("sign", np.sign),
@@ -405,7 +424,7 @@ def test_transpose_simplifications() -> None:
         ("ceil", np.ceil),
         ("floor", np.floor),
         ("relu", lambda v: np.maximum(v, 0)),
-        ("srelu", lambda v: np.log1p(np.exp(v))),
+        ("softplus", lambda v: np.log1p(np.exp(v))),
         ("heaviside", lambda v: np.heaviside(v, 0.5)),
         ("normpdf", lambda v: np.exp(-(v**2) / 2) / np.sqrt(2 * np.pi)),
     ],
@@ -427,9 +446,9 @@ def test_reductions_and_norms() -> None:
     np.testing.assert_allclose(value(tc.min(A)), VA.min())
     np.testing.assert_allclose(value(tc.maximum(A, 0.1)), np.maximum(VA, 0.1))
     np.testing.assert_allclose(value(tc.minimum(A, A.T.T * 2)), np.minimum(VA, 2 * VA))
-    np.testing.assert_allclose(value(tc.norm2(A)), np.sum(VA**2))
-    np.testing.assert_allclose(value(tc.norm2(x, S)), VX @ VS @ VX)
-    assert tc.sum_squares(A).same_as(tc.norm2(A))  # CVXPY's name, the same expression
+    np.testing.assert_allclose(value(tc.sum_squares(A)), np.sum(VA**2))
+    np.testing.assert_allclose(value(tc.sum_squares(x, S)), VX @ VS @ VX)
+    assert tc.sum_squares(A).same_as(tc.sum_squares(A))  # CVXPY's name, the same expression
     np.testing.assert_allclose(value(tc.norm(x)), np.linalg.norm(VX))
     np.testing.assert_allclose(value(tc.norm(x, 1)), np.linalg.norm(VX, 1))
     np.testing.assert_allclose(value(tc.norm(x, np.inf)), np.linalg.norm(VX, np.inf))
@@ -445,13 +464,13 @@ def test_linear_algebra() -> None:
     M = S @ S.T + 3 * tc.eye(3)
     VM = VS @ VS.T + 3 * np.eye(3)
     for factor in (tc.lu(M), tc.ldl(M), tc.lu_sym(M)):
-        np.testing.assert_allclose(value(tc.mldivide(factor, x)), np.linalg.solve(VM, VX))
-        np.testing.assert_allclose(value(tc.mldivide(factor, B)), np.linalg.solve(VM, VB))
+        np.testing.assert_allclose(value(tc.solve(factor, x)), np.linalg.solve(VM, VX))
+        np.testing.assert_allclose(value(tc.solve(factor, B)), np.linalg.solve(VM, VB))
         np.testing.assert_allclose(value(tc.inv(factor)), np.linalg.inv(VM))
         np.testing.assert_allclose(value(tc.det(factor)), np.linalg.det(VM))
         np.testing.assert_allclose(value(tc.logdet(factor)), np.log(np.linalg.det(VM)))
         np.testing.assert_allclose(value(tc.traceinv(factor)), np.trace(np.linalg.inv(VM)))
-    np.testing.assert_allclose(value(tc.mldivide(M, x)), np.linalg.solve(VM, VX))
+    np.testing.assert_allclose(value(tc.solve(M, x)), np.linalg.solve(VM, VX))
     L = value(tc.ldl_l(tc.ldl(M)))
     D = value(tc.ldl_d(tc.ldl(M)))
     np.testing.assert_allclose(L @ np.diag(D) @ L.T, VM, atol=1e-12)
@@ -464,9 +483,7 @@ def test_linear_algebra() -> None:
 def test_ldl_uses_lower_triangle() -> None:
     np.testing.assert_allclose(
         value(
-            tc.mldivide(
-                tc.ldl(S @ S.T + 3 * tc.eye(3) + tc.constant(np.triu(np.ones((3, 3)), 1))), x
-            )
+            tc.solve(tc.ldl(S @ S.T + 3 * tc.eye(3) + tc.constant(np.triu(np.ones((3, 3)), 1))), x)
         ),
         np.linalg.solve(VS @ VS.T + 3 * np.eye(3), VX),
     )
@@ -491,13 +508,13 @@ def test_constraints() -> None:
 def test_clp() -> None:
     xv = np.array([1.0, 2.0, 3.0])
     dx = np.array([-1.0, 1.0, -6.0])
-    e = tc.clp(tc.constant(xv), tc.constant(dx))
+    e = tc.largest_step(tc.constant(xv), tc.constant(dx))
     np.testing.assert_allclose(tc.evaluate(e), 0.5)
 
 
 def test_display() -> None:
-    text = str(tc.norm2(A @ x - y))
-    assert "norm2" in text and "A[4,3]" in text
+    text = str(tc.sum_squares(A @ x - y))
+    assert "sum_squares" in text and "A[4,3]" in text
 
 
 def test_iteration() -> None:

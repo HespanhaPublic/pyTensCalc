@@ -16,7 +16,7 @@ that depend on it. The control flow runs on copies of the object (:class:`_Trace
   whose groups that depend on them are invalid, so the groups that depend only on other inputs are
   not traced again (the line search does not trace the factorization again).
 
-The steps are those of ``ipm_solve``, which remains the reference: the same statuses and iteration
+The steps are those of ``ipm_solve``, which remains the reference: the same exit reasons and iteration
 counts, up to rounding (XLA may order sums differently). The multiples of the identity are set at
 the start of each iteration, whether or not they changed (``ipm_solve`` sets them only when they
 changed, which gives the same values). When they grow after the curvature is computed, they are set
@@ -41,19 +41,33 @@ from .ipm_solver import (
     ADD_EYE_EQ_MAX,
     ADD_EYE_MIN,
     ADD_EYE_U_MAX,
-    EQUILIBRIUM_ADD_EYE_MAX,
-    EQUILIBRIUM_MAX_DIRECTION_ERROR,
+    DELTA_G_FLOOR,
+    DELTA_G_GROWTH,
+    DELTA_G_MU,
+    DELTA_G_TRIES,
+    DELTA_U_FIRST_GROWTH,
+    DELTA_U_GROWTH,
+    DELTA_U_MAX,
+    DELTA_U_MIN,
+    DELTA_U_SHRINK,
+    DELTA_U_START,
+    INERTIA_TRIES,
     MAX_DIRECTION_ERROR,
+    MAX_REFINED_ERROR,
     MINMAX_INERTIA_TRIES,
+    MINMAX_SEPARATE_TRIES,
+    REPEL_FRACTION,
+    REPEL_FRACTION_MIN,
+    REPEL_GROWTH,
     STEP_BACK,
     VARIANTS,
     WRONG_INERTIA_HINT,
-    SolveResult,
-    Status,
+    _pivots_desired,
     add_eye_values,
-    status_message,
+    smallest_multiple,
 )
 from .options import OptimizeOptions
+from .result import VALUES, ExitReason, SolveResult, make_result
 
 FLOAT = jnp.float64
 INT = jnp.int64
@@ -243,11 +257,11 @@ def _solve_traced(
     options: OptimizeOptions,
     sizes: tuple[int, int, int],
     variant: str,
-    inertia_desired: tuple[int, int] | None,
+    inertia_desired: tuple[int, ...] | None,
     mu0: Any,
     max_iter: Any,
     add_eye: Any,
-) -> tuple[jax.Array, jax.Array]:
+) -> dict[str, jax.Array]:
     """The steps of ``ipm_solve`` on an instance whose inputs are traced values.
 
     Args:
@@ -255,25 +269,27 @@ def _solve_traced(
         options (OptimizeOptions): the options.
         sizes (tuple[int, int, int]): ``nU``, ``nG``, ``nF``.
         variant (str): ``"optimize"``, ``"equilibrium"`` or ``"minmax"``.
-        inertia_desired (tuple[int, int] | None): for a min-max, or an optimization with matrix
+        inertia_desired (tuple[int, ...] | None): for a min-max, or an optimization with matrix
             inequalities, the desired inertia; ``None`` for ``(nU, nF + nG)``.
         mu0 (Any): initial barrier parameter.
         max_iter (Any): maximum number of iterations.
         add_eye (Any): initial multiples of the identity (u, d, eq), shape (3,).
 
     Returns:
-        tuple[jax.Array, jax.Array]: the status and the number of Newton steps.
+        dict[str, jax.Array]: ``reason``, ``iterations`` (Newton steps) and the values of
+        :data:`~pytenscalc.solvers.result.VALUES` (NaN for those that the problem lacks).
     """
     equilibrium = variant == "equilibrium"
     minmax = variant == "minmax"
     nU, nG, nF = sizes
     traced = _Traced(obj)
-    set_add_eye = options.add_eye_to_hessian
-    adjust_add_eye = set_add_eye and options.adjust_add_eye_to_hessian
-    use_inertia = options.use_inertia
-    tolerance_d = getattr(options, "add_eye_to_hessian_d_tolerance", np.inf)
-    alpha_min = options.alpha_min
-    alpha_max = options.alpha_max
+    set_add_eye = options.adds_multiples
+    adjust_add_eye = options.adjusts_multiples
+    use_inertia = options.regularization == "inertia"
+    inertia_refinement = options.inertia_refinement
+    tolerance_d = getattr(options, "regularization_tolerance_max", np.inf)
+    alpha_min = options.min_step
+    alpha_max = options.max_step
     mu0 = _scalar(mu0)
     add_eye = jnp.asarray(add_eye, dtype=FLOAT)
     nan = jnp.asarray(jnp.nan, dtype=FLOAT)
@@ -284,16 +300,19 @@ def _solve_traced(
             obj._set_add_eye_d(add_eye_d)
         obj._set_add_eye_u(add_eye_u)
         obj._set_add_eye_eq(add_eye_eq)
-    positive_desired, negative_desired = inertia_desired or (nU, nF + nG)
+        if inertia_refinement:
+            # the rule starts from 0; the matrix keeps the values given until the first step
+            add_eye_u = add_eye_d = _scalar(0.0)
+    positive_desired, negative_desired = (inertia_desired or (nU, nF + nG))[:2]
 
     obj._init_primal()
     violated = jnp.asarray(False)
     if nF > 0:
         violated = ~(obj._get_min_inequality_unscaled() > 0)
-    desired_gap = _scalar(options.desired_duality_gap)
+    desired_gap = _scalar(options.gap_tolerance)
     if options.scale_cost:
         obj._scale_cost()
-        desired_gap = obj._get_scale_cost() * options.desired_duality_gap
+        desired_gap = obj._get_scale_cost() * options.gap_tolerance
     mu_min = _scalar(0.0)
     if nF > 0:
         if options.scale_inequalities:
@@ -311,7 +330,9 @@ def _solve_traced(
     start = {
         # a start that violates the inequalities stops with 0 Newton steps
         "iteration": jnp.where(violated, 1, 0),
-        "status": jnp.where(violated, 1, 0),
+        "reason": jnp.where(
+            violated, int(ExitReason.VIOLATED_INEQUALITIES), int(ExitReason.SUCCESS)
+        ),
         "done": violated,
         "mu": mu0,
         "add_eye_u": add_eye_u,
@@ -322,11 +343,31 @@ def _solve_traced(
         "alpha_dual_ineq": 0.0,
     }
 
+    def raise_while_nan(o: Any, add_eye_u: Any, add_eye_eq: Any) -> tuple[Any, Any]:
+        """``ipm_solver._raise_while_nan``: the multiples raised while a zero pivot makes the
+        curvature NaN."""
+
+        def condition(c: Any) -> Any:
+            room = (c["u"] < ADD_EYE_U_MAX) | (c["eq"] < ADD_EYE_EQ_MAX)
+            return jnp.isnan(c["curvature"]) & room
+
+        def body(o: Any, c: Any) -> Any:
+            u = jnp.minimum(10 * jnp.maximum(c["u"], ADD_EYE_MIN), ADD_EYE_U_MAX)
+            eq = jnp.minimum(10 * jnp.maximum(c["eq"], ADD_EYE_MIN), ADD_EYE_EQ_MAX)
+            o._set_add_eye_u(u)
+            o._set_add_eye_eq(eq)
+            return {"curvature": o._get_curvature(), "u": u, "eq": eq}
+
+        c = {"curvature": o._get_curvature(), "u": add_eye_u, "eq": add_eye_eq}
+        c = _Traced(o).while_loop(condition, body, c)
+        return c["u"], c["eq"]
+
     def adjust_optimize(o: Any, s: dict[str, Any]) -> dict[str, Any]:
         o._set_add_eye_u(s["add_eye_u"])
         o._set_add_eye_eq(s["add_eye_eq"])
         add_eye_u, add_eye_eq = s["add_eye_u"], s["add_eye_eq"]
         curvature = o._get_curvature()
+        is_nan = jnp.isnan(curvature)  # a zero pivot
         positive = negative = _scalar(-1)
         if use_inertia:
 
@@ -357,14 +398,15 @@ def _solve_traced(
         eq_good = jnp.where(
             (eq_good < ADD_EYE_EQ_MAX) & large, jnp.minimum(10 * eq_good, ADD_EYE_EQ_MAX), eq_good
         )
-        # negative curvature: grow, set now
+        # negative curvature, or NaN: grow, set now
         if not use_inertia:
-            grow = curvature < 0
+            grow = (curvature < 0) | is_nan
             factor_u = factor_eq = 10.0
         else:
-            grow = (curvature < 0) & ((positive < positive_desired) | (negative < negative_desired))
-            factor_u = jnp.where(positive < positive_desired, 10.0, 2.0)
-            factor_eq = jnp.where(positive < positive_desired, 2.0, 10.0)
+            missing = (positive < positive_desired) | (negative < negative_desired)
+            grow = ((curvature < 0) & missing) | is_nan
+            factor_u = jnp.where(is_nan | (positive < positive_desired), 10.0, 2.0)
+            factor_eq = jnp.where(~is_nan & (positive < positive_desired), 2.0, 10.0)
         u_grow = jnp.where(
             add_eye_u < ADD_EYE_U_MAX,
             jnp.minimum(factor_u * jnp.maximum(add_eye_u, ADD_EYE_MIN), ADD_EYE_U_MAX),
@@ -381,56 +423,166 @@ def _solve_traced(
         # the grown values are set by the caller, only when they grow (see step)
         return s, ~good & grow, u_grow, eq_grow
 
-    refinement_steps = (
-        options.lu_refinement_steps if equilibrium and options.refines_direction else 0
-    )
+    refinement_steps, refinement_tolerance = 0, 0.0
+    if equilibrium and options.refines_direction:
+        refinement_steps = options.lu_refinement_steps
+        refinement_tolerance = options.lu_refinement_tolerance
+    elif inertia_refinement:
+        refinement_steps = options.refinement_steps
+        refinement_tolerance = options.refinement_tolerance
 
-    def compute_direction(o: Any) -> None:
-        """The equilibrium's Newton direction, refined only while its residual is large."""
+    def compute_direction(o: Any) -> Any:
+        """The Newton direction (equilibrium, or ``regularization="inertia_refinement"``), refined only while
+        its residual is large; returns the relative residual (``None`` without refinement in an
+        equilibrium)."""
         o._compute_direction()
         if refinement_steps == 0:
-            return
+            return o._get_relative_direction_error() if inertia_refinement else None
 
         def condition(c: Any) -> Any:
-            return (c["k"] < refinement_steps) & (c["error"] > options.lu_refinement_tolerance)
+            return (c["k"] < refinement_steps) & (c["error"] > refinement_tolerance)
 
         def body(o: Any, c: Any) -> Any:
             o._refine_direction()
             return {"k": c["k"] + 1, "error": o._get_relative_direction_error()}
 
         c = {"k": 0, "error": o._get_relative_direction_error()}
-        _Traced(o).while_loop(condition, body, c)
+        return _Traced(o).while_loop(condition, body, c)["error"]
 
-    def adjust_equilibrium(o: Any, s: dict[str, Any]) -> dict[str, Any]:
-        o._set_add_eye_eq(s["add_eye_eq"])
-        compute_direction(o)
-        direction_error = o._get_direction_error()
+    def adjust_separate(o: Any, s: dict[str, Any]) -> dict[str, Any]:
+        """``ipm_solver._inertia_refinement``, its two loops as one: each pass factors the matrices
+        once, and either grows one multiple or computes the direction."""
+        last_u, last_d = s["add_eye_u"], s["add_eye_d"]
+        tries = MINMAX_SEPARATE_TRIES if minmax else INERTIA_TRIES
+        convex = options.skips_inertia
+        floor = smallest_multiple(options, minmax)
+        if minmax:
+            assert inertia_desired is not None
+            positive, negative, positive_d, negative_d = _pivots_desired(inertia_desired)
+        else:
+            positive, negative, positive_d, negative_d = positive_desired, negative_desired, 0, 0
 
-        def shrink(o: Any, s: Any) -> Any:
-            add_eye_eq = s["add_eye_eq"]
-            return {**s, "add_eye_eq": jnp.where(add_eye_eq > ADD_EYE_MIN, jnp.maximum(0.75 * add_eye_eq, ADD_EYE_MIN), add_eye_eq)}  # fmt: skip
+        def first(last: Any) -> Any:
+            smaller = last / DELTA_U_SHRINK
+            return jnp.where(smaller >= max(DELTA_U_MIN, floor), smaller, floor)
 
-        def grow(o: Any, s: Any) -> Any:
-            def condition(c: Any) -> Any:
-                return (
-                    (c["k"] < 20)
-                    & ~(c["error"] < EQUILIBRIUM_MAX_DIRECTION_ERROR)
-                    & ~(c["add_eye_eq"] >= EQUILIBRIUM_ADD_EYE_MAX)
+        def larger(delta: Any, last: Any, growths: Any) -> Any:
+            first = (growths == 1) & (last <= floor)
+            factor = jnp.where(first, DELTA_U_FIRST_GROWTH, DELTA_U_GROWTH)
+            smallest = jnp.maximum(last / DELTA_U_SHRINK, DELTA_U_START)
+            return jnp.where(delta <= floor, smallest, delta * factor)
+
+        def set_multiples(o: Any, c: Any) -> None:
+            o._set_add_eye_u(c["add_eye_u"])
+            if minmax:
+                o._set_add_eye_d(c["add_eye_d"])
+            o._set_add_eye_eq(c["add_eye_eq"])
+
+        def body(o: Any, c: Any) -> Any:
+            # NaN counts (the factorization met a zero pivot) are 0: a wrong inertia
+            positive_u, negative_u = positive, negative
+            if not convex:
+                counts = (jnp.nan_to_num(v, nan=0.0) for v in o._get_hessian_inertia())
+                positive_u, negative_u = counts
+            right_d = jnp.asarray(True)
+            grow_d = grow_eq_d = jnp.asarray(False)
+            u, d, eq = c["add_eye_u"], c["add_eye_d"], c["add_eye_eq"]
+            if minmax:
+                counts = (jnp.nan_to_num(v, nan=0.0) for v in o._get_hessian_d_inertia())
+                found_positive_d, found_negative_d = counts
+                grow_d = (found_negative_d < negative_d) & (d < DELTA_U_MAX)
+                grow_eq_d = ~grow_d & (found_positive_d < positive_d) & (eq < ADD_EYE_EQ_MAX)
+                right_d = ~grow_d & ~grow_eq_d
+            grow_u = right_d & (positive_u < positive) & (u < DELTA_U_MAX)
+            grow_eq = right_d & ~grow_u & (negative_u < negative) & (eq < ADD_EYE_EQ_MAX)
+            grow_eq = grow_eq | grow_eq_d
+            grow = (grow_d | grow_u | grow_eq) & (c["k"] < tries)
+
+            def grow_one(o: Any, c: Any) -> Any:
+                c = {
+                    **c,
+                    "k": c["k"] + 1,
+                    "add_eye_u": jnp.where(grow_u, larger(u, last_u, c["growths"]), u),
+                    "add_eye_d": jnp.where(grow_d, larger(d, last_d, c["growths_d"]), d),
+                    "add_eye_eq": jnp.where(grow_eq, DELTA_G_GROWTH * eq, eq),
+                    "growths": c["growths"] + grow_u,
+                    "growths_d": c["growths_d"] + grow_d,
+                }
+                set_multiples(o, c)
+                return c
+
+            def direction(o: Any, c: Any) -> Any:
+                error = compute_direction(o)
+                stop = (
+                    (error <= MAX_REFINED_ERROR)
+                    | (c["retry"] == DELTA_G_TRIES)
+                    | (eq >= ADD_EYE_EQ_MAX)
                 )
+                eq_next = jnp.where(stop, eq, DELTA_G_GROWTH * eq)
+                o._set_add_eye_eq(eq_next)
+                if convex:  # a zero pivot, that the counts would have shown
+                    singular = ~stop & jnp.isnan(error)
+                    u_next = jnp.where(singular, larger(u, last_u, c["growths"]), u)
+                    o._set_add_eye_u(u_next)
+                    c = {**c, "add_eye_u": u_next, "growths": c["growths"] + singular}
+                return {
+                    **c, "k": 0, "retry": c["retry"] + ~stop, "stop": stop, "add_eye_eq": eq_next,
+                }  # fmt: skip
 
-            def body(o: Any, c: Any) -> Any:
-                add_eye_eq = jnp.minimum(
-                    2 * jnp.maximum(c["add_eye_eq"], ADD_EYE_MIN), EQUILIBRIUM_ADD_EYE_MAX
+            return _Traced(o).cond(grow, grow_one, direction, c)
+
+        c = {
+            "k": 0,
+            "retry": 0,
+            "stop": False,
+            "growths": 0,
+            "growths_d": 0,
+            "add_eye_u": first(last_u),
+            "add_eye_d": first(last_d) if minmax else last_d,
+            "add_eye_eq": jnp.maximum(DELTA_G_MU * (s["mu"] if nF > 0 else 0.0), DELTA_G_FLOOR),
+        }
+        set_multiples(o, c)
+        c = _Traced(o).while_loop(lambda c: ~c["stop"], body, c)
+        c = {k: c[k] for k in ("add_eye_u", "add_eye_d", "add_eye_eq")}
+        if minmax and options.repel_wrong_inertia:
+
+            def right_inertia(o: Any, c: Any, fraction: Any) -> tuple[Any, Any]:
+                o._set_add_eye_u(jnp.maximum(fraction * c["add_eye_u"], floor))
+                o._set_add_eye_d(jnp.maximum(fraction * c["add_eye_d"], floor))
+                found = jnp.nan_to_num(o._get_hessian_inertia()[0], nan=0.0)
+                found_d = jnp.nan_to_num(o._get_hessian_d_inertia()[1], nan=0.0)
+                return found.astype(int) == positive, found_d >= negative_d
+
+            def repel(o: Any, c: Any) -> Any:
+                """``ipm_solver._repel_wrong_inertia``."""
+
+                def shrink(o: Any, r: Any) -> Any:
+                    fraction = REPEL_FRACTION * r["fraction"]
+                    return {"fraction": fraction, "block": right_inertia(o, c, fraction)[1]}
+
+                def grow(o: Any, r: Any) -> Any:
+                    add_eye_u = jnp.maximum(REPEL_GROWTH * r["add_eye_u"], DELTA_U_START)
+                    grown = {**c, "add_eye_u": add_eye_u}
+                    return {"add_eye_u": add_eye_u, "whole": right_inertia(o, grown, fraction)[0]}
+
+                whole, block = right_inertia(o, c, 0.0)
+                line_7 = whole & ~block
+                r = {"fraction": REPEL_FRACTION, "block": right_inertia(o, c, REPEL_FRACTION)[1]}
+                r = _Traced(o).while_loop(
+                    lambda r: line_7 & r["block"] & (r["fraction"] > REPEL_FRACTION_MIN), shrink, r
                 )
-                o._set_add_eye_eq(add_eye_eq)
+                fraction = r["fraction"]
+                r = {"add_eye_u": c["add_eye_u"], "whole": right_inertia(o, c, fraction)[0]}
+                r = _Traced(o).while_loop(
+                    lambda r: line_7 & r["whole"] & (r["add_eye_u"] < DELTA_U_MAX), grow, r
+                )
+                c = {**c, "add_eye_u": r["add_eye_u"]}
+                set_multiples(o, c)
                 compute_direction(o)
-                return {"k": c["k"] + 1, "add_eye_eq": add_eye_eq, "error": o._get_direction_error()}  # fmt: skip
+                return c
 
-            c = {"k": 0, "add_eye_eq": s["add_eye_eq"], "error": direction_error}
-            c = _Traced(o).while_loop(condition, body, c)
-            return {**s, "add_eye_eq": c["add_eye_eq"]}
-
-        return _Traced(o).cond(direction_error < EQUILIBRIUM_MAX_DIRECTION_ERROR, shrink, grow, s)
+            c = _Traced(o).cond(c["add_eye_d"] > floor, repel, lambda o, c: c, c)
+        return {**s, **c}
 
     def adjust_minmax(o: Any, s: dict[str, Any]) -> dict[str, Any]:
         o._set_add_eye_u(s["add_eye_u"])
@@ -452,7 +604,7 @@ def _solve_traced(
             )
             change_u = (positive_u < positive_desired) & (u < ADD_EYE_U_MAX)
             change_d = (negative_d < negative_desired) & (d < ADD_EYE_U_MAX)
-            change_eq = (direction_error > MAX_DIRECTION_ERROR) & (eq < ADD_EYE_EQ_MAX)
+            change_eq = ~(direction_error <= MAX_DIRECTION_ERROR) & (eq < ADD_EYE_EQ_MAX)  # or NaN
             grown_u = jnp.where(change_u, jnp.minimum(10 * u, ADD_EYE_U_MAX), u)
             grown_d = jnp.where(change_d, jnp.minimum(10 * d, ADD_EYE_U_MAX), d)
             grown_eq = jnp.where(change_eq, jnp.minimum(10 * eq, ADD_EYE_EQ_MAX), eq)
@@ -473,9 +625,10 @@ def _solve_traced(
         return {**s, **{k: c[k] for k in ("add_eye_u", "add_eye_d", "add_eye_eq")}}
 
     def line_search(o: Any, s: dict[str, Any]) -> Any:
-        """``alpha_primal`` and whether the inequalities were NaN."""
+        """``alpha_primal`` and whether the inequalities were NaN even at the smallest step (a NaN
+        direction); NaN at a longer step counts as outside, as a negative value."""
         alpha_primal, alpha_dual_ineq = o._get_max_alphas()
-        if options.coupled_alphas:
+        if options.same_step:
             alpha_primal = jnp.where(alpha_dual_ineq < alpha_primal, alpha_dual_ineq, alpha_primal)
         alpha_primal = STEP_BACK * alpha_primal
         alpha_top = jnp.minimum(alpha_primal, alpha_max)
@@ -484,7 +637,6 @@ def _solve_traced(
             alpha = alpha_top / STEP_BACK
             o._set_alpha_primal(alpha)
             ineq = o._get_min_inequality()
-            is_nan = jnp.isnan(ineq)
             alpha = STEP_BACK * alpha
             o._set_alpha_primal(alpha)
             ineq1 = jnp.where(ineq > 0, o._get_min_inequality(), jnp.nan)
@@ -515,12 +667,11 @@ def _solve_traced(
                     c = _Traced(o).while_loop(condition, body, c)
                     return jnp.where(c["alpha"] < alpha_min, 0.0, c["alpha"])
 
-                return _Traced(o).cond(ineq > 0, halve, lambda o, _: 0.0)
+                alpha = _Traced(o).cond(ineq > 0, halve, lambda o, _: 0.0)
+                return alpha, jnp.isnan(ineq)
 
-            alpha = _Traced(o).cond(
-                (ineq <= 0) | (ineq1 <= ineq / 10), backtrack, lambda o, _: alpha
-            )
-            return alpha, is_nan
+            inside = (ineq > 0) & (ineq1 > ineq / 10)
+            return _Traced(o).cond(~inside, backtrack, lambda o, _: (alpha, False))
 
         alpha, is_nan = _Traced(o).cond(alpha_top >= alpha_min, search, lambda o, _: (0.0, False))
         o._set_alpha_primal(alpha)
@@ -528,10 +679,10 @@ def _solve_traced(
 
     def step(o: Any, s: dict[str, Any]) -> dict[str, Any]:
         """The iteration after the exit tests: the multiples of the identity, the step, mu."""
-        if adjust_add_eye and minmax:
+        if inertia_refinement:
+            s = adjust_separate(o, s)
+        elif adjust_add_eye and minmax:
             s = adjust_minmax(o, s)
-        elif adjust_add_eye and equilibrium:
-            s = adjust_equilibrium(o, s)
         elif adjust_add_eye:
             s, grow_now, u_grow, eq_grow = adjust_optimize(o, s)
 
@@ -541,7 +692,8 @@ def _solve_traced(
             def grow(o: Any, s: Any) -> Any:
                 o._set_add_eye_u(u_grow)
                 o._set_add_eye_eq(eq_grow)
-                return move(o, s)
+                add_eye_u, add_eye_eq = raise_while_nan(o, u_grow, eq_grow)
+                return move(o, {**s, "add_eye_u": add_eye_u, "add_eye_eq": add_eye_eq})
 
             return _Traced(o).cond(grow_now, grow, move, s)
         elif equilibrium:
@@ -561,7 +713,7 @@ def _solve_traced(
         alpha_primal, alpha_dual_ineq, is_nan = line_search(o, s)
 
         def update(o: Any, s: Any) -> Any:
-            if options.coupled_alphas:
+            if options.same_step:
                 alpha_dual_eq = alpha_dual_ineq_ = alpha_primal
             else:
                 alpha_dual_ineq_ = jnp.minimum(STEP_BACK * alpha_dual_ineq, alpha_max)
@@ -572,9 +724,9 @@ def _solve_traced(
             o._update_primal_dual()
             mu = s["mu"]
             small_grad = norminf_grad <= max(
-                1e-4 if variant == "optimize" else 1e-3, options.grad_tolerance
+                1e-4 if variant == "optimize" else 1e-3, options.gradient_tolerance
             )
-            small_eq = True if nG == 0 else norminf_eq <= max(1e-5, options.equal_tolerance)
+            small_eq = True if nG == 0 else norminf_eq <= max(1e-5, options.equalities_tolerance)
             aggressive = (alpha_primal > alpha_max / 2) & small_grad & small_eq
             restart = ~aggressive & (alpha_primal < 0.1)
             conservative = ~aggressive & ~restart
@@ -582,13 +734,11 @@ def _solve_traced(
                 conservative = conservative & (alpha_primal > 0.99) & small_eq
             mu = jnp.where(
                 aggressive,
-                jnp.maximum(mu_min, jnp.minimum(options.mu_factor_aggressive * mu, mu**1.5)),
+                jnp.maximum(mu_min, jnp.minimum(options.mu_factor_fast * mu, mu**1.5)),
                 jnp.where(
                     restart,
                     jnp.minimum(mu0, 1.1 * mu),
-                    jnp.where(
-                        conservative, jnp.maximum(mu * options.mu_factor_conservative, mu_min), mu
-                    ),
+                    jnp.where(conservative, jnp.maximum(mu * options.mu_factor_slow, mu_min), mu),
                 ),
             )
             o._set_mu(mu)
@@ -598,7 +748,7 @@ def _solve_traced(
                 & (alpha_dual_ineq_ < alpha_min)
                 & (alpha_dual_eq < alpha_min)
             )
-            mu = jnp.where(stalled, jnp.maximum(mu / options.mu_factor_conservative, mu_min), mu)
+            mu = jnp.where(stalled, jnp.maximum(mu / options.mu_factor_slow, mu_min), mu)
             o._set_mu(mu)
             return {
                 **s,
@@ -609,7 +759,7 @@ def _solve_traced(
             }
 
         def stop_nan(o: Any, s: Any) -> Any:
-            return {**s, "status": 4, "done": True, "alpha_primal": alpha_primal}
+            return {**s, "reason": int(ExitReason.NAN), "done": True, "alpha_primal": alpha_primal}
 
         return _Traced(o).cond(is_nan, stop_nan, update, s)
 
@@ -620,70 +770,63 @@ def _solve_traced(
         gap = ineq = dual = _scalar(1.0)
         if nF > 0:
             gap, ineq, dual = o._get_gap_min_inequality_min_dual()
-        converged = norminf_grad <= options.grad_tolerance
+        converged = norminf_grad <= options.gradient_tolerance
         if nF > 0:
             converged = converged & (gap <= desired_gap)
         if nG > 0:
-            converged = converged & (norminf_eq <= options.equal_tolerance)
+            converged = converged & (norminf_eq <= options.equalities_tolerance)
         if adjust_add_eye:
-            small = s["add_eye_u"] <= options.add_eye_to_hessian_tolerance
+            small = s["add_eye_u"] <= options.regularization_tolerance
             if minmax:
                 small = small & (s["add_eye_d"] <= tolerance_d)
             converged = converged & small
         conditions = [s["iteration"] > max_iter, jnp.isnan(norminf_grad)]
-        statuses = [8, 4]
+        reasons = [int(ExitReason.MAX_ITERATIONS), int(ExitReason.NAN)]
         if nF > 0:
             conditions += [ineq <= 0, dual <= 0]
-            statuses += [1, 2]
+            reasons += [int(ExitReason.VIOLATED_INEQUALITIES), int(ExitReason.NEGATIVE_DUAL)]
         conditions.append(converged)
-        statuses.append(0)
+        reasons.append(int(ExitReason.SUCCESS))
         stop = functools.reduce(jnp.logical_or, conditions)
-        status = jnp.select(conditions, statuses, 0)
+        reason = jnp.select(conditions, reasons, int(ExitReason.SUCCESS))
         s = {**s, "norminf_grad": norminf_grad, "norminf_eq": norminf_eq}
 
         def finish(o: Any, s: Any) -> Any:
             s = {k: v for k, v in s.items() if k not in ("norminf_grad", "norminf_eq")}
-            return {**s, "status": status, "done": True}
+            return {**s, "reason": reason, "done": True}
 
         return _Traced(o).cond(stop, finish, step, s)
 
     scalars = traced.while_loop(lambda s: ~s["done"], iteration, start)
-    status = scalars["status"]
+    reason = scalars["reason"]
     iterations = scalars["iteration"]
 
-    # flags of an exit at the maximum number of iterations
-    bits = _scalar(0)
-    bits = bits | jnp.where(obj._get_norminf_gradient() > options.grad_tolerance, 16, 0)
+    values = {name: nan for name in VALUES}
+    values["gradient"] = obj._get_norminf_gradient()
     if nG > 0:
-        bits = bits | jnp.where(obj._get_norminf_equalities() > options.equal_tolerance, 32, 0)
+        values["equalities"] = obj._get_norminf_equalities()
     if nF > 0:
-        gap = obj._get_gap_min_inequality_min_dual()[0]
-        bits = bits | jnp.where(gap > desired_gap, 64, 0)
-        bits = bits | jnp.where(scalars["mu"] > mu_min, 128, 0)
-        largest = jnp.maximum(
+        values["gap"] = obj._get_gap_min_inequality_min_dual()[0]
+        values["gap_tolerance"] = desired_gap
+        values["mu"] = scalars["mu"]
+        values["step"] = jnp.maximum(
             scalars["alpha_primal"],
             jnp.maximum(scalars["alpha_dual_ineq"], scalars["alpha_dual_eq"]),
         )
-        bits = bits | jnp.select(
-            [largest <= alpha_min, largest <= 0.1, largest <= 0.5], [1792, 1536, 1024], 0
-        )
-    if not equilibrium and adjust_add_eye:
-        large = scalars["add_eye_u"] > options.add_eye_to_hessian_tolerance
-        if minmax:
-            large = large | (scalars["add_eye_d"] > tolerance_d)
-        bits = bits | jnp.where(large, 2048, 0)
-    status = jnp.where(status == 8, status | bits, status)
+    values["regularization"] = scalars["add_eye_u"]
+    values["regularization_max"] = scalars["add_eye_d"]
     if options.check_inertia and not equilibrium:
         # a stationary point is a local solution only with its inertia (not in TensCalc)
-        wrong = obj._get_wrong_inertia() > 0
-        status = jnp.where((status == 0) & wrong, 4096, status)
+        wrong = obj._get_wrong_inertia() > 0  # NaN: the factorization failed, not checked
+        solved = reason == int(ExitReason.SUCCESS)
+        reason = jnp.where(solved & wrong, int(ExitReason.WRONG_INERTIA), reason)
     # the loop stops at the start of an iteration, or inside it before the step
-    return status, iterations - 1
+    return {"reason": reason, "iterations": iterations - 1, **values}
 
 
 def _jax_solve_function(obj: Any, variant: str) -> Callable[..., Any]:
     """The jitted solve of a solver class: ``f(inputs, mu0, max_iter, add_eye) -> (inputs,
-    status, iterations, outputs)``, kept on the class."""
+    result, outputs)``, kept on the class, with the ``result`` of :func:`_solve_traced`."""
     cls = type(obj)
     cached = cls.__dict__.get("_jax_solve")
     if cached is not None:
@@ -700,27 +843,33 @@ def _jax_solve_function(obj: Any, variant: str) -> Callable[..., Any]:
         view._valid = [False] * len(view._valid)
         for name, value in inputs.items():
             setattr(view, f"_input_{name}", value)
-        status, iterations = _solve_traced(
+        result = _solve_traced(
             view, options, sizes, variant, inertia_desired, mu0, max_iter, add_eye
         )
         outputs = view._get_outputs() if has_outputs else ()
-        return _Traced.inputs(view), status, iterations, outputs
+        return _Traced.inputs(view), result, outputs
 
     function = jax.jit(solve)
     cls._jax_solve = function
     return function
 
 
-def _add_eye_array(add_eye_to_hessian: float | tuple[float, ...]) -> np.ndarray:
-    return np.array(add_eye_values(add_eye_to_hessian)[:3], dtype=float)
+def _add_eye_array(initial_regularization: float | tuple[float, ...]) -> np.ndarray:
+    return np.array(add_eye_values(initial_regularization)[:3], dtype=float)
 
 
 def _refuse_affine(obj: Any) -> None:
-    """Refuse a solver built with ``skip_affine=False``: the JAX loop has no affine step (the
-    Python loop, ``loop="python"``, runs it on the JAX backend)."""
-    if not obj.options.skip_affine:
+    """Refuse a solver built with ``affine_step=True`` (the JAX loop has no affine step), or
+    with ``same_step=False`` and matrix inequalities (no step of their duals' own); the
+    Python loop, ``loop="python"``, runs them on the JAX backend."""
+    if obj.options.affine_step:
         raise NotImplementedError(
-            'the JAX loop has no affine step (skip_affine=False): use loop="python"'
+            'the JAX loop has no affine step (affine_step=True): use loop="python"'
+        )
+    if hasattr(obj, "_get_min_dual_matrices"):
+        raise NotImplementedError(
+            "the JAX loop has no step of its own for the duals of matrix inequalities "
+            '(same_step=False): use loop="python"'
         )
 
 
@@ -728,7 +877,7 @@ def ipm_solve_jax(
     obj: Any,
     mu0: float = 1.0,
     max_iter: int = 200,
-    add_eye_to_hessian: float | tuple[float, ...] = 1e-9,
+    initial_regularization: float | tuple[float, ...] = 1e-9,
     variant: str = "optimize",
 ) -> SolveResult:
     """Run the interior-point method in one jitted JAX function, on an instance of a solver class
@@ -738,40 +887,48 @@ def ipm_solve_jax(
         obj (Any): the solver instance, whose parameters and primal variables are set.
         mu0 (float): initial barrier parameter.
         max_iter (int): maximum number of iterations.
-        add_eye_to_hessian (float | tuple[float, ...]): initial multiples of the identity.
+        initial_regularization (float | tuple[float, ...]): initial multiples of the identity.
         variant (str): ``"optimize"``, ``"equilibrium"`` or ``"minmax"``.
 
     Returns:
-        SolveResult: status, iterations and time (that of the call, which includes the
-        compilation on the first call of the class).
+        SolveResult: the result; its time is that of the call, which includes the compilation on
+        the first call of the class.
 
     Raises:
-        NotImplementedError: with ``skip_affine=False``, which only the Python and C loops have.
+        NotImplementedError: with ``affine_step=True``, which only the Python and C loops have.
     """
     if variant not in VARIANTS:
         raise ValueError(f"variant must be one of {VARIANTS} (not {variant!r})")
     _refuse_affine(obj)
     function = _jax_solve_function(obj, variant)
     start = time.perf_counter()
-    inputs, status, iterations, _ = function(
-        _Traced.inputs(obj), mu0, max_iter, _add_eye_array(add_eye_to_hessian)
+    inputs, values, _ = function(
+        _Traced.inputs(obj), mu0, max_iter, _add_eye_array(initial_regularization)
     )
-    status = int(status)
-    iterations = int(iterations)
+    values = {name: value.item() for name, value in values.items()}
     elapsed = time.perf_counter() - start
     for name, value in inputs.items():
         setattr(obj, f"_input_{name}", value)
     obj._valid = [False] * len(obj._valid)
+    result = make_result(
+        values["reason"],
+        values["iterations"],
+        elapsed,
+        values,
+        obj.options,
+        tuple(obj.sizes),
+        variant,
+    )
     if obj.options.verbose_level >= 2:
         costs = obj._get_costs() if variant == "equilibrium" else (obj._get_cost(),)
         print(
-            f"ipm_solve_jax: {iterations:4d} iterations, status {status} "
-            f"({status_message(status)}), "
+            f"ipm_solve_jax: {result.iterations:4d} iterations, {result.reason.name}: "
+            f"{result.message}; "
             f"cost {', '.join(f'{float(c):.6e}' for c in costs)}, {1000 * elapsed:.1f} ms"
         )
-        if status & Status.WRONG_INERTIA:
+        if result.reason == ExitReason.WRONG_INERTIA:
             print(f"  ({WRONG_INERTIA_HINT})")
-    return SolveResult(Status(status), iterations, elapsed)
+    return result
 
 
 def ipm_solve_batch(
@@ -779,7 +936,7 @@ def ipm_solve_batch(
     values: dict[str, Any],
     mu0: float = 1.0,
     max_iter: int = 200,
-    add_eye_to_hessian: float | tuple[float, ...] = 1e-9,
+    initial_regularization: float | tuple[float, ...] = 1e-9,
     variant: str = "optimize",
     devices: list[Any] | None = None,
 ) -> dict[str, Any]:
@@ -792,7 +949,7 @@ def ipm_solve_batch(
             leading batch dimension, by name.
         mu0 (float): initial barrier parameter.
         max_iter (int): maximum number of iterations.
-        add_eye_to_hessian (float | tuple[float, ...]): initial multiples of the identity.
+        initial_regularization (float | tuple[float, ...]): initial multiples of the identity.
         variant (str): ``"optimize"``, ``"equilibrium"`` or ``"minmax"``.
         devices (list[Any] | None): devices over which to split the batch (each solves its slice
             with ``shard_map``); default all of ``jax.devices()``. On the CPU, JAX has one device
@@ -800,12 +957,14 @@ def ipm_solve_batch(
             ``--xla_force_host_platform_device_count=<n>`` before JAX is imported.
 
     Returns:
-        dict[str, Any]: ``status`` and ``iterations`` (numpy arrays, one entry per problem),
+        dict[str, Any]: numpy arrays with one entry per problem: ``reason`` (the values of
+        :class:`~pytenscalc.solvers.result.ExitReason`), ``success``, ``iterations`` and the values
+        of :data:`~pytenscalc.solvers.result.VALUES` (NaN for those that the problem lacks);
         ``outputs`` (the outputs by name, numpy arrays with the batch dimension first) and
         ``time`` (seconds of the call).
 
     Raises:
-        NotImplementedError: with ``skip_affine=False``, which only the Python and C loops have.
+        NotImplementedError: with ``affine_step=True``, which only the Python and C loops have.
     """
     _refuse_affine(obj)
     if not values:
@@ -833,25 +992,25 @@ def ipm_solve_batch(
             k: np.concatenate([v, np.repeat(v[-1:], padded, axis=0)]) for k, v in batched.items()
         }
     shared = {k: v for k, v in _Traced.inputs(obj).items() if k not in batched}
-    add_eye = _add_eye_array(add_eye_to_hessian)
+    add_eye = _add_eye_array(initial_regularization)
     start = time.perf_counter()
-    status, iterations, outputs = run(
+    result, outputs = run(
         batched, shared, _scalar(mu0), _scalar(int(max_iter)), jnp.asarray(add_eye)
     )
-    status = np.asarray(status)[:batch]
-    iterations = np.asarray(iterations)[:batch]
+    result = {name: np.asarray(value)[:batch] for name, value in result.items()}
     elapsed = time.perf_counter() - start
     if len(obj.output_names) == 1:
         outputs = (outputs,)
     outputs = {name: np.asarray(value)[:batch] for name, value in zip(obj.output_names, outputs)}
-    return {"status": status, "iterations": iterations, "outputs": outputs, "time": elapsed}
+    success = result["reason"] == int(ExitReason.SUCCESS)
+    return {**result, "success": success, "outputs": outputs, "time": elapsed}
 
 
 def _batch_function(
     obj: Any, variant: str, names: tuple[str, ...], devices: list[Any]
 ) -> Callable[..., Any]:
     """The jitted batch solve of a solver class, for the inputs ``names`` batched and a list of
-    devices: ``f(batched, shared, mu0, max_iter, add_eye) -> (status, iterations, outputs)``, kept
+    devices: ``f(batched, shared, mu0, max_iter, add_eye) -> (result, outputs)``, kept
     on the class (so that a second call does not compile again)."""
     cls = type(obj)
     if "_jax_batch" not in cls.__dict__:
@@ -863,8 +1022,8 @@ def _batch_function(
     function = _jax_solve_function(obj, variant)
 
     def one(batched: Any, shared: Any, mu0: Any, max_iter: Any, add_eye: Any) -> Any:
-        _, status, iterations, outputs = function({**shared, **batched}, mu0, max_iter, add_eye)
-        return status, iterations, outputs
+        _, result, outputs = function({**shared, **batched}, mu0, max_iter, add_eye)
+        return result, outputs
 
     vectorized = jax.vmap(one, in_axes=(0, None, None, None, None))
     if len(devices) > 1:

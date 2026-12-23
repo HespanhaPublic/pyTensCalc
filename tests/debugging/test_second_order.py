@@ -19,19 +19,22 @@ def _folder(backend: str, tmp_path):
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_optimize_saddle(backend, scale_cost, tmp_path, capsys):
     """``x0^2 - x1^2`` from (0.5, 0), which converges to (0, 0): a stationary point, not a minimum. The wrong direction is
-    ``x[1]``, with curvature -2 whatever the cost's scale; the summary names the function."""
+    ``x[1]``, with curvature -2 whatever the cost's scale; the summary names the function. (The
+    default rule does not stop there: :func:`test_default_rule_refuses_a_saddle`.)"""
     x = tc.variable("x", 2)
     newton = tc.variable("Hess_", 2, 2)
     solver_class = tc.optimize(
         x[0] ** 2 - x[1] ** 2, [x], outputs={"Hess": newton},
-        options=tc.OptimizeOptions(verbose_level=2, check_inertia=True, scale_cost=scale_cost),
+        options=tc.OptimizeOptions(
+            verbose_level=2, check_inertia=True, scale_cost=scale_cost, regularization="curvature"
+        ),
         backend=backend, classname="second_order_saddle", folder=_folder(backend, tmp_path),
     )  # fmt: skip
     solver = solver_class()
     solver.set_x(np.array([0.5, 0.0]))
     capsys.readouterr()
     result = solver.solve(max_iter=30)
-    assert result.status == tc.Status.WRONG_INERTIA
+    assert result.reason == tc.ExitReason.WRONG_INERTIA
     if backend == "python":  # the C loop prints from C, which capsys does not see
         assert "second_order_directions(solver)" in capsys.readouterr().out
     (minimizer,) = second_order_directions(solver)
@@ -41,6 +44,28 @@ def test_optimize_saddle(backend, scale_cost, tmp_path, capsys):
     assert abs(minimizer.directions[:, 0]) == pytest.approx([0, 1], abs=1e-8)
     assert minimizer.variables == ["x[0]", "x[1]"]
     assert "x[1] " in minimizer.describe()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_default_rule_refuses_a_saddle(backend, tmp_path):
+    """The same start with the default ``regularization``: the multiple of the Hessian stays large
+    at the saddle, so the solver does not report success (nor leaves it: the gradient along
+    ``x[1]`` is exactly 0). From a start next to it, the cost decreases without bound."""
+    x = tc.variable("x", 2)
+    solver = tc.optimize(
+        x[0] ** 2 - x[1] ** 2, [x], outputs={"x": x, "Hess": tc.variable("Hess_", 2, 2)},
+        options=tc.OptimizeOptions(verbose_level=0),
+        backend=backend, classname="default_saddle", folder=_folder(backend, tmp_path),
+    )()  # fmt: skip
+    solver.set_x(np.array([0.5, 0.0]))
+    result = solver.solve(max_iter=30)
+    assert result.reason == tc.ExitReason.MAX_ITERATIONS and "regularization" in result.unmet
+    # the curvatures are those of the problem, without the large multiple that the solver added
+    (minimizer,) = second_order_directions(solver)
+    assert minimizer.curvatures == pytest.approx([-2, 2], abs=1e-6)
+    solver.set_x(np.array([0.5, 1e-6]))
+    solver.solve(max_iter=30)
+    assert abs(solver.get_outputs()["x"][1]) > 1e-3
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -57,7 +82,7 @@ def test_optimize_equalities_and_inequalities(backend, tmp_path):
     )  # fmt: skip
     solver = solver_class()
     solver.set_x(np.array([0.5, 0.2, 0.2]))
-    assert solver.solve().status == tc.Status.SUCCESS
+    assert solver.solve().success
     (minimizer,) = second_order_directions(solver)
     assert minimizer.wrong == 0
     assert minimizer.curvatures == pytest.approx([2, 4], abs=1e-5)
@@ -92,7 +117,7 @@ def test_minmax(backend, wrong, tmp_path):
     Gd = np.array([[1.0, -1.0, 0.0]])
     u = tc.variable("u", n)
     d = tc.variable("d", n)
-    objective = tc.tensor_sum(tc.constant(weights) * u * u) - tc.norm2(d)
+    objective = tc.tensor_sum(tc.constant(weights) * u * u) - tc.sum_squares(d)
     objective = objective + u @ tc.constant(coupling) @ d
     newton = tc.variable("Hess_", 2 * n + 2 + 2, 2 * n + 2 + 2)
     solver_class = tc.minmax(
@@ -107,7 +132,7 @@ def test_minmax(backend, wrong, tmp_path):
     solver = solver_class()
     solver.set_u(np.full(n, 1 / n))
     solver.set_d(np.zeros(n))
-    assert solver.solve(max_iter=50).status in (tc.Status.SUCCESS, tc.Status.WRONG_INERTIA)
+    assert solver.solve(max_iter=50).reason in (tc.ExitReason.SUCCESS, tc.ExitReason.WRONG_INERTIA)
     maximizer, minimizer = second_order_directions(solver)
     expected_max, expected_min = _minmax_expected(Q, n, Gu, Gd)
     # the inactive bounds add their barrier curvature, small at the solution
@@ -140,7 +165,7 @@ def test_equilibrium_with_latent_variables(backend, tmp_path):
     )  # fmt: skip
     solver = solver_class()
     solver.set(u=0.1, d=0.1, x=0.2)
-    assert solver.solve(max_iter=50).status == tc.Status.SUCCESS
+    assert solver.solve(max_iter=50).success
     player1, player2 = second_order_directions(solver)
     assert (player1.player, player2.player) == ("player 1", "player 2")
     assert player1.curvatures == pytest.approx([2], abs=1e-5)
@@ -153,7 +178,7 @@ def test_equilibrium_with_latent_variables(backend, tmp_path):
 def test_without_the_newton_matrix():
     x = tc.variable("x", 2)
     solver_class = tc.optimize(
-        tc.norm2(x), [x], options=tc.OptimizeOptions(verbose_level=0), cache=False
+        tc.sum_squares(x), [x], options=tc.OptimizeOptions(verbose_level=0), cache=False
     )
     solver = solver_class()
     solver.set_x(np.ones(2))

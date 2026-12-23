@@ -27,7 +27,7 @@ from pathlib import Path
 import numpy as np
 
 import pytenscalc as tc
-from pytenscalc.codegen import CSparse, compile_c
+from pytenscalc.codegen import Computation, compile_c
 
 EXAMPLES = Path(__file__).resolve().parents[1]
 if str(EXAMPLES) not in sys.path:  # plotting.py is in the examples folder
@@ -40,7 +40,7 @@ def matlab_rand(rng: np.random.RandomState, *shape: int) -> np.ndarray:
     return rng.rand(*reversed(shape)).T
 
 
-def print_help(cls: type, code: CSparse) -> None:
+def print_help(cls: type, code: Computation) -> None:
     """Print the methods of a generated class, as MATLAB's ``help`` on a TensCalc class."""
     print(cls.__doc__)
     for declaration in code.sets:
@@ -163,8 +163,8 @@ for i in range(layers):
         x.append(W[i] @ x[i] + b[i])
 
 # loss function
-Jreg = sum(tc.norm2(W[i]) + tc.norm2(b[i]) for i in range(layers))
-Jloss = tc.norm2(x[-1] - y)
+Jreg = sum(tc.sum_squares(W[i]) + tc.sum_squares(b[i]) for i in range(layers))
+Jloss = tc.sum_squares(x[-1] - y)
 regularization = 1e-3
 J = Jloss + regularization * Jreg
 
@@ -175,11 +175,11 @@ new_gW = [gW[i] + tc.gradient(J, W[i]) for i in range(layers)]  # gradient updat
 new_gb = [gb[i] + tc.gradient(J, b[i]) for i in range(layers)]
 new_W = [W[i] - alpha * gW[i] for i in range(layers)]  # parameter update (at the batch end)
 new_b = [b[i] - alpha * gb[i] for i in range(layers)]
-zero_gW = [tc.full(tc.zeros(*gW[i].shape)) for i in range(layers)]  # reset the gradients
-zero_gb = [tc.full(tc.zeros(*gb[i].shape)) for i in range(layers)]
+zero_gW = [tc.as_dense(tc.zeros(*gW[i].shape)) for i in range(layers)]  # reset the gradients
+zero_gb = [tc.as_dense(tc.zeros(*gb[i].shape)) for i in range(layers)]
 
 # Code generation
-code = CSparse()
+code = Computation()
 code.declare_set(u, "set_u")
 code.declare_set(y, "set_y")
 code.declare_get(x[-1], "get_output")

@@ -20,8 +20,8 @@ import numpy as np
 
 from ....symbolic.affine import expand_index, expand_subscripts
 from ....symbolic.constructors import constant_array
-from ....symbolic.node import Expression
-from ...core.csparse import CSparse, Graph
+from ....symbolic.node import FACTOR_PARTS, FACTORIZATION_KINDS, FACTORIZATION_USES, Expression
+from ...core.computation import Computation, Graph
 
 _LETTERS = string.ascii_letters
 
@@ -36,7 +36,7 @@ class ValueFormat(ABC):
 
     Attributes:
         name (str): name of the format, a value of the solvers' ``backend`` argument.
-        code (CSparse): the declarations.
+        code (Computation): the declarations.
         graph (Graph): the vectorized graph of the computation.
         constants (list[str]): lines defining class-level constants of the generated class, added
             by :meth:`constant` and :meth:`data`.
@@ -52,12 +52,12 @@ class ValueFormat(ABC):
     imports: ClassVar[tuple[str, ...]] = ()
     # whether each dependency group is a jitted pure function (JAX)
     jit_groups: ClassVar[bool] = False
-    code: CSparse
+    code: Computation
     graph: Graph
     constants: list[str]
     data_values: dict[str, Any]
 
-    def __init__(self, code: CSparse, graph: Graph) -> None:
+    def __init__(self, code: Computation, graph: Graph) -> None:
         self.code = code
         self.graph = graph
         self.constants = []
@@ -95,15 +95,15 @@ class ValueFormat(ABC):
         return f"self.{name}"
 
     @staticmethod
-    def rewrite(code: CSparse) -> CSparse:
+    def rewrite(code: Computation) -> Computation:
         """The declarations whose graph the format computes, rewritten if the format needs it
         before the graph is built (the default keeps them).
 
         Args:
-            code (CSparse): the declarations.
+            code (Computation): the declarations.
 
         Returns:
-            CSparse: the declarations to generate.
+            Computation: the declarations to generate.
         """
         return code
 
@@ -238,11 +238,11 @@ class DenseFormat(ValueFormat):
             return f"{target} = {args[0]}.reshape({shape!r})"
         if kind == "cat":
             return f"{target} = np.concatenate([{', '.join(args)}], axis={node.parameters})"
-        if kind == "full":
+        if kind == "as_dense":
             return f"{target} = {args[0]}"
         if kind == "ctranspose":
             return f"{target} = {args[0]}.T"
-        if kind == "norm2":
+        if kind == "sum_squares":
             return f"{target} = np.sum(np.square({args[0]}))"
         if kind == "rdivide":
             return f"{target} = runtime.divide({args[0]}, {args[1]}, {shape!r})"
@@ -272,7 +272,7 @@ class DenseFormat(ValueFormat):
 
 
 # reductions whose instructions are grouped by their first operand (``starts``)
-_REDUCTIONS = frozenset({"min", "max", "min0", "max0", "max_abs", "all", "any", "clp"})
+_REDUCTIONS = frozenset({"min", "max", "min0", "max0", "max_abs", "all", "any", "largest_step"})
 
 # instructions the sparse format computes; the others (from the factorizations) make the node
 # use the dense reference
@@ -282,7 +282,7 @@ _SPARSE_TYPES = _REDUCTIONS | {"sum", "sumprod", "plus_sqr", "div", "componentwi
 class SparseFormat(ValueFormat):
     """Fixed-pattern sparse format: the value of each node is
     the vector of its structural nonzeros, in the sorted row-major pattern found by scalarization
-    (:mod:`pytenscalc.codegen.core.scalarize`), so no pattern is computed at run time.
+    (:mod:`pytenscalc.codegen.core.scalarization`), so no pattern is computed at run time.
 
     - An ordinary node is computed from its scalar instructions, batched by type into numpy index
       operations prepared at generation (:class:`runtime.NodePlan`): gathers, ``np.bincount`` for
@@ -315,8 +315,8 @@ class SparseFormat(ValueFormat):
     fixed_factors: set[int]
     dense_format: DenseFormat
 
-    def __init__(self, code: CSparse, graph: Graph) -> None:
-        from ...core.scalarize import scalarize
+    def __init__(self, code: Computation, graph: Graph) -> None:
+        from ...core.scalarization import scalarize
 
         super().__init__(code, graph)
         self.scalarization = scalarize(graph, patterns_only=True)
@@ -344,7 +344,7 @@ class SparseFormat(ValueFormat):
         if kind in ("ldl", "lu", "lu_sym"):
             plan = self.data(self._factor_plan(kind, operands[0], sparsity, k))
             return f"{target} = runtime.factorize(self.__dict__.get({target[5:]!r}), {plan}, {args[0]})"
-        if kind == "mldivide" and isinstance(operands[0], FactorSparsity):
+        if kind == "solve" and isinstance(operands[0], FactorSparsity):
             plan = self.data(self._solve_plan(operands[1], sparsity))
             return f"{target} = runtime.solve({args[0]}, {plan}, {args[1]})"
         if kind == "ldl_d" and isinstance(operands[0], FactorSparsity):
@@ -439,7 +439,7 @@ class SparseFormat(ValueFormat):
                 if type_ in ("min0", "max0"):
                     operand_sources.append(zero_source())
                 outputs.append(j)
-                starts.append(len(sources) // (2 if type_ == "clp" else 1))
+                starts.append(len(sources) // (2 if type_ == "largest_step" else 1))
                 sources += operand_sources
                 if type_ == "sumprod":
                     segments += [m] * table.parameters[instruction][1]
@@ -555,10 +555,7 @@ class SparseFormat(ValueFormat):
 
 
 # factorization nodes and the nodes that use them (the sparse format's special cases)
-_FACTORIZATION_KINDS = frozenset(
-    {"ldl", "lu", "lu_sym", "chol", "mldivide", "mrdivide", "inv", "det", "logdet", "traceinv"}
-    | {"ldl_l", "ldl_d", "lu_l", "lu_u", "lu_d"}
-)
+_FACTORIZATION_KINDS = FACTORIZATION_KINDS | FACTORIZATION_USES | FACTOR_PARTS
 
 
 # kinds whose value is that of their only operand (the reference returns the operand)
@@ -598,7 +595,7 @@ class ScipyFormat(ValueFormat):
     storage: list[str]
     dense_format: DenseFormat
 
-    def __init__(self, code: CSparse, graph: Graph) -> None:
+    def __init__(self, code: Computation, graph: Graph) -> None:
         super().__init__(code, graph)
         self.dense_format = DenseFormat(code, graph)
         self.dense_format.constants = self.constants
@@ -613,7 +610,7 @@ class ScipyFormat(ValueFormat):
         return self.graph.index[ExpressionKey(node)]
 
     @staticmethod
-    def rewrite(code: CSparse) -> CSparse:
+    def rewrite(code: Computation) -> Computation:
         """Contract no tensor of more than 2 dimensions to a matrix, which this format would store
         dense (:func:`contractions.rewrite_contractions`)."""
         from .contractions import rewrite_contractions
@@ -680,7 +677,7 @@ class ScipyFormat(ValueFormat):
             columns = self.data(subscripts[:, 1].copy())
             return f"{target} = runtime.sparse_vec2tensor({args[0]}, {rows}, {columns}, {shape!r})"
         if operands and operands[0] == "factor":
-            if kind == "mldivide":
+            if kind == "solve":
                 return f"{target} = runtime.scipy_solve({joined}, {shape!r})"
             if kind == "ldl_d":
                 return f"{target} = {args[0]}.diagonal()"
@@ -704,7 +701,7 @@ class ScipyFormat(ValueFormat):
             return f"{target} = runtime.scipy_cat({node.parameters}, {joined})"
         if kind == "ctranspose" and storage == "sparse":
             return f"{target} = {args[0]}.T.tocsr()"
-        if kind == "full":
+        if kind == "as_dense":
             return f"{target} = runtime.densify({args[0]})"
         if kind == "componentwise":
             name, parameters = node.parameters
@@ -717,7 +714,7 @@ class ScipyFormat(ValueFormat):
             )
         if kind == "rdivide":
             return f"{target} = runtime.scipy_divide({joined}, {shape!r})"
-        if kind == "norm2":
+        if kind == "sum_squares":
             return f"{target} = runtime.scipy_norm2({args[0]})"
         description = self.constant(
             f"runtime.Node({kind!r}, {shape!r}, {node.parameters!r}, {node.op_parameters!r})"

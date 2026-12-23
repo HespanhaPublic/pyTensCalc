@@ -45,7 +45,7 @@ def test_optimize_lyapunov(backend: str, tmp_path) -> None:
     solver = solver_class()
     solver.set(A=A0, P=2 * (expected + expected.T) / 2)
     result = solver.solve(max_iter=100)
-    assert result.status == tc.Status.SUCCESS
+    assert result.success
     outputs = solver.get_outputs()
     P_value = outputs["P"]
     np.testing.assert_allclose(P_value, P_value.T, atol=0)
@@ -55,7 +55,7 @@ def test_optimize_lyapunov(backend: str, tmp_path) -> None:
         solver.set_P(_M)
     # the free entries as the start
     solver.set(P=2 * expected[np.tril_indices(N)])
-    assert solver.solve(max_iter=100).status == tc.Status.SUCCESS
+    assert solver.solve(max_iter=100).success
 
 
 W0 = np.ones((N, N)) + np.eye(N)  # symmetric weights that couple every entry, shape: (N, N)
@@ -63,7 +63,7 @@ W0 = np.ones((N, N)) + np.eye(N)  # symmetric weights that couple every entry, s
 
 def _game_objective(X: tc.Expression, y: tc.Expression, C: tc.Expression) -> tc.Expression:
     """Convex in ``X``, concave in the scalar ``y``: ``|X - C|^2 + <W, X> y - y^2``."""
-    return tc.norm2(X - C) + tc.sum(tc.constant(W0) * X) * y - y * y
+    return tc.sum_squares(X - C) + tc.sum(tc.constant(W0) * X) * y - y * y
 
 
 def _game_solution() -> tuple[np.ndarray, float]:
@@ -87,7 +87,7 @@ def test_minmax(backend: str, tmp_path) -> None:
     solver = solver_class()
     solver.set(C=C0, X=np.eye(N), y=0.0)
     result = solver.solve(max_iter=100)
-    assert result.status == tc.Status.SUCCESS
+    assert result.success
     outputs = solver.get_outputs()
     X_expected, y_expected = _game_solution()
     np.testing.assert_allclose(outputs["X"], X_expected, atol=1e-5)
@@ -108,7 +108,7 @@ def test_equilibrium(backend: str, tmp_path) -> None:
     solver = solver_class()
     solver.set(C=C0, X=np.eye(N), y=0.0)
     result = solver.solve(max_iter=100)
-    assert result.status == tc.Status.SUCCESS
+    assert result.success
     outputs = solver.get_outputs()
     X_expected, y_expected = _game_solution()
     np.testing.assert_allclose(outputs["X"], X_expected, atol=1e-5)

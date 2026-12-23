@@ -1,11 +1,17 @@
 pyTensCalc
 ==========
 
-pyTensCalc is a Python port of `TensCalc <https://github.com/hespanha/tenscalc>`_, a toolbox for
-nonlinear constrained optimization over tensors. Expressions are built with Python operators on
-symbolic tensors; pyTensCalc computes their derivatives symbolically and generates the code of a
-primal-dual interior-point solver, in numpy (dense, sparse with a fixed pattern, or SciPy sparse),
-in JAX or in C.
+pyTensCalc generates fast code for computations with arrays that run many times with new data:
+fitting a model to measurements, controlling a system in real time, finding the best decision under
+limits or against an opponent, or evaluating a long formula and its derivatives. You write the
+formulas in Python, much as in numpy; pyTensCalc finds the derivatives and writes the code, in Python
+(numpy or SciPy) or in C.
+
+New here? Read :doc:`guide/intro`. Have a problem to solve? Find one like it in
+:doc:`examples/index`.
+
+The code below builds a formula and its derivatives; the first solver is in
+:doc:`guide/optimization`.
 
 .. code-block:: python
 
@@ -14,9 +20,12 @@ in JAX or in C.
    A = tc.variable("A", 5, 3)
    b = tc.variable("b", 5)
    x = tc.variable("x", 3)
-   J = tc.norm2(A @ x - b)  # the squared Euclidean norm ||Ax - b||^2
+   J = tc.sum_squares(A @ x - b)  # the squared Euclidean norm ||Ax - b||^2
    g = tc.gradient(J, x)  # shape (3,)
    H = tc.hessian(J, x)  # shape (3, 3)
+
+pyTensCalc is a Python port of `TensCalc <https://github.com/hespanha/tenscalc>`_, a MATLAB toolbox
+for nonlinear constrained optimization over tensors, solved by a primal-dual interior-point method.
 
 .. toctree::
    :maxdepth: 2
@@ -29,8 +38,20 @@ in JAX or in C.
    guide/operations
    guide/computation
    guide/optimization
-   guide/examples
    guide/debugging
+   guide/glossary
+
+.. toctree::
+   :maxdepth: 2
+   :caption: Examples
+
+   examples/index
+   examples/least-squares
+   examples/games
+   examples/mpc
+   examples/semidefinite
+   examples/tenscalc-paper
+   examples/code-generator
 
 .. toctree::
    :maxdepth: 2
@@ -50,6 +71,7 @@ in JAX or in C.
    :caption: Reference
 
    api/index
+   measurements
    differences
    changes
    developer

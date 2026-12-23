@@ -49,7 +49,7 @@ uv run python -m pytenscalc.debugging install-skill
 Run it again after upgrading pytenscalc. See the documentation's page "Debugging a solver that
 fails".
 
-### Optional: JAX
+### Optional: JAX (experimental)
 
 The backend `jax` needs JAX, through the extra `pytenscalc[jax]` (`uv sync --extra jax`). JAX has no
 release for macOS on Intel that runs with the project's Python and numpy; there, use an environment

@@ -10,7 +10,6 @@
 - ``linalg.py``: linear solves and factorizations (LDL, LU), determinants, inverses;
 - ``constraints.py``: ``==``, ``>=``, ``<=`` and matrix inequalities;
 - ``gradient.py``, ``substitute.py``: derivatives and substitution;
-- ``slices.py``: functions of overlapping slices computed once (before code generation);
 - ``evaluate.py``: numpy reference interpreter (the test oracle); ``display.py``: text form.
 
 The public functions are re-exported by :mod:`pytenscalc`.

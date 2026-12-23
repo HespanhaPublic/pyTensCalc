@@ -2,11 +2,12 @@
 
 The C code has plain C ABI (no MATLAB headers), C99 and ``libm`` only. :func:`generate_c` writes
 a ``.c`` file that computes the scalar instructions of a computation
-(:mod:`pytenscalc.codegen.core.scalarize`), grouped by
-:func:`pytenscalc.codegen.core.scalar_groups.scalar_groups`, and a ``.h`` file. Unlike TensCalc's
+(:mod:`pytenscalc.codegen.core.scalarization`), grouped by
+:func:`pytenscalc.codegen.core.scalar_grouping.scalar_groups`, and a ``.h`` file. Unlike TensCalc's
 code, which keeps its state in global variables, every function takes a pointer to a state struct
 ``<prefix>_state`` with fixed sizes (``double m[...]``, the memory slots of the instructions'
-values, reused within each dependency group, :func:`pytenscalc.codegen.core.scalar_groups.memory_slots`;
+values, the slots of values local to a dependency group shared by all groups,
+:func:`pytenscalc.codegen.core.scalar_grouping.memory_slots`;
 ``int valid[...]``, one flag per dependency group; a buffer for the copies), so there is no
 ``malloc`` and any number of instances can coexist. The caller owns the state: a static variable, or one ``malloc`` through
 ``<prefix>_create``/``<prefix>_free``.
@@ -30,6 +31,7 @@ methods), which calls the library through :mod:`ctypes`.
 from __future__ import annotations
 
 import ctypes
+import dataclasses
 import hashlib
 import json
 import math
@@ -37,6 +39,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,10 +50,17 @@ import numpy as np
 from ....symbolic.componentwise import function
 from ....symbolic.node import Structure
 from ....symbolic.structured import structured_value
-from ...core.csparse import CSparse
+from ...core.computation import Computation
 from ...core.factorizations import FactorSparsity
-from ...core.scalar_groups import ScalarGroups, memory_slots, scalar_groups
-from ...core.scalarize import InstructionTable
+from ...core.precisions import conversion, single_values
+from ...core.scalar_grouping import ScalarGroups, memory_slots, scalar_groups
+from ...core.scalarization import InstructionTable
+from ...core.statistics import (
+    block_statistics,
+    file_statistics,
+    scalar_statistics,
+    sparsity_statistics,
+)
 
 # defaults of the arguments max_operands_per_function and max_operands_for_o1 of compile_c (and of
 # the solvers' options c_max_operands_per_function and c_max_operands_for_o1)
@@ -72,9 +82,235 @@ MAX_OPERANDS_FOR_O1: int = 3_000_000
 # c_min_instructions_for_loop): runs of at least this number of consecutive instructions of a
 # group, of the same type and parameters, whose target and operand slots advance by constant
 # steps, are written as one loop (TensCalc's minInstructions4loop, writeCinstructionsC; its
-# default, 100, misses the runs of 32 of sls_box_400_32: with 8, its machine code is 6.7 times
-# smaller and its solve 23% faster, and no benchmark is slower)
+# default, 50, misses the runs of 32 of sls_box_400_32: with 8 instead of 100, its machine code is
+# 6.7 times smaller and its solve 23% faster, and no benchmark is slower)
 MIN_INSTRUCTIONS_FOR_LOOP: int = 8
+
+# unrolling of the innermost loops of c-blocks by the generator, for compilers without
+# -funroll-loops (COptions.unroll_loops): with clang's -O1 alone, by 8 it closes 29-36% of the gap
+# to -O1 -funroll-loops on mpc_unicycle_200, 54-56% on l1l2_200 and all of it on sls_box_400_32 (by
+# 4: 9-19%, 50-51% and all), for 7-12% more machine code; the rest is in loops it leaves alone
+# (the factorizations' scalar code, triangles, split reductions)
+UNROLL_WITHOUT_FLAG: int = 8
+
+# a decimal floating literal of C (as _number writes them): digits with a point or an exponent,
+# not part of a name or of another number
+_FLOATING_LITERAL = re.compile(
+    r"(?<![\w.])((?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)(?![\w.])"
+)
+
+
+def single_precision_source(text: str) -> str:
+    """The C code of statements generated in double precision, in single precision
+    (:func:`place_singles`): the type ``double`` becomes
+    ``float`` (the accumulators and the locals of the factorizations), ``DBL_MAX`` becomes ``FLT_MAX``,
+    ``<math.h>`` becomes ``<tgmath.h>``, whose type-generic macros call the ``float`` functions
+    (``fabsf``, ``sqrtf``, ``expf``, ...) on ``float`` arguments, and each floating literal gets
+    the suffix ``f`` (the largest double becomes ``FLT_MAX``). A double literal would make each expression that uses it compute in double
+    and round back to float when stored; with the suffix the arithmetic stays in float, and a
+    constant takes the value that a ``float`` slot would hold anyway (a literal below
+    ``FLT_MIN``, such as ``1e-300``, becomes 0, one above ``FLT_MAX`` infinity: the solvers'
+    constants that would change are chosen for single precision before the code is generated).
+    ``M_PI`` stays a double, so ``normpdf`` computes its constant in double.
+
+    Args:
+        text (str): the code in double precision.
+
+    Returns:
+        str: the code in single precision.
+    """
+    text = re.sub(r"\bdouble\b", "float", text)
+    text = text.replace("DBL_MAX", "FLT_MAX").replace("#include <math.h>", "#include <tgmath.h>")
+    # the largest double, the start of the minimum of largest_step in c-blocks
+    text = text.replace(_number(float(np.finfo(np.float64).max)), "FLT_MAX")
+    return _FLOATING_LITERAL.sub(r"\1f", text)
+
+
+# ----------------------------------------------------------------------
+# computations with parts in single precision (tc.single)
+# ----------------------------------------------------------------------
+
+SINGLE_BASE: int = 10**15
+"""First position of the single-precision values while the code is generated: they are written as
+entries of ``m`` from this one on, and :func:`place_singles` moves them to the array ``f``."""
+
+_PLACE = re.compile(r"\bm(\[[^\]]*\]|\+\d+)")
+_LARGE = re.compile(r"\d{15,}")
+_MEMCPY = re.compile(r"memcpy\((\w+)\+(\d+),(\w+)(?:\+(\d+))?,(\d+)\*sizeof\(double\)\);")
+_WRITES_F = re.compile(r"\bf\[[^\]]*\]\s*[-+*/]?=(?!=)|\bmem(?:set|cpy)\(f\+")
+_WRITES_M = re.compile(r"\bm\[[^\]]*\]\s*[-+*/]?=(?!=)|\bmem(?:set|cpy)\(m\+")
+
+
+def place_singles(text: str) -> str:
+    """The C code of some statements, with their single-precision values, at the positions of
+    ``m`` from ``SINGLE_BASE`` on, moved to the array ``f`` (from position 0).
+
+    Statements that write only to ``f`` are computed in single precision
+    (:func:`single_precision_source`); in the others, C converts the values of ``f`` that they
+    read to double.
+
+    Args:
+        text (str): the statements (a nest, or a statement of a function's body).
+
+    Returns:
+        str: the statements.
+    """
+    if not _LARGE.search(text):
+        return text
+
+    def moved(match: re.Match) -> str:
+        place, count = _LARGE.subn(lambda n: str(int(n[0]) - SINGLE_BASE), match[1])
+        return ("f" if count else "m") + place
+
+    text = _PLACE.sub(moved, text)
+
+    def copied(match: re.Match) -> str:
+        target, first, source, start, size = match.groups()
+        if (target == "f") == (source == "f"):
+            return match[0]  # the same type (the size of a float: below)
+        return f"for (ptrdiff_t i=0; i<{size}; i++) {target}[{first}+i]={source}[{start or 0}+i];"
+
+    text = _MEMCPY.sub(copied, text)
+    if _WRITES_F.search(text) and not _WRITES_M.search(text):
+        text = single_precision_source(text)
+    return text
+
+
+FLUSH_SUBNORMALS = """\
+/* While a group computes, results below the smallest normal number (1.2e-38 for a float) are 0:
+   processors compute with subnormal numbers up to 100 times more slowly. */
+#if defined(__SSE2__) || defined(_M_X64)
+#include <xmmintrin.h>
+#define TC_FLUSH_BEGIN unsigned int tc_mode=_mm_getcsr(); _mm_setcsr(tc_mode|0x8040);
+#define TC_FLUSH_END _mm_setcsr(tc_mode);
+#elif defined(__aarch64__) && defined(__GNUC__)
+#define TC_FLUSH_BEGIN unsigned long long tc_mode; \\
+  __asm__ __volatile__("mrs %0, fpcr" : "=r"(tc_mode)); \\
+  __asm__ __volatile__("msr fpcr, %0" : : "r"(tc_mode|(1ULL<<24)));
+#define TC_FLUSH_END __asm__ __volatile__("msr fpcr, %0" : : "r"(tc_mode));
+#else
+#define TC_FLUSH_BEGIN
+#define TC_FLUSH_END
+#endif"""
+
+
+def with_singles(source: str) -> str:
+    """The generated source (without the solver loop) or header of a computation that has values
+    in single precision: its functions get the array ``f`` beside ``m``, call the ``float``
+    versions of the mathematical functions on ``float`` arguments, and flush the subnormal numbers
+    to 0 (:data:`FLUSH_SUBNORMALS`), which values in single precision reach more often.
+
+    Args:
+        source (str): the code.
+
+    Returns:
+        str: the code.
+    """
+    source = re.sub(r"\b(group\d+(?:_\d+)?)\(double \*m\)", r"\1(double *m, float *f)", source)
+    source = re.sub(r"\b(group\d+(?:_\d+)?)\(m\);", r"\1(m, f);", source)
+    # the function of a group that calls those of its parts
+    source = re.sub(
+        r"^(static void group\d+\(double \*m, float \*f\))\n\{\n(.*?)\}$",
+        r"\1\n{\n  TC_FLUSH_BEGIN\n\2  TC_FLUSH_END\n}",
+        source,
+        flags=re.DOTALL | re.MULTILINE,
+    )
+    source = source.replace(_STATE_LOCALS, _STATE_LOCALS + "\n  float *f=s->f;\n  (void)f;")
+    return source.replace("#include <math.h>", "#include <tgmath.h>")
+
+
+def single_instructions(table: InstructionTable, precision: str) -> np.ndarray:
+    """Which instructions compute in single precision
+    (:func:`~pytenscalc.codegen.core.precisions.single_values`).
+
+    Args:
+        table (InstructionTable): the instructions.
+        precision (str): the default precision.
+
+    Returns:
+        np.ndarray: a boolean for each instruction; shape: (instructions,).
+    """
+    return single_values(
+        table.operands,
+        [type_ == "set" for type_ in table.types],
+        [conversion(t, p) for t, p in zip(table.types, table.parameters)],
+        precision,
+    )
+
+
+@dataclass(frozen=True)
+class COptions:
+    """Options of the C generators (:func:`generate_c`, :func:`build_c`, :func:`compile_c` and
+    :func:`~pytenscalc.codegen.backends.c.c_blocks.generate_c_blocks`), passed whole; the
+    solvers build them from their ``c_*`` options (:meth:`~pytenscalc.solvers.options.
+    OptimizeOptions.c_options`). Each generator reads the fields it uses.
+
+    Attributes:
+        max_operands_per_function (int): long groups are split into C functions that read at most
+            this number of operands (a single instruction with more gets a function of its own; a
+            loop nest of ``c-blocks`` counts its body's operands). Smaller functions compile
+            faster with ``-O1``.
+        max_operands_for_o1 (int): largest number of operands compiled with ``-O1`` when no
+            compiler flags are given (``-O0`` above it, which compiles faster).
+        min_instructions_for_loop (int): runs of at least this number of consecutive
+            instructions of a group, of the same type and parameters, whose target and operand
+            slots advance by constant steps, are written as one ``for`` loop (TensCalc's
+            ``minInstructions4loop``); so are the segments of at least this number of terms, at
+            constant steps, of an instruction with many operands (a long sum), and of the entries
+            of the sets, gets and copies (``memcpy`` when contiguous); 0 writes no loops. A loop
+            computes the same operations in the same order, so the values do not change. On
+            ``c-blocks``, for the scalar instructions of the factorizations.
+        ldl_ordering (str): the ordering of the LDL factorizations: ``"stages"`` (on ``c-blocks``,
+            factorizations on stages, :mod:`~pytenscalc.codegen.core.stage_ldl`; on ``c``, the
+            same as ``"minimum_degree"``), ``"minimum_degree"`` (SuperLU's) or ``"grouped"``
+            (:func:`~pytenscalc.codegen.core.orderings.grouped_ordering`, whose factors repeat
+            stage by stage).
+        reuse_memory (bool): on ``c``, values local to a dependency group share memory slots
+            (TensCalc's ``reuseMemory``); False gives each value a slot of its own.
+        share_local_memory (bool): on ``c``, with ``reuse_memory``, the local values of all groups
+            share one region of slots (TensCalc's ``reuseLocalMemory``), else only those of each
+            group (:func:`~pytenscalc.codegen.core.scalar_grouping.memory_slots`).
+        fuse_nests (bool): on ``c-blocks``, adjacent loop nests of a group with the same loops,
+            each reading what the previous one writes at the same index, are fused into one.
+        unroll_loops (int | None): on ``c-blocks``, the innermost loops of at least twice this
+            number of iterations compute this number of points per iteration, in the same order
+            (the values do not change); 1 unrolls nothing. None (the default): :func:`build_c`
+            unrolls by :data:`UNROLL_WITHOUT_FLAG` when it chooses the flags of MSVC (``cl``,
+            ``clang-cl``), which has no ``-funroll-loops``, and by 1 otherwise (the compiler's
+            ``-funroll-loops`` unrolls them).
+
+    """
+
+    max_operands_per_function: int = MAX_OPERANDS_PER_FUNCTION
+    max_operands_for_o1: int = MAX_OPERANDS_FOR_O1
+    min_instructions_for_loop: int = MIN_INSTRUCTIONS_FOR_LOOP
+    ldl_ordering: str = "stages"
+    reuse_memory: bool = True
+    share_local_memory: bool = True
+    fuse_nests: bool = True
+    unroll_loops: int | None = None
+
+
+def c_options(options: COptions | None, overrides: Mapping[str, Any]) -> COptions:
+    """The options of a C generator: ``options`` (default :class:`COptions`) with the fields
+    given as keyword arguments changed.
+
+    Args:
+        options (COptions | None): the options.
+        overrides (Mapping[str, Any]): fields of :class:`COptions` to change.
+
+    Returns:
+        COptions: the options.
+
+    Raises:
+        TypeError: when a keyword is not a field of :class:`COptions`.
+    """
+    options = COptions() if options is None else options
+    fields = {f.name for f in dataclasses.fields(COptions)}
+    unknown = sorted(set(overrides) - fields)
+    if unknown:
+        raise TypeError(f"unknown C options {unknown}; the options are {sorted(fields)}")
+    return dataclasses.replace(options, **overrides) if overrides else options
 
 
 def _runs(
@@ -281,7 +517,7 @@ def _reduction_form(type_: str, parameters: Any) -> tuple | None:
             lambda head: "a",
         )
     if type_ in ("min", "max", "min0", "max0"):
-        c_function = "fmin" if type_.startswith("min") else "fmax"
+        c_function = "tc_nan_min" if type_.startswith("min") else "tc_nan_max"
         zero = type_.endswith("0")
         return (
             0,
@@ -299,10 +535,10 @@ def _reduction_form(type_: str, parameters: Any) -> tuple | None:
             None,
             "",
             lambda key, x: f"a=fabs({x[0]});",
-            lambda key, x: f"a=fmax(a,fabs({x[0]}));",
+            lambda key, x: f"a=tc_nan_max(a,fabs({x[0]}));",
             lambda head: "a",
         )
-    if type_ == "clp":
+    if type_ == "largest_step":
 
         def clp_step(key: Any, x: list[str]) -> str:
             return f"if ({x[1]}<0 && -{x[0]}/{x[1]}<a) a=-{x[0]}/{x[1]};"
@@ -328,8 +564,8 @@ def _reduction_form(type_: str, parameters: Any) -> tuple | None:
     return None
 
 
-# the independent accumulators of a loop of a minimum, a maximum or a clp: with one, each point
-# waits for the previous one (``a=fmin(a,x)`` is about 6 cycles on x86-64), with four the loop
+# the independent accumulators of a loop of a minimum, a maximum or a largest_step: with one, each point
+# waits for the previous one (``a=tc_nan_min(a,x)`` is a few cycles on x86-64), with four the loop
 # is about 3 times faster
 REDUCTION_ACCUMULATORS = 4
 
@@ -338,12 +574,13 @@ def reduction_combine(type_: str) -> Callable[[str, str], str] | None:
     """How two partial results of a reduction of type ``type_`` combine, as a C expression of
     the two; ``None`` for reductions whose result would depend on the order of the points (the
     sums, whose rounding would change). A minimum or a maximum does not depend on the order,
-    nor does ``fmin``'s handling of NaN, and ``clp`` is a minimum of quotients (never NaN)."""
+    nor does a NaN (which wins, :func:`source_preamble`), and ``largest_step`` is a minimum of quotients
+    (never NaN)."""
     if type_ in ("min", "min0"):
-        return lambda a, b: f"fmin({a},{b})"
+        return lambda a, b: f"tc_nan_min({a},{b})"
     if type_ in ("max", "max0", "max_abs"):
-        return lambda a, b: f"fmax({a},{b})"
-    if type_ == "clp":
+        return lambda a, b: f"tc_nan_max({a},{b})"
+    if type_ == "largest_step":
         return lambda a, b: f"({b}<{a}?{b}:{a})"
     return None
 
@@ -495,7 +732,7 @@ def _statement(target: str, type_: str, parameters: Any, x: list[str]) -> str:
     # reductions are written as one statement per operand: nested calls would exceed the
     # compiler's limit on nesting (256 in clang) for long reductions
     if type_ in ("min", "max", "min0", "max0"):
-        c_function = "fmin" if type_.startswith("min") else "fmax"
+        c_function = "tc_nan_min" if type_.startswith("min") else "tc_nan_max"
         lines = [f"{target}={x[0]};"]
         for operand in x[1:] + (["0.0"] if type_.endswith("0") else []):
             lines.append(f"{target}={c_function}({target},{operand});")
@@ -505,13 +742,13 @@ def _statement(target: str, type_: str, parameters: Any, x: list[str]) -> str:
     if type_ == "max_abs":
         lines = [f"{target}=fabs({x[0]});"]
         for operand in x[1:]:
-            lines.append(f"{target}=fmax({target},fabs({operand}));")
+            lines.append(f"{target}=tc_nan_max({target},fabs({operand}));")
         return "\n  ".join(lines)
     if type_ == "all":
         return f"{target}=({'&&'.join(f'{a}!=0' for a in x)})?1.0:0.0;"
     if type_ == "any":
         return f"{target}=({'||'.join(f'{a}!=0' for a in x)})?1.0:0.0;"
-    if type_ == "clp":
+    if type_ == "largest_step":
         lines = [f"{target}=DBL_MAX;"]
         for position, step in zip(x[0::2], x[1::2]):
             lines.append(
@@ -554,7 +791,7 @@ def _group_functions(
                 lines.append("  ptrdiff_t i;")
             for run in part:
                 if len(run) > 1:
-                    lines.append("  " + _loop(run, table, slot))
+                    lines.append("  " + place_singles(_loop(run, table, slot)))
                     continue
                 k = run[0]
                 operand_slots = [int(slot[i]) for i in table.operands[k]]
@@ -566,7 +803,7 @@ def _group_functions(
                     min_instructions_for_loop,
                 )
                 if block is not None:
-                    lines.append("  " + block)
+                    lines.append("  " + place_singles(block))
                     continue
                 statement = instruction_statement(
                     int(slot[k]),
@@ -574,7 +811,7 @@ def _group_functions(
                     table.parameters[k],
                     [int(slot[i]) for i in table.operands[k]],
                 )
-                lines.append("  " + statement)
+                lines.append("  " + place_singles(statement))
             lines.append("}")
             functions.append("\n".join(lines))
         calls = "".join(f"  group{g}_{p}(m);\n" for p in range(len(parts)))
@@ -608,17 +845,19 @@ def state_header(
     buffer_size: int,
     prototypes: list[str],
     extra_header: str = "",
+    single_count: int = 0,
 ) -> str:
     """The ``.h`` file of a generated computation: the state struct and the prototypes (shared
     by the ``c`` and ``c-blocks`` backends, whose states have the same layout).
 
     Args:
         prefix (str): prefix of the C names.
-        slot_count (int): number of doubles of ``m``.
+        slot_count (int): number of values of ``m``.
         group_count (int): number of dependency groups (flags ``valid``).
-        buffer_size (int): number of doubles of the buffer of the copies.
+        buffer_size (int): number of values of the buffer of the copies.
         prototypes (list[str]): declarations of the exported functions.
         extra_header (str): declarations appended.
+        single_count (int): number of values of ``f``, those in single precision.
 
     Returns:
         str: the header.
@@ -647,6 +886,11 @@ def state_header(
         f"  double m[{max(slot_count, 1)}];  /* values of the instructions (memory slots) */",
         f"  int valid[{max(group_count, 1)}];  /* whether each group is up to date */",
         f"  double copy[{buffer_size}];  /* buffer of the copies */",
+        *(
+            [f"  float f[{single_count}];  /* values in single precision */"]
+            if single_count
+            else []
+        ),
         f"}} {state};",
         "",
         *prototypes,
@@ -682,11 +926,17 @@ def source_preamble(prefix: str) -> list[str]:
         "#else",
         "#define TC_NOINLINE",
         "#endif",
+        "",
+        "/* minimum and maximum that return NaN when either operand is NaN, as numpy's min and max",
+        "   (fmin and fmax return the other operand): a NaN pivot of a factorization makes the",
+        "   smallest inequality NaN, outside, and a NaN gradient makes its norm NaN */",
+        "static inline double tc_nan_min(double a, double b) { return (a < b || a != a) ? a : b; }",
+        "static inline double tc_nan_max(double a, double b) { return (a > b || a != a) ? a : b; }",
     ]
 
 
 def lifecycle_functions(
-    prefix: str, slot_count: int, group_count: int
+    prefix: str, slot_count: int, group_count: int, single_count: int = 0
 ) -> list[tuple[str, list[str]]]:
     """Signatures and bodies of ``<prefix>_state_size``, ``_init``, ``_create`` and ``_free``.
 
@@ -694,6 +944,7 @@ def lifecycle_functions(
         prefix (str): prefix of the C names.
         slot_count (int): number of doubles of ``m``.
         group_count (int): number of dependency groups.
+        single_count (int): number of floats of ``f``.
 
     Returns:
         list[tuple[str, list[str]]]: the functions.
@@ -706,6 +957,7 @@ def lifecycle_functions(
             [
                 "  int i;",
                 f"  for (i=0; i<{slot_count}; i++) s->m[i]=NAN;",
+                *([f"  for (i=0; i<{single_count}; i++) s->f[i]=NAN;"] if single_count else []),
                 f"  for (i=0; i<{group_count}; i++) s->valid[i]=0;",
             ],
         ),
@@ -731,7 +983,9 @@ class CCode:
         groups (ScalarGroups): the instructions and groups it computes.
         slot (np.ndarray): memory slot (index in ``m``) of each instruction, -1 for none;
             shape: (instructions,).
-        slot_count (int): number of memory slots.
+        slot_count (int): number of memory slots of ``m`` (the values in double precision).
+        single_count (int): number of slots of ``f`` (those in single; their ``slot`` starts at
+            ``SINGLE_BASE``).
     """
 
     source: str
@@ -739,6 +993,7 @@ class CCode:
     groups: ScalarGroups
     slot: np.ndarray
     slot_count: int
+    single_count: int = 0
 
     @property
     def instruction_count(self) -> int:
@@ -758,14 +1013,13 @@ class CCode:
 
 
 def generate_c(
-    code: CSparse,
+    code: Computation,
     prefix: str = "tc",
     extra_source: str = "",
     extra_header: str = "",
-    max_operands_per_function: int = MAX_OPERANDS_PER_FUNCTION,
-    min_instructions_for_loop: int = MIN_INSTRUCTIONS_FOR_LOOP,
-    ldl_ordering: str = "minimum_degree",
     typical_inputs: Mapping[str, Any] | None = None,
+    options: COptions | None = None,
+    **overrides: Any,
 ) -> CCode:
     """C source and header of a computation.
 
@@ -773,36 +1027,33 @@ def generate_c(
     source includes the header as ``"<prefix>.h"``.
 
     Args:
-        code (CSparse): the declarations.
+        code (Computation): the declarations.
         prefix (str): prefix of the names of the struct and of the functions (a C identifier).
         extra_source (str): C code appended to the source (it may call the functions).
         extra_header (str): declarations appended to the header.
-        max_operands_per_function (int): long groups are split into C functions that read at
-            most this number of operands (a single instruction with more gets a function of its
-            own). Smaller functions compile faster with ``-O1``.
-        min_instructions_for_loop (int): runs of at least this number of consecutive
-            instructions of a group, of the same type and parameters, whose target and operand
-            slots advance by constant steps, are written as one ``for`` loop (TensCalc's
-            ``minInstructions4loop``); so are the segments of at least this number of terms,
-            at constant steps, of an instruction with many operands (a long sum), and of the
-            entries of the sets, gets and copies (``memcpy`` when contiguous); 0 writes no
-            loops. A loop computes the same operations in the same order, so the values do not
-            change.
-        ldl_ordering (str): the ordering of the LDL factorizations: ``"minimum_degree"``
-            (SuperLU's), ``"grouped"`` (:func:`~pytenscalc.codegen.core.orderings.
-            grouped_ordering`, whose factors repeat stage by stage) or ``"stages"`` (on this
-            backend, the same as ``"minimum_degree"``; ``c-blocks`` factors on stages).
         typical_inputs (Mapping[str, Any] | None): values of the input variables at a typical
             instance, from which the pivot orders of the LU factorizations come
-            (:func:`~pytenscalc.codegen.core.scalarize.scalarize`); default random values.
+            (:func:`~pytenscalc.codegen.core.scalarization.scalarize`); default random values.
+        options (COptions | None): the options (``max_operands_per_function``,
+            ``min_instructions_for_loop``, ``ldl_ordering``, ``reuse_memory`` and
+            ``share_local_memory``); default :class:`COptions`.
+        **overrides (Any): fields of :class:`COptions` that change ``options``.
 
     Returns:
         CCode: the source, the header, and the instructions and groups.
     """
     if not prefix.isidentifier() or not prefix.isascii():
         raise ValueError(f"the prefix must be a C identifier (not {prefix!r})")
-    groups = scalar_groups(code, ldl_ordering, typical_inputs)
-    slot, count = memory_slots(groups)
+    options = c_options(options, overrides)
+    min_instructions_for_loop = options.min_instructions_for_loop
+    groups = scalar_groups(code, options.ldl_ordering, typical_inputs)
+    # the values in single precision get slots of an array of their own
+    single = single_instructions(groups.scalarization.table, code.precision)
+    reuse = (options.reuse_memory, options.share_local_memory)
+    slot, count = memory_slots(groups, *reuse, ~single)
+    single_slot, single_count = memory_slots(groups, *reuse, single)
+    slot[single] = single_slot[single]
+    slot[single & (slot >= 0)] += SINGLE_BASE
     group_count = len(groups.groups)
     state = f"{prefix}_state"
 
@@ -813,7 +1064,7 @@ def generate_c(
         prototypes.append(f"TC_EXPORT {signature};")
         definitions.append(f"TC_EXPORT {signature}\n{{\n" + "\n".join(body) + "\n}")
 
-    for signature, body in lifecycle_functions(prefix, count, group_count):
+    for signature, body in lifecycle_functions(prefix, count, group_count, single_count):
         export(signature, body)
 
     for declaration in code.sets:
@@ -828,6 +1079,7 @@ def generate_c(
             entries = np.flatnonzero(used)  # shape: (used entries,)
             pairs = np.column_stack([set_ids[entries], entries])  # shape: (used entries, 2)
             body += _assignments("m", "value", pairs, min_instructions_for_loop)
+        body = [place_singles(line) for line in body]
         body.append("  (void)value;")
         body += _invalidate(groups, {name})
         export(f"void {prefix}_{declaration.name}({state} *s, const double *value)", body)
@@ -839,29 +1091,51 @@ def generate_c(
             _check_output(groups, expression)
             sparsity = groups.sparsity(expression)
             size = math.prod(expression.shape)
-            body.append(f"  memset(out{j},0,{size}*sizeof(double));")
+            if np.unique(sparsity.indices).size < size:  # structural zeros to write
+                body.append(f"  memset(out{j},0,{size}*sizeof(double));")
             pairs = np.column_stack(
                 [sparsity.indices, slot[sparsity.instructions]]
             )  # shape: (nnz, 2)
-            body += _assignments(f"out{j}", "m", pairs, min_instructions_for_loop)
+            body += map(
+                place_singles, _assignments(f"out{j}", "m", pairs, min_instructions_for_loop)
+            )
         export(f"void {prefix}_{declaration.name}({state} *s{arguments})", body)
 
-    # the copies go through a buffer in the state, with the structural nonzeros of the sources
+    # the copies go through a buffer in the state, with the structural nonzeros of the sources,
+    # unless no destination entry is a source entry: they then copy from m to m directly
     buffer_size = 1
     for declaration in code.copies:
-        body = [_STATE_LOCALS, "  double *t=s->copy;"] + _compute(groups, declaration.name)
-        position = 0
-        slots: list[dict[int, int]] = []  # per source: dense index -> slot in the buffer
         for source in declaration.sources:
             _check_output(groups, source)
+        read = {
+            int(slot[k])
+            for source in declaration.sources
+            for k in groups.sparsity(source).instructions
+        }
+        written = {
+            int(slot[k])
+            for destination in declaration.destinations
+            for k in groups.set_instructions[destination.name]
+            if k >= 0
+        }
+        direct = not read & written
+        body = [_STATE_LOCALS] + ([] if direct else ["  double *t=s->copy;"])
+        body += _compute(groups, declaration.name)
+        position = 0
+        # per source: dense index -> slot in the buffer, or in m when direct
+        slots: list[dict[int, int]] = []
+        for source in declaration.sources:
             sparsity = groups.sparsity(source)
             positions: dict[int, int] = {}
             pairs = []
             for i, k in zip(sparsity.indices, sparsity.instructions):
+                if direct:
+                    positions[int(i)] = int(slot[k])
+                    continue
                 pairs.append((position, int(slot[k])))
                 positions[int(i)] = position
                 position += 1
-            body += _assignments("t", "m", pairs, min_instructions_for_loop)
+            body += map(place_singles, _assignments("t", "m", pairs, min_instructions_for_loop))
             slots.append(positions)
         buffer_size = max(buffer_size, position)
         for destination, positions in zip(declaration.destinations, slots):
@@ -876,18 +1150,49 @@ def generate_c(
                     pieces.append((copied, []))
                 pieces[-1][1].append((int(slot[k]), positions.get(i, 0)))
             for copied, pairs in pieces:
-                source = "t" if copied else None
-                body += _assignments("m", source, pairs, min_instructions_for_loop)
+                source = ("m" if direct else "t") if copied else None
+                body += map(
+                    place_singles, _assignments("m", source, pairs, min_instructions_for_loop)
+                )
         body += _invalidate(groups, {d.name for d in declaration.destinations})
         export(f"void {prefix}_{declaration.name}({state} *s)", body)
 
-    header = state_header(prefix, count, group_count, buffer_size, prototypes, extra_header)
+    header = state_header(
+        prefix,
+        count,
+        group_count,
+        buffer_size,
+        prototypes,
+        extra_header,
+        single_count,
+    )
     lines = source_preamble(prefix)
-    lines += _group_functions(groups, slot, max_operands_per_function, min_instructions_for_loop)
+    preamble = len(lines)
+    lines += _group_functions(
+        groups, slot, options.max_operands_per_function, min_instructions_for_loop
+    )
     lines += definitions
+    if single_count:
+        lines = [with_singles(part) for part in lines]
+        lines.insert(preamble, FLUSH_SUBNORMALS)
+    return CCode(join_source(lines, extra_source), header, groups, slot, count, single_count)
+
+
+def join_source(lines: list[str], extra_source: str) -> str:
+    """The ``.c`` file of a generated computation: its parts, joined by blank lines, then
+    ``extra_source`` (the solver loop).
+
+    Args:
+        lines (list[str]): the parts of the computation.
+        extra_source (str): C code appended.
+
+    Returns:
+        str: the source.
+    """
+    source = "\n\n".join(lines)
     if extra_source:
-        lines.append(extra_source.rstrip("\n"))
-    return CCode("\n\n".join(lines) + "\n", header, groups, slot, count)
+        source += "\n\n" + extra_source.rstrip("\n")
+    return source + "\n"
 
 
 def _library_suffix() -> str:
@@ -934,7 +1239,7 @@ def _remove_old_libraries(folder: Path, classname: str, keep: Path) -> None:
 
 
 def compile_c(
-    code: CSparse,
+    code: Computation,
     classname: str,
     folder: str | Path | None = None,
     compiler: str = "cc",
@@ -942,16 +1247,16 @@ def compile_c(
     extra_source: str = "",
     extra_header: str = "",
     extra_flags: tuple[str, ...] = (),
-    max_operands_per_function: int = MAX_OPERANDS_PER_FUNCTION,
-    max_operands_for_o1: int = MAX_OPERANDS_FOR_O1,
-    min_instructions_for_loop: int = MIN_INSTRUCTIONS_FOR_LOOP,
     blocks: bool = False,
+    typical_inputs: Mapping[str, Any] | None = None,
+    options: COptions | None = None,
+    **overrides: Any,
 ) -> type:
     """Generate the C code of a computation, compile it and load it (:func:`build_c`, then
     :func:`load_c`).
 
     Args:
-        code (CSparse): the declarations.
+        code (Computation): the declarations.
         classname (str): name of the Python class, of the files and prefix of the C names.
         folder (str | Path | None): folder for the C files and the library; default a new
             temporary folder.
@@ -959,17 +1264,18 @@ def compile_c(
             MinGW's ``gcc``), or MSVC's ``cl`` or ``clang-cl``.
         flags (tuple[str, ...] | None): compiler flags; default ``-O1`` (``-O1 -funroll-loops``
             with ``blocks``, except for MSVC), or ``-O0`` (``-Od`` for MSVC) for computations with
-            more than ``max_operands_for_o1`` operands (``-O1`` compiles slowly).
+            more than ``options.max_operands_for_o1`` operands (``-O1`` compiles slowly).
         extra_source (str): C code appended to the source (see :func:`generate_c`).
         extra_header (str): declarations appended to the header.
         extra_flags (tuple[str, ...]): compiler flags added to ``flags`` (e.g. ``-D`` macros).
-        max_operands_per_function (int): see :func:`generate_c`.
-        max_operands_for_o1 (int): largest number of operands compiled with ``-O1`` when
-            ``flags`` is not given.
-        min_instructions_for_loop (int): see :func:`generate_c`.
         blocks (bool): generate loop nests over blocks (the backend ``c-blocks``,
             :func:`~pytenscalc.codegen.backends.c.c_blocks.generate_c_blocks`) instead of
             scalar instructions.
+        typical_inputs (Mapping[str, Any] | None): see :func:`generate_c` (ignored with
+            ``blocks``, whose LU on stages pivots by its own thresholds).
+        options (COptions | None): the options of the generators; default :class:`COptions`.
+        **overrides (Any): fields of :class:`COptions` that change ``options`` (for example
+            ``min_instructions_for_loop=0``).
 
     Returns:
         type: the class; ``classname()`` creates an instance with its own state.
@@ -984,16 +1290,15 @@ def compile_c(
         extra_source,
         extra_header,
         extra_flags,
-        max_operands_per_function,
-        max_operands_for_o1,
-        min_instructions_for_loop,
         blocks,
+        typical_inputs,
+        c_options(options, overrides),
     )
     return load_c(folder, classname)
 
 
 def build_c(
-    code: CSparse,
+    code: Computation,
     classname: str,
     folder: str | Path,
     compiler: str = "cc",
@@ -1001,12 +1306,10 @@ def build_c(
     extra_source: str = "",
     extra_header: str = "",
     extra_flags: tuple[str, ...] = (),
-    max_operands_per_function: int = MAX_OPERANDS_PER_FUNCTION,
-    max_operands_for_o1: int = MAX_OPERANDS_FOR_O1,
-    min_instructions_for_loop: int = MIN_INSTRUCTIONS_FOR_LOOP,
     blocks: bool = False,
-    ldl_ordering: str = "stages",
     typical_inputs: Mapping[str, Any] | None = None,
+    options: COptions | None = None,
+    **overrides: Any,
 ) -> dict[str, Any]:
     """Generate the C code of a computation and compile it, without loading it.
 
@@ -1018,7 +1321,7 @@ def build_c(
     removed (on Windows, once they are no longer loaded).
 
     Args:
-        code (CSparse): the declarations.
+        code (Computation): the declarations.
         classname (str): name of the Python class, of the files and prefix of the C names.
         folder (str | Path): folder for the files (created if needed).
         compiler (str): see :func:`compile_c`.
@@ -1026,34 +1329,32 @@ def build_c(
         extra_source (str): see :func:`compile_c`.
         extra_header (str): see :func:`compile_c`.
         extra_flags (tuple[str, ...]): see :func:`compile_c`.
-        max_operands_per_function (int): see :func:`compile_c`.
-        max_operands_for_o1 (int): see :func:`compile_c`.
-        min_instructions_for_loop (int): see :func:`compile_c`.
         blocks (bool): see :func:`compile_c`.
-        ldl_ordering (str): see :func:`generate_c` and
-            :func:`~pytenscalc.codegen.backends.c.c_blocks.generate_c_blocks`.
-        typical_inputs (Mapping[str, Any] | None): see :func:`generate_c` (ignored with
-            ``blocks``, whose LU on stages pivots by its own thresholds).
+        typical_inputs (Mapping[str, Any] | None): see :func:`compile_c`.
+        options (COptions | None): see :func:`compile_c`.
+        **overrides (Any): see :func:`compile_c`.
 
     Returns:
-        dict[str, Any]: the contents of ``<classname>.json``.
+        dict[str, Any]: the contents of ``<classname>.json``; its ``statistics`` are those of
+        the graph (``code.statistics``), of the instructions (``scalar`` and ``sparsity``, or
+        ``blocks`` with ``blocks``; :mod:`~pytenscalc.codegen.core.statistics`), ``memory``
+        (the slots of the state and their bytes), ``files`` (bytes and lines of the source,
+        the header and the library) and ``seconds`` (to generate and to compile the code).
     """
+    options = c_options(options, overrides)
+    msvc = _is_msvc(compiler)
+    if options.unroll_loops is None:
+        # the default flags of c-blocks unroll loops, except MSVC's, which have no such flag
+        unroll = UNROLL_WITHOUT_FLAG if blocks and msvc and flags is None else 1
+        options = dataclasses.replace(options, unroll_loops=unroll)
+    start = time.perf_counter()
     if blocks:
         from .c_blocks import generate_c_blocks
 
-        generator = generate_c_blocks
+        generated = generate_c_blocks(code, classname, extra_source, extra_header, options)
     else:
-        generator = generate_c
-    generated = generator(
-        code,
-        classname,
-        extra_source,
-        extra_header,
-        max_operands_per_function,
-        min_instructions_for_loop,
-        ldl_ordering,
-        **({} if blocks else {"typical_inputs": typical_inputs}),
-    )
+        generated = generate_c(code, classname, extra_source, extra_header, typical_inputs, options)
+    generate_seconds = time.perf_counter() - start
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     c_file = folder / f"{classname}.c"
@@ -1061,9 +1362,8 @@ def build_c(
     c_file.write_text(generated.source)
     header_file.write_text(generated.header)
     operands = generated.operand_count
-    msvc = _is_msvc(compiler)
     if flags is None:
-        if operands <= max_operands_for_o1:
+        if operands <= options.max_operands_for_o1:
             # loop nests over blocks gain most of -O2's speed from unrolling, which -O1 leaves
             # out (measured on the benchmarks)
             flags = ("-O1", "-funroll-loops") if blocks and not msvc else ("-O1",)
@@ -1089,12 +1389,38 @@ def build_c(
             compiler, *flags, *extra_flags, "-shared", "-fPIC", "-o", str(library_file),
             str(c_file), "-lm",
         ]  # fmt: skip
-    if not library_file.exists():
+    start = time.perf_counter()
+    compiled = not library_file.exists()
+    if compiled:
         completed = subprocess.run(command, check=False, capture_output=True, text=True)
         if completed.returncode != 0:
             raise RuntimeError(
                 f"compilation failed: {' '.join(command)}\n{completed.stdout}{completed.stderr}"
             )
+    compile_seconds = time.perf_counter() - start
+    if isinstance(generated, CCode):
+        code_statistics = {
+            "scalar": scalar_statistics(
+                generated.groups.scalarization.table, generated.groups.groups
+            ),
+            "sparsity": sparsity_statistics(generated.groups.scalarization.sparsities),
+        }
+    else:
+        code_statistics = {"blocks": block_statistics(generated.program, generated.groups)}
+    statistics = {
+        **code.statistics,
+        **code_statistics,
+        "memory": {
+            "slots": generated.slot_count + generated.single_count,
+            "bytes": 8 * generated.slot_count + 4 * generated.single_count,
+        },
+        "files": file_statistics([c_file, header_file, library_file]),
+        "seconds": {
+            "generate": generate_seconds,
+            # None when the library was there already (the same code and flags)
+            "compile": compile_seconds if compiled else None,
+        },
+    }
     interface = {
         "library": library_file.name,
         "sets": [
@@ -1119,8 +1445,9 @@ def build_c(
             "instructions": generated.instruction_count,
             "operands": operands,
             "groups": generated.group_count,
-            "slots": generated.slot_count,
+            "slots": generated.slot_count + generated.single_count,
         },
+        "statistics": statistics,
     }
     (folder / f"{classname}.json").write_text(json.dumps(interface, indent=1) + "\n")
     return interface
@@ -1142,7 +1469,12 @@ def load_c(folder: str | Path, classname: str) -> type:
     library[f"{classname}_state_size"].restype = ctypes.c_size_t
     build = dict(interface["build"])
     build["state_size"] = getattr(library, f"{classname}_state_size")()
-    return _make_class(interface, library, classname, folder / f"{classname}.c", build)
+    generated = _make_class(interface, library, classname, folder / f"{classname}.c", build)
+    statistics = dict(interface.get("statistics", {}))
+    if statistics:
+        statistics["memory"] = {**statistics["memory"], "state_bytes": build["state_size"]}
+    generated.code_statistics = statistics
+    return generated
 
 
 class CComputation:
@@ -1154,10 +1486,12 @@ class CComputation:
         build (dict[str, Any]): how the library was built: ``compiler``, ``flags``, numbers of
             ``instructions``, ``operands``, ``groups`` and memory ``slots``, and ``state_size``
             (bytes).
+        code_statistics (dict[str, Any]): statistics of the code generation (see
+            :func:`build_c`), with the bytes of the state (``memory``, ``state_bytes``).
         _buffer (np.ndarray): memory of the state (8-byte aligned); shape: (words,).
         _pointer (ctypes.c_void_p): address of the state, passed to the C functions.
-        _m (np.ndarray): view of the memory slots of the instructions' values (NaN until
-            computed or set); shape: (slots,).
+        _m (np.ndarray): view of the memory slots of the instructions' values in double
+            precision (NaN until computed or set); shape: (slots,).
         _valid (np.ndarray): view of whether each group is up to date; shape: (groups,).
         _arguments (dict[str, tuple[list[np.ndarray], list[ctypes.c_void_p]]]): for each set and
             get, the instance's own buffers of the values passed to the C function, and their
@@ -1165,6 +1499,7 @@ class CComputation:
     """
 
     build: dict[str, Any]
+    code_statistics: dict[str, Any]
     _buffer: np.ndarray
     _pointer: ctypes.c_void_p
     _m: np.ndarray
@@ -1179,7 +1514,8 @@ class CComputation:
     def __init__(self) -> None:
         self._arguments = {}
         for name, shapes in self._argument_shapes.items():
-            buffers = [np.zeros(shape) for shape in shapes]  # shapes: those of the values
+            # shapes: those of the values
+            buffers = [np.zeros(shape) for shape in shapes]
             self._arguments[name] = (buffers, [ctypes.c_void_p(b.ctypes.data) for b in buffers])
         size = getattr(self._library, f"{self._prefix}_state_size")()
         self._buffer = np.zeros(-(-size // 8))  # shape: (words,)

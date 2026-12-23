@@ -17,11 +17,11 @@ signatures are those of the scalar backend ``c``
   factorization, or a node no block rule computes) with all of its instructions. Storages that
   one ``scalar`` node writes are one class, so all the writers of a class are in one group, and
   a group computes its units in program order. As in
-  :func:`~pytenscalc.codegen.core.scalar_groups.scalar_groups`, a group is the set of units with
+  :func:`~pytenscalc.codegen.core.scalar_grouping.scalar_groups`, a group is the set of units with
   the same variables they depend on and the same gets and copies that need them.
 - **Functions.** Each group is split into functions that read at most
   ``max_operands_per_function`` operands; a loop nest counts its body's operands.
-- **The ``scalar`` nodes** are scalarized (:func:`~pytenscalc.codegen.core.scalarize.
+- **The ``scalar`` nodes** are scalarized (:func:`~pytenscalc.codegen.core.scalarization.
   _scalarize_node`) on their operands' entries, each read from its position in ``m``, and
   written with the scalar backend's code (runs of instructions in loops, long reductions).
   Their operand entries are ``set`` instructions of the table, one per position, so entries
@@ -36,10 +36,10 @@ from __future__ import annotations
 
 import bisect
 import copy
-import heapq
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 
@@ -58,11 +58,13 @@ from ...core.block_instructions import (
     box_strides,
     warn_scalar_nodes,
 )
-from ...core.blocks import block_sparsities
-from ...core.csparse import CSparse
+from ...core.blocks import block_sparsities, row_major_strides
+from ...core.computation import Computation
 from ...core.equal_entries import EqualEntries
 from ...core.factorizations import FactorSparsity, factorize
-from ...core.scalarize import (
+from ...core.graphs import DependencyGraph, dependency_groups
+from ...core.precisions import conversion
+from ...core.scalarization import (
     InstructionTable,
     Sparsity,
     _scalarize_node,
@@ -88,9 +90,10 @@ from ...core.stage_lu import (
 )
 from .c_backend import (
     _STATE_LOCALS,
-    MAX_OPERANDS_PER_FUNCTION,
-    MIN_INSTRUCTIONS_FOR_LOOP,
+    FLUSH_SUBNORMALS,
     REDUCTION_ACCUMULATORS,
+    SINGLE_BASE,
+    COptions,
     _assignments,
     _loop,
     _number,
@@ -98,11 +101,15 @@ from .c_backend import (
     _runs,
     _statement,
     _strided,
+    c_options,
+    join_source,
     lifecycle_functions,
+    place_singles,
     reduction_combine,
     source_preamble,
     split_reduction_loop,
     state_header,
+    with_singles,
 )
 
 # the instruction kinds whose pattern may differ from the blocks of step 2 (the factor keeps the
@@ -377,6 +384,7 @@ class BlockCCode:
         base (list[int]): position in ``m`` of each storage.
         groups (list[list[int]]): the block instructions of each group, in order.
         slot_count (int): number of doubles of ``m``.
+        single_count (int): number of floats of ``f``.
         instruction_count (int): number of loop nests and scalar instructions computed.
         operand_count (int): number of operands they read (a loop nest counts its body's).
         loop_nests (int): number of loop nests written (one per block instruction of a group,
@@ -400,6 +408,7 @@ class BlockCCode:
     scalar_instructions: int
     nest_texts: list[str]
     nest_instructions: list[list[int]]
+    single_count: int = 0
 
     @property
     def group_count(self) -> int:
@@ -465,33 +474,61 @@ class _Nest:
         """The entry of ``array`` at position ``constant + strides . k``."""
         return _address(array, constant, [(f"k{c}", strides[c]) for c in self.live])
 
-    def wrap(self, body: str, hoist: tuple[int, str, str] | None = None) -> list[str]:
+    def wrap(
+        self, body: str, hoist: tuple[int, str, str] | None = None, unroll: int = 1
+    ) -> list[str]:
         """The loop nest around ``body`` (C statements separated by newlines), as lines
         indented by two spaces; ``hoist`` ``(depth, before, after)`` puts the statements
-        ``before`` and ``after`` around the loops from ``depth`` on (0 the outermost)."""
+        ``before`` and ``after`` around the loops from ``depth`` on (0 the outermost).
+
+        With ``unroll`` > 1, an innermost loop of at least ``2 * unroll`` points over the whole
+        coordinate (not cut by the triangle) computes ``unroll`` points per iteration, each in a
+        block that sets the coordinate, and the points left over after the loop; the points
+        come in the same order, so the values do not change (for compilers that do not unroll
+        loops: :class:`~pytenscalc.codegen.backends.c.c_backend.COptions`)."""
         lines = []
         indent = "  "
         closing: list[str] = []
         position = {c: n for n, c in enumerate(self.order)}
+        remainder: list[str] = []
+        statements = body.split("\n")
         for depth, c in enumerate(self.order):
             if hoist is not None and depth == hoist[0]:
                 lines.append(f"{indent}{{ {hoist[1]}")
                 closing.append(f"{indent}  {hoist[2]} }}")
                 indent += "  "
+            count = self.counts[c]
             low = "0"
-            condition = f"k{c}<{self.counts[c]}"
+            condition = f"k{c}<{count}"
             if self.triangle is not None:
                 i, j, d = self.triangle
                 if c == j and position[i] < position[j]:
                     condition += f" && k{c}<=k{i}+({d})"
                 elif c == i and position[j] < position[i]:
                     low = f"(k{j}-({d})>0?k{j}-({d}):0)"
+            innermost = depth == len(self.order) - 1
+            if innermost and unroll > 1 and count >= 2 * unroll and condition == f"k{c}<{count}":
+                stop = count - count % unroll
+                lines.append(f"{indent}for (ptrdiff_t k{c}u=0; k{c}u<{stop}; k{c}u+={unroll}) {{")
+                closing.append(f"{indent}}}")
+                for shift in range(unroll):
+                    point = f"k{c}u" if shift == 0 else f"k{c}u+{shift}"
+                    lines.append(f"{indent}  {{ const ptrdiff_t k{c}={point};")
+                    lines += [f"{indent}    {line}" for line in statements]
+                    lines.append(f"{indent}  }}")
+                for point in range(stop, count):
+                    remainder.append(f"{indent}{{ const ptrdiff_t k{c}={point};")
+                    remainder += [f"{indent}  {line}" for line in statements]
+                    remainder.append(f"{indent}}}")
+                statements = []
+                break
             lines.append(f"{indent}for (ptrdiff_t k{c}={low}; {condition}; k{c}++) {{")
             closing.append(f"{indent}}}")
             indent += "  "
-        lines += [indent + line for line in body.split("\n")]
-        lines += reversed(closing)
-        return lines
+        lines += [indent + line for line in statements]
+        closing.reverse()
+        # the points left over go right after the unrolled loop, inside the loops around it
+        return lines + closing[:1] + remainder + closing[1:]
 
 
 def _nest_statement(
@@ -537,16 +574,16 @@ def _nest_statement(
             return _statement(target, type_, None, x).replace("\n  ", "\n")
         raise NotImplementedError(f"loop nest of {type_}")
     if type_ in ("min", "max"):
-        c_function = "fmin" if type_ == "min" else "fmax"
+        c_function = "tc_nan_min" if type_ == "min" else "tc_nan_max"
         return "\n".join(f"{target}={c_function}({target},{a});" for a in x)
-    if type_ == "sqr":
+    if type_ == "square":
         return f"{target}+={x[0]}*{x[0]};"
     if type_ == "max_abs":
-        return f"{target}=fmax({target},fabs({x[0]}));"
+        return f"{target}=tc_nan_max({target},fabs({x[0]}));"
     if type_ in ("any", "all"):
         operator = "||" if type_ == "any" else "&&"
         return f"{target}=({target}!=0 {operator} {x[0]}!=0)?1.0:0.0;"
-    if type_ == "clp":
+    if type_ == "largest_step":
         return f"if ({x[1]}<0 && -{x[0]}/{x[1]}<{target}) {target}=-{x[0]}/{x[1]};"
     raise NotImplementedError(f"accumulation of {type_}")
 
@@ -565,7 +602,7 @@ class _StageIsland:
         slots (Slots): the slots of the factor and of the consumers' vectors (placed).
         region (int): position in ``m`` of slot 0.
         ldl (Program): the numeric LDL or LU.
-        solves (dict[int, tuple[str, Program]]): for each ``mldivide`` consumer, the namespace of
+        solves (dict[int, tuple[str, Program]]): for each ``solve`` consumer, the namespace of
             its vector and its program.
         unit_class (int): the class of the factorization node's unit.
         runs (list[MatchedRun] | None): for an ``lu``, the row permutation ``P`` of its matrix
@@ -632,7 +669,8 @@ def _stage_program_items(island: _StageIsland, program: Program) -> list[tuple[s
                     [f"{places[x]}*w{m}" for x, m in step[3]],
                 )
                 if step[0] == "diagonal":
-                    parts.append(f"double v = {value}; {places[step[1]]} = v; double r = 1.0/v;")
+                    store = "" if value == places[step[1]] else f" {places[step[1]]} = v;"
+                    parts.append(f"double v = {value};{store} double r = 1.0/v;")
                 elif step[4] is not None:
                     parts.append(f"double u{step[4]} = {value}; {places[step[1]]} = u{step[4]}*r;")
                 else:
@@ -653,6 +691,7 @@ def _stage_program_items(island: _StageIsland, program: Program) -> list[tuple[s
                     [f"{places[x]}*{places[y]}" for x, y in terms],
                 )
                 parts.append(f"double v = {value};")
+                unchanged = value == places[destination]  # v is the entry itself
                 if scale is not None:  # as the scalar LU's guard_pivot (a NaN stays NaN)
                     largest = _fmax_tree(
                         [places[scale]] + [f"fabs({places[a]})" for a in absolutes]
@@ -661,7 +700,9 @@ def _stage_program_items(island: _StageIsland, program: Program) -> list[tuple[s
                         f"double g = {_number(threshold)}*{largest};"
                         " if (fabs(v)<g) v = copysign(g,v);"
                     )
-                parts.append(f"{places[destination]} = v; double r = 1.0/v;")
+                    unchanged = False
+                store = "" if unchanged else f"{places[destination]} = v; "
+                parts.append(f"{store}double r = 1.0/v;")
             elif step[0] == "inverse":
                 parts.append(f"{places[step[1]]} = r;")
             elif step[0] == "entry":
@@ -706,12 +747,13 @@ def _stage_program_items(island: _StageIsland, program: Program) -> list[tuple[s
                 places[0], [f"{places[1 + 2 * x]}*{places[2 + 2 * x]}" for x in range(terms)]
             )
             if not border_count:
-                return f"{places[0]} = {value};" if terms else ";"
+                return f"{places[0]} = {value};" if terms else ""  # nothing to subtract
             updates = "".join(
                 f" {places[1 + 2 * terms + 2 * x]} -= {places[2 + 2 * terms + 2 * x]}*z;"
                 for x in range(border_count)
             )
-            return f"{{ double z = {value}; {places[0]} = z;{updates} }}"
+            store = f" {places[0]} = z;" if terms else ""
+            return f"{{ double z = {value};{store}{updates} }}"
         if kind == "backward":
             value = _minus_sum(
                 f"{places[0]}*{places[1]}",
@@ -733,7 +775,9 @@ def _stage_program_items(island: _StageIsland, program: Program) -> list[tuple[s
             for kind, *keys in item[1]:
                 steps = keys.pop(0) if kind in SPECIFIED else ()
                 places = [f"m[{_stage_place(island, key)}]" for key in keys]
-                items.append(("  " + statement(kind, places, steps), len(keys)))
+                text = statement(kind, places, steps)
+                if text:
+                    items.append(("  " + text, len(keys)))
             continue
         _, count, body, shift, reverse = item
         lines = []
@@ -746,7 +790,11 @@ def _stage_program_items(island: _StageIsland, program: Program) -> list[tuple[s
                     places.append(_strided(_stage_place(island, key, count * shift), -step))
                 else:
                     places.append(_strided(_stage_place(island, key, shift), step))
-            lines.append(statement(kind, places, steps))
+            text = statement(kind, places, steps)
+            if text:
+                lines.append(text)
+        if not lines:
+            continue
         text = "for (i=0; i<{}; i++) {{\n    {}\n  }}".format(count, "\n    ".join(lines))
         items.append(("  " + text, sum(len(op) - 1 for op in body)))
     return items
@@ -946,7 +994,7 @@ def _stage_unit(
     consumers: dict[int, list[int]],
 ) -> tuple[_Unit, int] | None:
     """The unit of a node of the stage path (an ``ldl`` or ``lu`` factored on stages, or its
-    ``ldl_d`` or ``mldivide``), with the new end of ``m``; None for any other node."""
+    ``ldl_d`` or ``solve``), with the new end of ``m``; None for any other node."""
     graph = program.graph
     node = graph.nodes[k]
     factors = program.blocks.stage_factors
@@ -957,7 +1005,7 @@ def _stage_unit(
         ldl = ldl_program(factor)
         solves = {}
         for c in consumers.get(k, []):
-            if graph.nodes[c].kind == "mldivide":
+            if graph.nodes[c].kind == "solve":
                 solves[c] = (f"y{c}", solve_program(factor, ldl.slots, f"y{c}"))
         ldl.slots.place()
         island = _StageIsland(ldl.slots, total, ldl, solves, unit_class)
@@ -989,7 +1037,7 @@ def _stage_unit(
         unit.items += _stage_program_items(island, ldl)
         unit.reads |= {view.storage for view in program.views[matrix]}
         return unit, total + ldl.slots.size
-    if node.kind not in ("ldl_d", "mldivide") or graph.operands[k][0] not in islands:
+    if node.kind not in ("ldl_d", "solve") or graph.operands[k][0] not in islands:
         return None
     island = islands[graph.operands[k][0]]
     slots = island.slots
@@ -1001,7 +1049,7 @@ def _stage_unit(
         for line in _block_lines(block, view, base[view.storage])
     ]
     fold = program.blocks.stage_factors[graph.operands[k][0]].fold
-    if node.kind == "mldivide":
+    if node.kind == "solve":
         namespace, solve = island.solves[k]
         b = graph.operands[k][1]
         covered = sum(block.size for block in program.blocks.sparsities[b].blocks)
@@ -1119,8 +1167,81 @@ def _stage_lu_unit(
     return unit, total + lu.slots.size
 
 
-def _nest_code(instruction: BlockInstruction, base: list[int], constant: str) -> list[str]:
-    """The C lines of a loop nest of a group (none for an empty box)."""
+def _accumulator_starts(instructions: list[BlockInstruction]) -> tuple[dict[int, float], set[int]]:
+    """The fills that only start the accumulators of the reduction after them.
+
+    A reduction (an accumulating nest with a summed coordinate) keeps each target entry in a
+    local accumulator, read from the target before its sum and written after it. When the
+    instruction before it on the target's storage is a ``load`` of a value into exactly the
+    entries it reduces into, each once, the accumulator can start at that value instead, and the
+    ``load`` is not written.
+
+    Args:
+        instructions (list[BlockInstruction]): the program's instructions.
+
+    Returns:
+        tuple[dict[int, float], set[int]]: the start of the accumulators of each such reduction,
+        by index, and the indices of the fills left out.
+    """
+    starts: dict[int, float] = {}
+    dropped: set[int] = set()
+    for index, fill in enumerate(instructions):
+        if (
+            fill.type != "load"
+            or fill.accumulate
+            or fill.triangle is not None
+            or fill.target is None
+            or any(n == 0 for n in fill.counts)
+        ):
+            continue
+        storage = fill.target.storage
+        for later_index in range(index + 1, len(instructions)):
+            later = instructions[later_index]
+            if later.type == "scalar":  # reads its operands through their views
+                break
+            reads = any(operand.storage == storage for operand in later.operands)
+            writes = later.target is not None and later.target.storage == storage
+            if not reads and not writes:
+                continue
+            if writes and not reads and _starts_from(fill, later):
+                starts[later_index] = float(fill.parameters)
+                dropped.add(index)
+            break
+    return starts, dropped
+
+
+def _starts_from(fill: BlockInstruction, reduction: BlockInstruction) -> bool:
+    """Whether ``reduction`` reduces, with an accumulator per entry, into exactly the entries
+    that ``fill`` writes, each entry once (:func:`_accumulator_starts`)."""
+    target = reduction.target
+    assert fill.target is not None and target is not None
+    if (
+        not reduction.accumulate
+        or reduction.triangle is not None
+        or target.offset != fill.target.offset
+        or not any(s == 0 and n > 1 for s, n in zip(target.strides, reduction.counts))
+    ):
+        return False
+
+    def moving(counts: tuple[int, ...], strides: tuple[int, ...]) -> list[tuple[int, int]]:
+        return sorted((s, n) for s, n in zip(strides, counts) if s != 0 and n > 1)
+
+    written = moving(reduction.counts, target.strides)
+    return written == moving(fill.counts, fill.target.strides) and _injective(
+        tuple(n for _, n in written), tuple(s for s, _ in written)
+    )
+
+
+def _nest_code(
+    instruction: BlockInstruction,
+    base: list[int],
+    constant: str,
+    start: float | None = None,
+    unroll: int = 1,
+) -> list[str]:
+    """The C lines of a loop nest of a group (none for an empty box); ``start`` is the value at
+    which the accumulators of a reduction start, instead of the target's value
+    (:func:`_accumulator_starts`); ``unroll`` see :meth:`_Nest.wrap`."""
     target = instruction.target
     assert target is not None
     # the coordinates that do not move the target (sums, reductions) go innermost, and are
@@ -1142,16 +1263,18 @@ def _nest_code(instruction: BlockInstruction, base: list[int], constant: str) ->
         while depth > 0 and target.strides[nest.order[depth - 1]] == 0:
             depth -= 1
         if depth < len(nest.order):
-            hoist = (depth, f"double a={place};", f"{place}=a;")
+            first = place if start is None else _number(start)
+            hoist = (depth, f"double a={first};", f"{place}=a;")
             place = "a"
+    assert start is None or hoist is not None, "an accumulator start without an accumulator"
     combine = reduction_combine(instruction.type) if instruction.accumulate else None
     if hoist is None or combine is None or nest.triangle is not None:
-        return nest.wrap(_nest_statement(instruction, place, x, index, constant), hoist)
-    # a minimum, maximum or clp: the innermost loop, which the accumulator does not move, with
+        return nest.wrap(_nest_statement(instruction, place, x, index, constant), hoist, unroll)
+    # a minimum, maximum or largest_step: the innermost loop, which the accumulator does not move, with
     # independent accumulators over interleaved points (c_backend.split_reduction_loop)
     inner = nest.order[-1]
     if instruction.counts[inner] < 2 * REDUCTION_ACCUMULATORS:
-        return nest.wrap(_nest_statement(instruction, place, x, index, constant), hoist)
+        return nest.wrap(_nest_statement(instruction, place, x, index, constant), hoist, unroll)
 
     def statement(name: str, shift: int) -> str:
         shifted = [
@@ -1221,9 +1344,9 @@ def _joins(run: list[BlockInstruction], instruction: BlockInstruction) -> bool:
     return True
 
 
-def _fused_code(run: list[BlockInstruction], base: list[int]) -> list[str]:
+def _fused_code(run: list[BlockInstruction], base: list[int], unroll: int = 1) -> list[str]:
     """The C lines of one loop nest that computes the nests of ``run`` point by point, each
-    statement in the run's order (see :func:`_joins`)."""
+    statement in the run's order (see :func:`_joins`); ``unroll`` see :meth:`_Nest.wrap`."""
     nest = _Nest(run[0].counts, None)
     statements = []
     for instruction in run:
@@ -1232,16 +1355,23 @@ def _fused_code(run: list[BlockInstruction], base: list[int]) -> list[str]:
         place = nest.address("m", base[target.storage] + target.offset, target.strides)
         x = [nest.address("m", base[a.storage] + a.offset, a.strides) for a in instruction.operands]
         statements.append(_nest_statement(instruction, place, x, "", ""))
-    return nest.wrap("\n".join(statements))
+    return nest.wrap("\n".join(statements), unroll=unroll)
 
 
 def _fuse_nests(
-    groups: list[list[int]], units: list[_Unit], program: BlockProgram, base: list[int]
+    groups: list[list[int]],
+    units: list[_Unit],
+    program: BlockProgram,
+    base: list[int],
+    unroll: int,
+    single: list[bool],
 ) -> int:
     """Fuse runs of adjacent loop nests of each group whose each nest reads what the previous
     one writes at the same index (:func:`_joins`): the first unit of a run gets the fused nest
     and the others none. The values stay the same bit for bit, since each statement is computed
-    with the same operands. Returns the number of nests removed."""
+    with the same operands. Returns the number of nests removed; ``unroll`` see
+    :meth:`_Nest.wrap`; ``single`` tells the storages in single precision, whose nests are not
+    fused with the others."""
     removed = 0
 
     def is_nest(unit: _Unit) -> bool:
@@ -1259,6 +1389,7 @@ def _fuse_nests(
                 and _joins(
                     [program.instructions[units[v].instruction] for v in runs[-1]], instruction
                 )
+                and single[units[runs[-1][-1]].target] == single[unit.target]
             ):
                 runs[-1].append(u)
             elif is_nest(unit) and _fusible(instruction):
@@ -1269,7 +1400,9 @@ def _fuse_nests(
             if len(run) < 2:
                 continue
             first = units[run[0]]
-            lines = _fused_code([program.instructions[units[u].instruction] for u in run], base)
+            lines = _fused_code(
+                [program.instructions[units[u].instruction] for u in run], base, unroll
+            )
             # the operands of each nest, plus one for the fused nest (as for any nest)
             size = sum(units[u].items[0][1] for u in run) - (len(run) - 1)
             first.items = [("\n".join(lines), size)]
@@ -1319,45 +1452,176 @@ def _union_find(count: int) -> tuple[list[int], Callable[[int], int]]:
     return parent, find
 
 
+class _UnitGraph(DependencyGraph):
+    """The units of a block program as a :class:`~pytenscalc.codegen.core.graphs.DependencyGraph`:
+    each unit writes a storage class and reads others; several units write one class, and a unit
+    may read a class written by a later one, so the masks need the fixed point."""
+
+    in_order = False
+    unit_class: list[int]
+    unit_reads: list[list[int]]
+    class_count: int
+    inputs: list[tuple[int, int]]
+    outputs: list[list[int]]
+
+    def __init__(
+        self,
+        unit_class: list[int],
+        unit_reads: list[list[int]],
+        class_count: int,
+        inputs: list[tuple[int, int]],
+        outputs: list[list[int]],
+    ) -> None:
+        """Args:
+        unit_class (list[int]): the storage class each unit writes.
+        unit_reads (list[list[int]]): the storage classes each unit reads.
+        class_count (int): the number of storage classes.
+        inputs (list[tuple[int, int]]): the classes each set writes, with the number of its
+            variable.
+        outputs (list[list[int]]): the classes each output (get or copy) reads.
+        """
+        self.unit_class = unit_class
+        self.unit_reads = unit_reads
+        self.class_count = class_count
+        self.inputs = inputs
+        self.outputs = outputs
+
+    @property
+    def node_count(self) -> int:
+        return len(self.unit_class)
+
+    @property
+    def location_count(self) -> int:
+        return self.class_count
+
+    def location(self, node: int) -> int:
+        return self.unit_class[node]
+
+    def reads(self, node: int) -> list[int]:
+        return self.unit_reads[node]
+
+    def input_seeds(self) -> list[tuple[int, int]]:
+        return self.inputs
+
+    def output_seeds(self) -> list[list[int]]:
+        return self.outputs
+
+
+def _single_storages(program: BlockProgram, precision: str) -> tuple[list[bool], set[int]]:
+    """Which storages, and which nodes computed by scalar instructions, are in single precision,
+    by the rules of :mod:`~pytenscalc.codegen.core.precisions` (a storage that several
+    instructions write is double when one of them computes in double).
+
+    Args:
+        program (BlockProgram): the instructions.
+        precision (str): the default precision.
+
+    Returns:
+        tuple[list[bool], set[int]]: a boolean for each storage, and the nodes.
+    """
+    count = len(program.storages)
+    nodes: set[int] = set()
+    # storages written from single values and from double ones (neither: a constant)
+    from_single, from_double = [False] * count, [False] * count
+    graph = program.graph
+    kinds = [
+        conversion(i.type, i.parameters) if i.type != "scalar" else None
+        for i in program.instructions
+    ]
+    default = precision == "single"
+    if not default and "single" not in kinds:
+        return from_single, nodes
+    node_flags: dict[int, tuple[bool, bool]] = {}  # of the scalar nodes
+    # the (targets, operands) of each instruction
+    accesses: list[tuple[list[int], list[int]]] = []
+    for instruction, kind in zip(program.instructions, kinds):
+        if instruction.type == "scalar":
+            k, targets = instruction.parameters
+            operands = [
+                view.storage
+                for i in graph.operands[k]
+                if i not in node_flags
+                for view in program.views[i]
+            ]
+            flags = [node_flags[i] for i in graph.operands[k] if i in node_flags]
+            targets = list(targets)
+        else:
+            assert instruction.target is not None
+            targets = [instruction.target.storage]
+            operands = [a.storage for a in instruction.operands]
+            flags = []
+        accesses.append((targets, operands))
+        if instruction.type == "set":
+            is_single, is_double = default, not default
+        elif kind == "double":
+            is_single, is_double = False, True
+        elif kind == "single":
+            is_single, is_double = True, False
+        else:
+            is_single = any(from_single[s] for s in operands) or any(f[0] for f in flags)
+            is_double = any(from_double[s] for s in operands) or any(f[1] for f in flags)
+        if instruction.type == "scalar":
+            node_flags[k] = (is_single, is_double)
+            if is_single and not is_double:
+                nodes.add(k)
+        for s in targets:
+            from_single[s] |= is_single
+            from_double[s] |= is_double
+    single = [a and not b for a, b in zip(from_single, from_double)]
+    readers: list[set[bool]] = [set() for _ in range(count)]
+    for (targets, operands), instruction in zip(reversed(accesses), reversed(program.instructions)):
+        for s in targets:
+            if not from_single[s] and not from_double[s]:  # a constant
+                single[s] = readers[s] == {True} or (default and not readers[s])
+        result = (
+            instruction.parameters[0] in nodes
+            if instruction.type == "scalar"
+            else single[targets[0]]
+        )
+        for s in operands:
+            readers[s].add(result)
+    return single, nodes
+
+
 def generate_c_blocks(
-    code: CSparse,
+    code: Computation,
     prefix: str = "tc",
     extra_source: str = "",
     extra_header: str = "",
-    max_operands_per_function: int = MAX_OPERANDS_PER_FUNCTION,
-    min_instructions_for_loop: int = MIN_INSTRUCTIONS_FOR_LOOP,
-    ldl_ordering: str = "stages",
-    fuse_nests: bool = True,
+    options: COptions | None = None,
+    **overrides: Any,
 ) -> BlockCCode:
     """C source and header of a computation, from its block instructions (the backend
     ``c-blocks``; see the module's docstring).
 
     Args:
-        code (CSparse): the declarations.
+        code (Computation): the declarations.
         prefix (str): prefix of the names of the struct and of the functions (a C identifier).
         extra_source (str): C code appended to the source (it may call the functions).
         extra_header (str): declarations appended to the header.
-        max_operands_per_function (int): groups are split into C functions that read at most
-            this number of operands (a loop nest counts its body's operands).
-        min_instructions_for_loop (int): for the scalar instructions of the factorizations:
-            see :func:`~pytenscalc.codegen.backends.c.c_backend.generate_c`.
-        ldl_ordering (str): the ordering of the LDL factorizations: ``"stages"`` (the default)
-            writes an ``ldl`` whose consumers are only ``ldl_d`` and ``mldivide`` of one vector,
-            and an ``lu`` whose consumers are only ``mldivide`` of one vector, as the stage
-            programs (:mod:`~pytenscalc.codegen.core.stage_ldl`,
-            :mod:`~pytenscalc.codegen.core.stage_lu`), and the others with minimum degree; ``"minimum_degree"`` and ``"grouped"``: see
-            :func:`~pytenscalc.codegen.backends.c.c_backend.generate_c`.
-        fuse_nests (bool): fuse adjacent loop nests of a group with the same loops, each reading
-            what the previous one writes at the same index, into one (:func:`_fuse_nests`; same
-            values bit for bit).
+        options (COptions | None): the options
+            (:class:`~pytenscalc.codegen.backends.c.c_backend.COptions`; this generator reads
+            ``max_operands_per_function``, ``min_instructions_for_loop``, for the scalar
+            instructions of the factorizations, ``ldl_ordering``, ``fuse_nests`` and
+            ``unroll_loops``, where None writes no unrolled loops); with
+            ``ldl_ordering="stages"``, an ``ldl`` whose consumers are only ``ldl_d`` and
+            ``solve`` of one vector, and an ``lu`` whose consumers are only ``solve`` of one
+            vector, are written as the stage programs (:mod:`~pytenscalc.codegen.core.stage_ldl`,
+            :mod:`~pytenscalc.codegen.core.stage_lu`), the others with minimum degree; fused
+            nests (:func:`_fuse_nests`) compute the same values bit for bit.
+        **overrides (Any): fields of ``COptions`` that change ``options``.
 
     Returns:
         BlockCCode: the source, the header and the program.
     """
     if not prefix.isidentifier() or not prefix.isascii():
         raise ValueError(f"the prefix must be a C identifier (not {prefix!r})")
+    options = c_options(options, overrides)
+    max_operands_per_function = options.max_operands_per_function
+    min_instructions_for_loop = options.min_instructions_for_loop
+    unroll = options.unroll_loops or 1
     graph = code.graph()
-    program = block_instructions(graph, block_sparsities(graph, ldl_ordering=ldl_ordering))
+    program = block_instructions(graph, block_sparsities(graph, ldl_ordering=options.ldl_ordering))
     warn_scalar_nodes(program)
     storages = program.storages
     storage_count = len(storages)
@@ -1377,12 +1641,21 @@ def generate_c_blocks(
         and not read_by_nests.intersection(instruction.parameters[1])
         for storage in instruction.parameters[1]
     }
+    single, single_nodes = _single_storages(program, code.precision)
+    # positions in m; those of the values in single precision, from SINGLE_BASE on, move to f
+    # when the code is written (place_singles)
     base: list[int] = []
     total = 0
+    single_total = SINGLE_BASE
     for s, storage in enumerate(storages):
-        base.append(total)
+        base.append(single_total if single[s] else total)
         if s not in unread_factors:
-            total += storage.size
+            if single[s]:
+                single_total += storage.size
+            else:
+                total += storage.size
+    by_base = sorted(range(storage_count), key=lambda s: (base[s], s))
+    sorted_base = [base[s] for s in by_base]
 
     # ------------------------------------------------------------------
     # the scalar nodes: their instructions and the positions of their values
@@ -1413,7 +1686,7 @@ def generate_c_blocks(
         return entry_of[key]
 
     def storage_of(p: int) -> int:
-        return bisect.bisect_right(base, p) - 1
+        return by_base[bisect.bisect_right(sorted_base, p) - 1]
 
     units: list[_Unit] = []
     scalar_units: list[int] = []  # unit index of each scalar node, in order
@@ -1423,6 +1696,7 @@ def generate_c_blocks(
     set_instructions: dict[str, list[BlockInstruction]] = {}
     nest_count = 0
     constants: list[str] = []
+    starts, dropped_fills = _accumulator_starts(program.instructions)
     for index, instruction in enumerate(program.instructions):
         if instruction.type == "set":
             set_instructions.setdefault(instruction.parameters[0], []).append(instruction)
@@ -1434,7 +1708,10 @@ def generate_c_blocks(
             if instruction.type == "load_array":
                 values = ",".join(_number(v) for v in instruction.parameters)
                 constants.append(f"static const double {name}[]={{{values}}};")
-            lines = _nest_code(instruction, base, name)
+            if index in dropped_fills:
+                lines = []
+            else:
+                lines = _nest_code(instruction, base, name, starts.get(index), unroll)
             unit = _Unit(index, target.storage, {a.storage for a in instruction.operands})
             if lines:
                 unit.items.append(("\n".join(lines), len(instruction.operands) + 1))
@@ -1448,9 +1725,16 @@ def generate_c_blocks(
         unit_class = storage_count + len(scalar_units)
         scalar_unit_of[k] = len(scalar_units)
         scalar_units.append(len(units))
-        stage_unit = _stage_unit(index, k, unit_class, program, base, islands, total, consumers)
+        node_total = single_total if k in single_nodes else total
+        stage_unit = _stage_unit(
+            index, k, unit_class, program, base, islands, node_total, consumers
+        )
         if stage_unit is not None:
-            unit, total = stage_unit
+            unit, node_total = stage_unit
+            if k in single_nodes:
+                single_total = node_total
+            else:
+                total = node_total
             for s in node_storages:
                 parent[find(s)] = find(unit_class)
             units.append(unit)
@@ -1516,8 +1800,12 @@ def generate_c_blocks(
                         copies.append((p, instruction_id))
         for instruction_id in range(before, len(table)):
             if position[instruction_id] < 0:
-                position[instruction_id] = total
-                total += 1
+                position[instruction_id] = node_total
+                node_total += 1
+        if k in single_nodes:
+            single_total = node_total
+        else:
+            total = node_total
         unit = _Unit(index, unit_class)
         for s in node_storages:
             parent[find(s)] = find(unit_class)
@@ -1577,24 +1865,16 @@ def generate_c_blocks(
     class_count = storage_count + len(scalar_units)
     variables = code.input_variables()
     set_names = [v.name for v in variables]
-    set_bit = {name: 1 << b for b, name in enumerate(set_names)}
-    inputs = [0] * class_count
-    for name, instructions in set_instructions.items():
-        for instruction in instructions:
-            assert instruction.target is not None
-            inputs[find(instruction.target.storage)] |= set_bit.get(name, 0)
+    bit_of = {name: b for b, name in enumerate(set_names)}
+    input_seeds = [
+        (find(instruction.target.storage), bit_of[name])
+        for name, instructions in set_instructions.items()
+        if name in bit_of
+        for instruction in instructions
+        if instruction.target is not None
+    ]
     unit_class = [find(unit.target) for unit in units]
-    unit_reads = [{find(c) for c in unit.reads} for unit in units]
-    changed = True
-    while changed:
-        changed = False
-        for u in range(len(units)):
-            mask = inputs[unit_class[u]]
-            for c in unit_reads[u]:
-                mask |= inputs[c]
-            if mask != inputs[unit_class[u]]:
-                inputs[unit_class[u]] = mask
-                changed = True
+    unit_reads = [sorted({find(c) for c in unit.reads}) for unit in units]
 
     def node_classes(expression) -> set[int]:
         k = graph.index[ExpressionKey(expression)]
@@ -1604,73 +1884,25 @@ def generate_c_blocks(
 
     outputs = [(d.name, d.expressions) for d in code.gets]
     outputs += [(d.name, d.sources) for d in code.copies]
-    needed = [0] * class_count
-    for bit, (_, expressions) in enumerate(outputs):
-        for expression in expressions:
-            for c in node_classes(expression):
-                needed[c] |= 1 << bit
-    changed = True
-    while changed:
-        changed = False
-        for u in range(len(units) - 1, -1, -1):
-            mask = needed[unit_class[u]]
-            if not mask:
-                continue
-            for c in unit_reads[u]:
-                if needed[c] | mask != needed[c]:
-                    needed[c] |= mask
-                    changed = True
-
-    signature_group: dict[tuple[int, int], int] = {}
-    members: list[list[int]] = []
-    for u in range(len(units)):
-        c = unit_class[u]
-        if not needed[c]:
-            continue
-        group = signature_group.setdefault((inputs[c], needed[c]), len(members))
-        if group == len(members):
-            members.append([])
-        members[group].append(u)
-    group_of_unit = {u: g for g, us in enumerate(members) for u in us}
-    writers: dict[int, set[int]] = {}
-    for u, g in group_of_unit.items():
-        writers.setdefault(unit_class[u], set()).add(g)
-    uses: list[set[int]] = [set() for _ in members]
-    for u, g in group_of_unit.items():
-        for c in unit_reads[u] | {unit_class[u]}:
-            uses[g].update(writers.get(c, set()) - {g})
-    users: list[list[int]] = [[] for _ in members]
-    for g, used in enumerate(uses):
-        for other in used:
-            users[other].append(g)
-    waiting = [len(used) for used in uses]
-    ready = [(members[g][0], g) for g in range(len(members)) if waiting[g] == 0]
-    heapq.heapify(ready)
-    order: list[int] = []
-    while ready:
-        _, g = heapq.heappop(ready)
-        order.append(g)
-        for user in users[g]:
-            waiting[user] -= 1
-            if waiting[user] == 0:
-                heapq.heappush(ready, (members[user][0], user))
-    if len(order) != len(members):
-        raise RuntimeError("internal error: cycle between dependency groups")
-    groups = [members[g] for g in order]
-    if fuse_nests:
-        nest_count -= _fuse_nests(groups, units, program, base)
-    signatures = {g: s for s, g in signature_group.items()}
-    group_inputs = [signatures[g][0] for g in order]
-    output_groups = {
-        name: [new for new, g in enumerate(order) if signatures[g][1] >> bit & 1]
-        for bit, (name, _) in enumerate(outputs)
-    }
+    output_seeds = [
+        sorted({c for expression in expressions for c in node_classes(expression)})
+        for _, expressions in outputs
+    ]
+    dependencies = dependency_groups(
+        _UnitGraph(unit_class, unit_reads, class_count, input_seeds, output_seeds)
+    )
+    groups = dependencies.groups
+    if options.fuse_nests:
+        nest_count -= _fuse_nests(groups, units, program, base, unroll, single)
+    group_inputs = dependencies.group_inputs
+    output_groups = {name: g for (name, _), g in zip(outputs, dependencies.output_groups)}
 
     # ------------------------------------------------------------------
     # the C code
     # ------------------------------------------------------------------
     state = f"{prefix}_state"
     group_count = len(groups)
+    single_count = single_total - SINGLE_BASE
     functions: list[str] = []
     operand_count = 0
     for g, group in enumerate(groups):
@@ -1692,7 +1924,7 @@ def generate_c_blocks(
             lines = [f"TC_NOINLINE static void group{g}_{p}(double *m)", "{"]
             if loops[p]:
                 lines.append("  ptrdiff_t i;")
-            lines += [text for text, _ in part]
+            lines += [place_singles(text) for text, _ in part]
             lines.append("}")
             functions.append("\n".join(lines))
         calls = "".join(f"  group{g}_{p}(m);\n" for p in range(len(parts)))
@@ -1704,7 +1936,7 @@ def generate_c_blocks(
     def invalidate(names: set[str]) -> list[str]:
         bits = 0
         for name in names:
-            bits |= set_bit.get(name, 0)
+            bits |= 1 << bit_of[name] if name in bit_of else 0
         return [f"  valid[{g}]=0;" for g, mask in enumerate(group_inputs) if mask & bits]
 
     def outputs_of(expression) -> list[tuple[AffineBlock, Access]]:
@@ -1716,7 +1948,7 @@ def generate_c_blocks(
 
     def linear(block, shape: tuple[int, ...]) -> tuple[int, tuple[int, ...]]:
         """Row-major index of a block's entries: ``offset + steps . k``."""
-        row = [math.prod(shape[a + 1 :]) for a in range(len(shape))]
+        row = row_major_strides(shape)
         offset = sum(s * r for s, r in zip(block.start, row))
         steps = tuple(sum(s * r for s, r in zip(step, row)) for step in block.steps)
         return offset, steps
@@ -1729,7 +1961,7 @@ def generate_c_blocks(
         prototypes.append(f"TC_EXPORT {signature};")
         definitions.append(f"TC_EXPORT {signature}\n{{\n" + "\n".join(body) + "\n}")
 
-    for signature, body in lifecycle_functions(prefix, total, group_count):
+    for signature, body in lifecycle_functions(prefix, total, group_count, single_count):
         export(signature, body)
 
     for declaration in code.sets:
@@ -1747,6 +1979,7 @@ def generate_c_blocks(
                 instruction.counts,
             )
             io_nests += 1
+        body = [place_singles(line) for line in body]
         body.append("  (void)value;")
         body += invalidate({name})
         export(f"void {prefix}_{declaration.name}({state} *s, const double *value)", body)
@@ -1756,8 +1989,10 @@ def generate_c_blocks(
         body = [_STATE_LOCALS] + compute(declaration.name)
         for j, expression in enumerate(declaration.expressions):
             size = math.prod(expression.shape)
-            body.append(f"  memset(out{j},0,{size}*sizeof(double));")
-            for block, view in outputs_of(expression):
+            outputs = outputs_of(expression)
+            if sum(block.size for block, _ in outputs) < size:  # structural zeros to write
+                body.append(f"  memset(out{j},0,{size}*sizeof(double));")
+            for block, view in outputs:
                 body += _copy_code(
                     f"out{j}",
                     linear(block, expression.shape),
@@ -1766,6 +2001,7 @@ def generate_c_blocks(
                     block.counts,
                 )
                 io_nests += 1
+        body = [place_singles(line) for line in body]
         export(f"void {prefix}_{declaration.name}({state} *s{arguments})", body)
 
     buffer_size = 1
@@ -1776,8 +2012,10 @@ def generate_c_blocks(
         for source in declaration.sources:
             size = math.prod(source.shape)
             starts.append(position_in_buffer)
-            body.append(f"  memset(t+{position_in_buffer},0,{size}*sizeof(double));")
-            for block, view in outputs_of(source):
+            outputs = outputs_of(source)
+            if sum(block.size for block, _ in outputs) < size:  # structural zeros to copy
+                body.append(f"  memset(t+{position_in_buffer},0,{size}*sizeof(double));")
+            for block, view in outputs:
                 offset, steps = linear(block, source.shape)
                 body += _copy_code(
                     "t",
@@ -1803,19 +2041,30 @@ def generate_c_blocks(
                 )
                 io_nests += 1
         body += invalidate({d.name for d in declaration.destinations})
+        body = [place_singles(line) for line in body]
         export(f"void {prefix}_{declaration.name}({state} *s)", body)
 
-    header = state_header(prefix, total, group_count, buffer_size, prototypes, extra_header)
+    header = state_header(
+        prefix,
+        total,
+        group_count,
+        buffer_size,
+        prototypes,
+        extra_header,
+        single_count,
+    )
     lines = source_preamble(prefix)
+    preamble = len(lines)
     if constants:
         lines.append("\n".join(constants))
     lines += functions
     lines += definitions
-    if extra_source:
-        lines.append(extra_source.rstrip("\n"))
+    if single_count:
+        lines = [with_singles(part) for part in lines]
+        lines.insert(preamble, FLUSH_SUBNORMALS)
     instruction_count = sum(len(units[u].items) for group in groups for u in group)
     return BlockCCode(
-        "\n\n".join(lines) + "\n",
+        join_source(lines, extra_source),
         header,
         program,
         base,
@@ -1839,4 +2088,5 @@ def generate_c_blocks(
             if program.instructions[units[u].instruction].type != "scalar"
             for _ in units[u].items
         ],
+        single_count,
     )

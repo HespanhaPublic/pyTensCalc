@@ -1,9 +1,9 @@
 """Reference interpreter of scalar instructions.
 
 :func:`run_instructions` executes an instruction table
-(:class:`~pytenscalc.codegen.core.scalarize.InstructionTable`) with numpy, one instruction at a
+(:class:`~pytenscalc.codegen.core.scalarization.InstructionTable`) with numpy, one instruction at a
 time, in order. It is the reference for the scalarized backends;
-the instruction types are described in :mod:`pytenscalc.codegen.core.scalarize`.
+the instruction types are described in :mod:`pytenscalc.codegen.core.scalarization`.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import numpy as np
 
 from ...symbolic.componentwise import function
 from ...symbolic.node import Expression
-from .scalarize import InstructionTable
+from .scalarization import InstructionTable
 
 
 def _by_name(values: Mapping[str | Expression, Any]) -> dict[str, np.ndarray]:
@@ -108,9 +108,9 @@ def _run(
     elif type_ == "max":
         value = np.max(x)
     elif type_ == "min0":
-        value = min(0.0, np.min(x))
+        value = np.minimum(0.0, np.min(x))  # NaN stays NaN
     elif type_ == "max0":
-        value = max(0.0, np.max(x))
+        value = np.maximum(0.0, np.max(x))
     elif type_ == "abs":
         value = abs(x[0])
     elif type_ == "max_abs":
@@ -119,7 +119,7 @@ def _run(
         value = float(np.all(x != 0))
     elif type_ == "any":
         value = float(np.any(x != 0))
-    elif type_ == "clp":
+    elif type_ == "largest_step":
         position, step = x[0::2], x[1::2]
         negative = step < 0
         value = np.min(-position[negative] / step[negative], initial=np.finfo(float).max)

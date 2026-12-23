@@ -14,8 +14,9 @@ The problem:
 
 The paper compares their solve times against ``N`` (from 10 to 160). As in the MATLAB scripts,
 each solve starts from ``u`` (and ``x``) uniform in ``[0, 0.5]``; the full formulation adds
-``1e-7`` times the identity to the Hessian (not adjusted), the sparse one TensCalc's default
-``addEye2Hessian`` (also not adjusted). As the scripts, the solver takes an affine step (``skip_affine=False``).
+``1e-7`` times the identity to the Hessian (not adjusted), the sparse one the
+solver's default (also not adjusted). As the scripts, the solver takes an affine step
+(``affine_step=True``).
 
 Run from the repository root with (``N`` defaults to 100)::
 
@@ -37,12 +38,12 @@ import pytenscalc as tc
 FORMULATIONS = ("full", "sparse")
 X1 = 10.0
 OPTIONS = tc.OptimizeOptions(
-    skip_affine=False,
-    add_eye_to_hessian=True,
-    adjust_add_eye_to_hessian=False,
+    affine_step=True,
+    weight_correction=False,  # as TensCalc
+    regularization="fixed",
     verbose_level=0,
 )
-ADD_EYE_TO_HESSIAN = {"full": (1e-7, 1e-7), "sparse": None}
+INITIAL_REGULARIZATION = {"full": (1e-7, 1e-7), "sparse": None}
 
 
 def build(
@@ -81,7 +82,7 @@ def build(
         variables = [u, x]
     else:
         raise ValueError(f"formulation must be one of {FORMULATIONS} (not {formulation!r})")
-    J = tc.norm2(x) + tc.norm2(u)
+    J = tc.sum_squares(x) + tc.sum_squares(u)
     return tc.optimize(
         objective=J,
         variables=variables,
@@ -158,7 +159,7 @@ def main() -> None:
         np.random.default_rng(arguments.seed),
         arguments.repeats,
         arguments.seconds,
-        add_eye_to_hessian=ADD_EYE_TO_HESSIAN[arguments.formulation],
+        initial_regularization=INITIAL_REGULARIZATION[arguments.formulation],
     )
     print(stats.summary())
 

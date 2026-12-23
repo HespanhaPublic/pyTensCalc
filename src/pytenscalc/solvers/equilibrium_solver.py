@@ -38,7 +38,7 @@ import pedigrees
 from ..symbolic.constructors import as_expression, zeros
 from ..symbolic.node import Expression
 from .equilibrium_build import declare_equilibrium
-from .optimize import (
+from .optimize_solver import (
     OptimizerMixin,
     _scalar,
     c_compiler,
@@ -57,9 +57,9 @@ from .problem import (
     pack_expressions,
     pack_variables,
     parse_constraints,
-    refuse_matrix_inequalities,
     variables_in,
 )
+from .progress import start_build
 from .structure import Player, check_structure, reaches_latent
 
 
@@ -73,7 +73,7 @@ def is_zero_sum(
     latent_variables: Sequence[Expression],
     latent_equalities: Sequence[Expression] = (),
 ) -> int | None:
-    """Whether a game is zero-sum in a form that :func:`~pytenscalc.solvers.minmax.minmax` can
+    """Whether a game is zero-sum in a form that :func:`~pytenscalc.solvers.minmax_solver.minmax` can
     solve, and the player to which the latent variables are attached there.
 
     Player 2's cost must be structurally minus player 1's (``objective2=-J`` with
@@ -115,10 +115,12 @@ def is_zero_sum(
     for p in (1, 2):
         attached, own, others = players[p - 1]
         other_parsed = players[2 - p][0]
-        other_used = variables_in(other_parsed.equalities + other_parsed.inequalities)
+        other_used = variables_in(
+            other_parsed.equalities + other_parsed.inequalities + other_parsed.matrix_inequalities
+        )
         if other_used.keys() & ({v.name for v in own} | latent):
             continue
-        constraints = attached.equalities + attached.inequalities
+        constraints = attached.equalities + attached.inequalities + attached.matrix_inequalities
         if variables_in(constraints).keys() & {v.name for v in others}:
             continue
         if variables_in(constraints).keys() & latent and reaches_latent(
@@ -131,7 +133,7 @@ def is_zero_sum(
 
 class ZeroSumWarning(UserWarning):
     """Warning of :func:`equilibrium` for a zero-sum game, which
-    :func:`~pytenscalc.solvers.minmax.minmax` solves faster."""
+    :func:`~pytenscalc.solvers.minmax_solver.minmax` solves faster."""
 
 
 def zero_sum_advice(
@@ -141,7 +143,7 @@ def zero_sum_advice(
     latent_player: int,
 ) -> str:
     """The message of :class:`ZeroSumWarning`: how to write a zero-sum game for
-    :func:`~pytenscalc.solvers.minmax.minmax`.
+    :func:`~pytenscalc.solvers.minmax_solver.minmax`.
 
     Args:
         variables1 (Sequence[Expression]): variables of player 1.
@@ -222,21 +224,24 @@ def equilibrium(
     Instances of the class have ``set_<name>`` for each parameter and each variable (its initial
     value), ``solve`` and ``get_outputs``, as those of :func:`~pytenscalc.solvers.optimize`.
     For a zero-sum game (:func:`is_zero_sum`), it warns (:class:`ZeroSumWarning`) and tells how to
-    write the game for :func:`~pytenscalc.solvers.minmax.minmax`, which is faster.
+    write the game for :func:`~pytenscalc.solvers.minmax_solver.minmax`, which is faster.
 
     Output expressions may use the placeholders ``P1lambda1_``, ``P1nu1_``, ``P2lambda1_``,
-    ``P2nu1_``, ... (duals of the constraints of each player, in order), ``P1xnu1_``,
+    ``P2nu1_``, ... (duals of the constraints of each player, in order), ``P1Lambda1_``,
+    ``P2Lambda1_``, ... (dual matrices of the matrix inequalities of each player), ``P1xnu1_``,
     ``P2xnu1_``, ... (duals of the latent constraints), ``mu_``, ``Hess_`` (Newton matrix),
-    ``Lf_ux_``, ``Lg_dx_`` (gradients of the Lagrangians), ``Lf_uxux_``, ``Lg_dxdx_``, ``b_``,
-    ``dx_``, ``addEye2Hessian1_`` and ``addEye2Hessian2_``.
+    ``Lf_ux_``, ``Lg_dx_`` (gradients of the Lagrangians), ``Lf_uxux_``, ``Lg_dxdx_``, ``b_``
+    and ``dx_``.
 
     Args:
         objective1 (Any): scalar cost of player 1.
         objective2 (Any): scalar cost of player 2.
         variables1 (Sequence[Expression]): variables of player 1.
         variables2 (Sequence[Expression]): variables of player 2.
-        constraints1 (Sequence[Expression]): constraints of player 1.
-        constraints2 (Sequence[Expression]): constraints of player 2.
+        constraints1 (Sequence[Expression]): constraints of player 1, built with ``==``, ``>=``
+            and ``<=``, and matrix inequalities built with ``matrix_ge`` and ``matrix_le`` (a
+            log-det barrier, not in TensCalc's solvers).
+        constraints2 (Sequence[Expression]): constraints of player 2, of the same kinds.
         latent_variables (Sequence[Expression]): latent variables.
         latent_constraints (Sequence[Expression]): equalities defining the latent variables.
         parameters (Sequence[Expression]): variables whose values are given before solving.
@@ -256,19 +261,20 @@ def equilibrium(
         typical_instance (Mapping[str, Any] | None): on the backend ``"c"``, the values of the
             parameters and of the variables (a start, latent variables included), by name, of a
             typical instance: the pivot order of the LU of the Newton matrix comes from its value
-            at the start of a solve from there (:func:`~pytenscalc.solvers.optimize.
+            at the start of a solve from there (:func:`~pytenscalc.solvers.optimize_solver.
             typical_inputs`, with ``mu0 = 1``), instead of random values, whose order can grow
             the factors' entries by many orders of magnitude on the real matrices (not in
             TensCalc, whose ``sparsity_lu.m`` can read a saved matrix). Ignored on the other
-            backends and with ``use_ldl``, which factors with LDL. Part of the key of the
+            backends and with ``factorization="normal_equations"``, which factors with LDL. Part of the key of the
             cache.
 
     Returns:
         type: the class (this function's body writes its code into ``folder``; its decorator
-        loads it, see :func:`~pytenscalc.solvers.optimize.solver_generator`).
+        loads it, see :func:`~pytenscalc.solvers.optimize_solver.solver_generator`).
     """
     compiler = c_compiler(compiler, backend)
     folder = pedigrees.checkpoint(compiler=compiler).folder
+    start_build(classname, backend, options)
     f = _scalar(objective1, "objective of player 1")
     g = _scalar(objective2, "objective of player 2")
     variables1, variables2 = list(variables1), list(variables2)
@@ -278,15 +284,14 @@ def equilibrium(
     outputs = {name: as_expression(e) for name, e in (outputs or {}).items()}
     if not variables1 or not variables2:
         raise ValueError("each player needs at least one variable")
-    code = start_code(backend, [variables1, variables2, latent_variables, parameters])
+    code = start_code(backend, [variables1, variables2, latent_variables, parameters], options)
     output_expressions = list(outputs.values())
 
     parsed1 = parse_constraints(constraints1, prefix="P1")
     parsed2 = parse_constraints(constraints2, prefix="P2")
     parsed_latent1 = parse_constraints(latent_constraints, prefix="P1x")
     parsed_latent2 = parse_constraints(latent_constraints, prefix="P2x")
-    refuse_matrix_inequalities(parsed1, parsed2, parsed_latent1, solver="equilibrium")
-    if parsed_latent1.inequalities:
+    if parsed_latent1.inequalities or parsed_latent1.matrix_inequalities:
         raise ValueError("latent constraints cannot be inequalities")
     check_structure(
         {"variables1": variables1, "latent_variables": latent_variables, "variables2": variables2},
@@ -317,11 +322,22 @@ def equilibrium(
     H = pack_expressions(parsed_latent1.equalities)
 
     # pack the primal variables
-    expressions: list[Any] = [f, g, output_expressions, Fu, Gu, Fd, Gd, H]
+    expressions: list[Any] = [
+        f,
+        g,
+        output_expressions,
+        Fu,
+        Gu,
+        Fd,
+        Gd,
+        H,
+        parsed1.matrix_inequalities,
+        parsed2.matrix_inequalities,
+    ]
     u = pack_variables(variables1, "u__", expressions)
     d = pack_variables(variables2, "d__", expressions)
     x = pack_variables(latent_variables, "x__", expressions) if latent_variables else zeros(0)
-    f, g, output_expressions, Fu, Gu, Fd, Gd, H = expressions
+    f, g, output_expressions, Fu, Gu, Fd, Gd, H, M1, M2 = expressions
     if H.size != x.size:
         raise ValueError(
             f"the latent constraints have {H.size} entries and the latent variables {x.size}: "
@@ -366,15 +382,20 @@ def equilibrium(
             output_expressions,
         )
 
-    special = declare_equilibrium(code, (f, g), (u, d, x), (Gu, Gd, H), (Fu, Fd), duals, options)
+    special = declare_equilibrium(
+        code, (f, g), (u, d, x), (Gu, Gd, H), (Fu, Fd), duals, options, (M1, M2)
+    )
     output_expressions = unscale_duals(
         output_expressions, list(duals.values()), special["duals"], list(duals)
     )
     output_expressions = replace_placeholders(output_expressions, special)
     if output_expressions:
         code.declare_get(output_expressions, "_get_outputs")
+    nM = int(special["nM"])
     info = {
-        "sizes": [int(special["nZ"]), int(special["nG"]), int(special["nF"])],
+        # the solver loop counts an n by n matrix inequality as n inequalities
+        "sizes": [int(special["nZ"]), int(special["nG"]), int(special["nF"]) + nM],
+        "matrix_inequalities": nM,
         "blocks": {
             "u": u.size,
             "d": d.size,
@@ -394,11 +415,13 @@ def equilibrium(
         "doc": (
             f"Equilibrium solver generated by pytenscalc.equilibrium ({backend} backend): "
             f"{u.size} + {d.size} variables of players 1 and 2, {x.size} latent variables, "
-            f"{special['nG']} equality constraints, {special['nF']} inequality constraints."
+            f"{special['nG']} equality constraints, {special['nF']} inequality constraints"
+            + (f", matrix inequalities of total size {nM}" if nM else "")
+            + "."
         ),
     }
     typical = None
-    if typical_instance is not None and backend == "c" and not options.use_ldl:
+    if typical_instance is not None and backend == "c" and options.factorization == "lu":
         typical = typical_inputs(code, typical_instance, options)
     write_solver(
         code, backend, classname, Path(folder), "equilibrium", options, info, compiler, typical

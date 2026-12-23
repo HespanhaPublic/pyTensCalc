@@ -10,8 +10,8 @@ compilation. Each entry has a readable ``pedigree.json`` with its parameters.
 The cache folder is, in order: the argument ``cache`` of those functions when it is a path, the
 environment variable ``PYTENSCALC_CACHE``, or ``.pytenscalc-cache`` next to the virtual
 environment that runs Python (for a project's ``.venv``, in the project's folder; whether git
-ignores it is the user's choice). Without a virtual environment, one of the first two must be
-given. Entries are never removed automatically: :func:`cache_entries` lists them and
+ignores it is the user's choice). Without a virtual environment, it is a folder of the user, shared
+by all projects (:func:`user_cache_folder`). The build of a solver prints its folder. Entries are never removed automatically: :func:`cache_entries` lists them and
 :func:`clear_cache` removes them.
 """
 
@@ -32,6 +32,8 @@ import pedigrees
 CACHE_ENVIRONMENT_VARIABLE = "PYTENSCALC_CACHE"
 # name of the default cache folder, next to the virtual environment
 CACHE_FOLDER_NAME = ".pytenscalc-cache"
+# name of the default cache folder in the user's folder for caches, without a virtual environment
+USER_CACHE_FOLDER_NAME = "pytenscalc"
 
 
 def cache_folder(cache: bool | str | Path = True) -> Path | None:
@@ -39,14 +41,11 @@ def cache_folder(cache: bool | str | Path = True) -> Path | None:
 
     Args:
         cache (bool | str | Path): ``True`` for the default folder (``PYTENSCALC_CACHE``, else
-            ``.pytenscalc-cache`` next to the virtual environment), a path for that folder,
-            ``False`` for no cache.
+            ``.pytenscalc-cache`` next to the virtual environment, else
+            :func:`user_cache_folder`), a path for that folder, ``False`` for no cache.
 
     Returns:
         Path | None: the folder, or ``None`` when the cache is off.
-
-    Raises:
-        RuntimeError: for ``True`` outside a virtual environment, without ``PYTENSCALC_CACHE``.
     """
     if cache is False:
         return None
@@ -56,12 +55,21 @@ def cache_folder(cache: bool | str | Path = True) -> Path | None:
     if folder:
         return Path(folder)
     if sys.prefix == sys.base_prefix:
-        raise RuntimeError(
-            "pytenscalc keeps its cache of generated solvers next to the virtual environment, "
-            "and Python is not running in one: pass cache=<folder> (or cache=False for no "
-            f"cache), or set the environment variable {CACHE_ENVIRONMENT_VARIABLE}"
-        )
+        return user_cache_folder()
     return Path(sys.prefix).resolve().parent / CACHE_FOLDER_NAME
+
+
+def user_cache_folder() -> Path:
+    """The default folder outside a virtual environment, ``pytenscalc`` in the user's folder for
+    caches: ``~/Library/Caches`` on macOS, ``%LOCALAPPDATA%`` on Windows and ``$XDG_CACHE_HOME``, else
+    ``~/.cache``, elsewhere. All the user's projects share it."""
+    if sys.platform == "darwin":
+        parent = Path.home() / "Library" / "Caches"
+    elif sys.platform == "win32":
+        parent = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    else:
+        parent = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return parent / USER_CACHE_FOLDER_NAME
 
 
 @functools.cache
