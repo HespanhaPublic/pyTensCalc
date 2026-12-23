@@ -65,20 +65,20 @@ def solve_least_squares(solver_class: type) -> np.ndarray:
     solver = solver_class()
     solver.set(A=A1, b=b1, x=np.ones(n))
     result = solver.solve(max_iter=50)
-    assert result.status == tc.Status.SUCCESS, result.message
+    assert result.success, result.message
     return solver.get_outputs()["x"]
 
 
 def compare_loops(solver_class: type, data: dict, mu0: float = 1.0, max_iter: int = 100) -> str:
-    """Run the Python loop and the C loop on two instances of a C solver; same status and
-    steps, outputs within 1e-8. Returns a summary."""
+    """Run the Python loop and the C loop on two instances of a C solver; same exit
+    reason and steps, outputs within 1e-8. Returns a summary."""
     python_solver = solver_class()
     c_solver = solver_class()
     python_solver.set(**data)
     c_solver.set(**data)
     python_result = python_solver.solve(mu0, max_iter, loop="python")
     c_result = c_solver.solve(mu0, max_iter)
-    assert c_result.status == python_result.status, (c_result.message, python_result.message)
+    assert c_result.reason == python_result.reason, (c_result.message, python_result.message)
     assert c_result.iterations == python_result.iterations
     python_outputs = python_solver.get_outputs()
     c_outputs = c_solver.get_outputs()
@@ -223,7 +223,7 @@ def check_loaded_libraries(compiler: str) -> str:
 def check_stages(compiler: str) -> str:
     """The first solve of the MPC-MHE (T = 10, L = 20) on ``c-blocks``, whose Newton matrices are
     factored on stages (LU for the equilibrium solver, LDL for the min-max solver), against
-    ``c``: status 0 on both, the same Newton steps, outputs within 1e-6."""
+    ``c``: solved by both, the same Newton steps, outputs within 1e-6."""
     sys.path.insert(0, str(ROOT / "examples"))
     example = importlib.import_module("mpcmhe_dcmotor")
     horizon, backward = 10, 20
@@ -244,7 +244,7 @@ def check_stages(compiler: str) -> str:
             t = backward * example.SAMPLING_TIME
             results[backend] = example.solve(solver, start, u_past, y_past, t, horizon)
         (c_result, c_outputs), (blocks_result, blocks_outputs) = results.values()
-        assert c_result.status == 0 and blocks_result.status == 0, (
+        assert c_result.success and blocks_result.success, (
             c_result.message, blocks_result.message,
         )  # fmt: skip
         assert blocks_result.iterations == c_result.iterations

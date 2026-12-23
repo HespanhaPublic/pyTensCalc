@@ -48,7 +48,8 @@ import bench_cvxpy
 import bench_pytenscalc as bench
 import mpc_quadcopter
 import mpc_unicycle
-from time_series import ts_derivative, ts_derivative2
+
+import pytenscalc as tc
 
 ROUNDS = 10
 SOLVERS = ("ipopt", "uno")
@@ -96,13 +97,13 @@ def mpc_unicycle_dnlp(problem: bench.Problem) -> tuple[cp.Problem, cp.Expression
 def mpc_quadcopter_dnlp(problem: bench.Problem) -> tuple[cp.Problem, cp.Expression]:
     """``mpc_quadcopter``: linear dynamics in the position, the norm of the thrust between two
     bounds (``examples/mpc_quadcopter.py``); the derivatives of the position are products with
-    the differentiation matrices of ``ts_derivative`` and ``ts_derivative2``."""
+    the differentiation matrices of ``tc.timeseries.derivative`` and ``derivative2``."""
     data = problem.data
     T = problem.sizes["T"]
     Ts = float(data["Ts"])
     identity = np.eye(T)  # shape: (T, T)
-    first = ts_derivative(identity, Ts)  # shape: (T, T); v = p @ first
-    second = ts_derivative2(identity, Ts)  # shape: (T, T); a = p @ second
+    first = tc.timeseries.derivative(identity, Ts)  # shape: (T, T); v = p @ first
+    second = tc.timeseries.derivative2(identity, Ts)  # shape: (T, T); a = p @ second
     p = cp.Variable((3, T), name="p")
     u = cp.Variable((3, T), name="u")
     positive2 = cp.Variable(T, name="positive2")
@@ -212,7 +213,7 @@ def run(name: str, folder: Path) -> dict[str, Any]:
         costs[backend] = float(solver.get_outputs()["J"])
         if backend == "c":
             duality_gap = float(solver.options.gap_tolerance)
-        steps[backend] = {"status": int(outcome.status), "newton_steps": outcome.iterations}
+        steps[backend] = {"reason": outcome.reason.name, "newton_steps": outcome.iterations}
         solves[backend] = solve
     result["tolerance"] = {}
     for solver_name in SOLVERS:

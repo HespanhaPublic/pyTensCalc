@@ -329,7 +329,7 @@ def run(problem: bench.Problem, folder: Path) -> dict[str, Any]:
         costs[backend] = float(solver.get_outputs()["J"])
         if backend == "c":
             duality_gap = float(solver.options.gap_tolerance)
-        steps[backend] = {"status": int(outcome.status), "newton_steps": outcome.iterations}
+        steps[backend] = {"reason": outcome.reason.name, "newton_steps": outcome.iterations}
         solves[backend] = solve
     nlp = CasadiProblem(problem)
     result["casadi_sizes"] = nlp.sizes
