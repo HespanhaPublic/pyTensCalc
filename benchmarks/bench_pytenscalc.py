@@ -278,7 +278,7 @@ def mpc_quadcopter_problem(T: int) -> Problem:
     """``mpcmhe/mpc_quadcopter.m``: the first MPC solve, from the example's starting point, with a
     horizon of ``T`` samples (``examples/mpc_quadcopter.py``); nonlinear through the thrust."""
     example = mpc_quadcopter
-    p, u, positive2 = example.initial_values(example.P_INIT, example.V_INIT, T)
+    p, u, positive2 = example.cold_start(example.P_INIT, example.V_INIT, T)
     data = _fixed_data(example) | {
         "pinit": example.P_INIT,
         "vinit": example.V_INIT,

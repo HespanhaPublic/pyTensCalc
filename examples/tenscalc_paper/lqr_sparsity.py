@@ -1,22 +1,26 @@
-"""The constrained LQR of Section 5.1 of the TensCalc paper ("Promoting sparsity"), in its two
-formulations (MATLAB scripts ``sparsity_full.m`` and ``sparsity_sparse.m``).
+"""A constrained LQR in two formulations, from Section 5.1 of the TensCalc paper ("Promoting
+sparsity").
 
-The problem:
+The problem::
 
     minimize    sum_{k=1}^N x_k^2 + u_k^2
     subject to  x_1 = 10,  x_{k+1} = x_k + u_k,  |u_k| <= 1
 
-- ``"full"`` (the paper's equation for ``f(u)``): the states are replaced by
-  ``x_k = 10 + sum_{j<k} u_j``, so the only variables are the inputs and the Hessian is full;
-- ``"sparse"`` (the paper's equation for ``f(u, x)``): the states are variables too, with the
-  dynamics as equality constraints; the Newton matrix has 5N rows instead of 3N but O(N) nonzero
-  entries instead of O(N^2).
+The two formulations are:
 
-The paper compares their solve times against ``N`` (from 10 to 160). As in the MATLAB scripts,
-each solve starts from ``u`` (and ``x``) uniform in ``[0, 0.5]``; the full formulation adds
-``1e-7`` times the identity to the Hessian (not adjusted), the sparse one the
-solver's default (also not adjusted). As the scripts, the solver takes an affine step
-(``affine_step=True``).
+- ``"full"`` (the paper's ``f(u)``): the states are replaced by ``x_k = 10 + sum_{j<k} u_j``, so
+  the only variables are the inputs, and the Hessian is full;
+- ``"sparse"`` (the paper's ``f(u, x)``): the states are variables too, with the dynamics as
+  equality constraints. The Newton matrix has 5N rows instead of 3N, but O(N) nonzero entries
+  instead of O(N^2).
+
+The paper compares their solve times against ``N``, from 10 to 160. As in its MATLAB scripts
+``sparsity_full.m`` and ``sparsity_sparse.m``:
+
+- each solve starts from ``u`` (and ``x``) uniform in ``[0, 0.5]``;
+- the full formulation adds ``1e-7`` times the identity to the Hessian and the sparse one the
+  solver's default, neither adjusted;
+- the solver takes an affine step (``affine_step=True``).
 
 Run from the repository root with (``N`` defaults to 100)::
 
@@ -104,9 +108,9 @@ def set_instance(solver: Any, rng: np.random.Generator, N: int, formulation: str
         N (int): the horizon.
         formulation (str): ``"full"`` or ``"sparse"``.
     """
-    solver.set_u(0.5 * rng.random(N))
+    solver.set(u=0.5 * rng.random(N))
     if formulation == "sparse":
-        solver.set_x(0.5 * rng.random(N))
+        solver.set(x=0.5 * rng.random(N))
 
 
 def solution(N: int) -> tuple[np.ndarray, np.ndarray]:

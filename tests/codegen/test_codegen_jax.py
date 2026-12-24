@@ -57,6 +57,7 @@ MORE_EXPRESSIONS = {
     "min": tc.min(S, 1),
     "min2": tc.minimum(x, s),
     "max2": tc.maximum(S, S.T),
+    "where": tc.where(s - s, tc.log(-S * S), S.T),
     "clp none": tc.largest_step(x * x + 1, x * x),
     "power": x**3,
 }

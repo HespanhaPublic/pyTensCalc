@@ -55,14 +55,16 @@ print(result.as_dict())  # success, reason, iterations, time, the final values, 
 
 Its `reason` says why the solver stopped:
 
-| Reason                  | Meaning                                                | Next experiment                                                                                |
-| ----------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
-| `SUCCESS`               | the exit tests passed: a stationary point              | if it must be a minimum (or saddle), Step 4                                                    |
-| `VIOLATED_INEQUALITIES` | the inequalities are violated                          | with 0 iterations, the start is infeasible: fix it; later, Step 2 (where they became violated) |
-| `NEGATIVE_DUAL`         | a dual variable became negative                        | Step 2, then Step 3 (a wrong direction makes the step overshoot)                               |
-| `NAN`                   | NaN in the gradient or the Newton direction            | a NaN in the data or a function's value at the start; else a zero pivot: Step 3, then Step 5   |
-| `MAX_ITERATIONS`        | the iteration limit; `unmet` says what was left        | Step 2                                                                                         |
-| `WRONG_INERTIA`         | with `check_inertia`: stationary, not a local solution | Step 4: a saddle of a minimization, or a player who could still improve                        |
+| Reason                  | Meaning                                                                              | Next experiment                                                                                      |
+| ----------------------- | ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| `SUCCESS`               | the exit tests passed: a stationary point                                            | if it must be a minimum (or saddle), Step 4                                                          |
+| `VIOLATED_INEQUALITIES` | the inequalities are violated                                                        | with 0 iterations, the start is infeasible: fix it; later, Step 2 (where they became violated)       |
+| `NEGATIVE_DUAL`         | a dual variable became negative                                                      | Step 2, then Step 3 (a wrong direction makes the step overshoot)                                     |
+| `NAN`                   | NaN in the gradient or the Newton direction                                          | a NaN in the data or a function's value at the start; else a zero pivot: Step 3, then Step 5         |
+| `MAX_ITERATIONS`        | the iteration limit; `unmet` says what was left                                      | Step 2                                                                                               |
+| `WRONG_INERTIA`         | with `check_inertia`: stationary, not a local solution                               | Step 4: a saddle of a minimization, or a player who could still improve                              |
+| `ZERO_COST`             | with `scale_cost`: the cost is 0 at the start                                        | another start, a constant added to the cost, or no `scale_cost`                                      |
+| `LOCALLY_INFEASIBLE`    | with `line_search="filter"`: no point near the last one violates the equalities less | check with a cost of 0 and other starts whether the constraints can hold; if they can, another start |
 
 With `MAX_ITERATIONS`, `unmet` names the values that were still too large, and the values themselves
 (`result.gradient`, ...) say by how much:
@@ -167,6 +169,11 @@ bit-identical from run to run.
   to 100) from the same starts; see "The barrier parameter's start" below.
 - **Scaling.** Variables, equalities or a cost of very different magnitudes can make the solve fail
   where a rescaled problem converges; see "Scaling" below.
+- `line_search="filter"` (only `tc.optimize`, with the loop in Python): the steps must also improve
+  the cost or the equalities, and stay in the domain of the functions, as in Ipopt. Try it when the
+  violation of the equalities grows on a nonconvex problem, or when the reason is `NAN` after a step
+  that leaves the domain of a logarithm or a square root. If it solves the problem and the default
+  does not, the steps are the cause, not the formulas.
 - `max_iter`: if the iterations converge slowly but steadily, a larger limit may be right. If they
   cycle, it will not help.
 - **The defaults differ by solver.** The optimization solver adjusts its multiples of the identity;
@@ -196,12 +203,13 @@ along the central path the solve starts.
   `u0` (use it only when positive); compare it with the `mu0` that fails.
 - **Ipopt** starts at `mu_init = 0.1` and, by default (`mu_strategy=monotone`), decreases `mu` by
   `min(0.2 mu, mu^1.5)` once the barrier problem is solved to within a multiple of `mu`, the rule of
-  pyTensCalc's fast decrease. Its `mu_strategy=adaptive` chooses `mu` anew at each iteration (by
-  default, by minimizing a quality function of the linearized optimality conditions; or Mehrotra's
-  probing, or LOQO's rule from the spread of the products `lambda_i F_i`), falling back to the
-  monotone rule when progress stalls. It removes most of the dependence on `mu_init`. Ipopt also
-  pushes the start inside its bounds (`bound_push`, `bound_frac`) and starts the bound multipliers
-  at 1, not at `mu / F`.
+  `tc.optimize`'s fast decrease (`tc.minmax` and `tc.equilibrium` compare the errors with fixed
+  thresholds). Its `mu_strategy=adaptive` chooses `mu` anew at each iteration (by default, by
+  minimizing a quality function of the linearized optimality conditions; or Mehrotra's probing, or
+  LOQO's rule from the spread of the products `lambda_i F_i`), falling back to the monotone rule
+  when progress stalls. It removes most of the dependence on `mu_init`. Ipopt also pushes the start
+  inside its bounds (`bound_push`, `bound_frac`) and starts the bound multipliers at 1, not at
+  `mu / F`.
 - **What was measured.** No single `mu0` suits every problem: a min-max MPC-MHE converged from all
   its cold starts only at 10, a minimum-volume ellipsoid most often at 0.01, an H-infinity norm at
   0.1 to 1; where every value converges, each decade of `mu0` costs about 3 more Newton steps. The
@@ -217,7 +225,8 @@ along the central path the solve starts.
 ### Scaling
 
 Each scalar inequality is scaled to start at 1 (`scale_inequalities=True`), and the cost can be
-scaled to start at a given value (`scale_cost`). Variables and equalities are not scaled.
+scaled to start at a given value (`scale_cost`), with the tolerances on the gradient and on the gap.
+Variables and equalities are not scaled.
 
 - **What scaling the variables changes.** In exact arithmetic, the Newton direction does not change
   when the variables are scaled (`u = D v`, with `D` diagonal and constant), nor does the line
@@ -270,9 +279,12 @@ scaled to start at a given value (`scale_cost`). Variables and equalities are no
 - **Warnings of the build.** Generating the solver warns about structures that make the Newton
   matrix singular or hard to order (`tc.StructureWarning`: unused entries, dependent equalities,
   entries that appear only in the equality that defines them) and about decoupled entries
-  (`tc.DecoupledWarning`, harmless to the solver). They name the entries of the variables and
-  constraints. A solver loaded from the cache does not warn again: build it with `cache=False` to
-  see them.
+  (`tc.DecoupledWarning`, harmless to the solver). `tc.DomainWarning` names the arguments of
+  logarithms, square roots and powers that no inequality keeps positive: when a solve then stops
+  with `NAN` after a step, add the inequality `argument >= 0`. (`tc.log(argument, nonneg=True)` only
+  silences the warning, for an argument that is positive for another reason: check that it is.) The
+  warnings name the entries of the variables and constraints. A solver loaded from the cache does
+  not warn again: build it with `cache=False` to see them.
 - **Feasibility of the start.** Every inequality must hold strictly at the start; equalities need
   not.
 - **Second-order conditions.** Declare the Newton matrix as an output and look at its inertia (the
@@ -328,16 +340,17 @@ scaled to start at a given value (`scale_cost`). Variables and equalities are no
   relative to `|b|` should be about 1e-10 or less. With the equilibrium solver's
   `factorization="normal_equations"`, `b_` is `W'b` for `Hess_` = `W`: check `|W'W dx - b_|`.
 - **The pivots at the failure.** Declare the LDL's pivots as outputs (`dHess_` for an optimization,
-  `d_HessU_` and `d_HessD_` for a min-max, like `Hess_`) and read them after `solve(max_iter=k)` at
-  the failing step.
-- **Equilibrium LU on C:** pivots smaller than `lu_pivot_threshold` (1e-8) times their column's
-  largest entry are perturbed, and the direction is refined at most `lu_refinement_steps` (2) times
-  while its relative residual is above `lu_refinement_tolerance` (1e-8). With
-  `lu_pivot_threshold=0`, a solve that then fails at once shows that the fixed pivots are the
-  problem. If the refinement cannot recover the accuracy, try `typical_instance` (on `c`: the pivot
-  order from the Newton matrix at an instance of the problem) or `factorization="normal_equations"`.
-  On `c-blocks`, a Newton matrix with stages is factored by an LU on the stages, whose guard is
-  `stage_lu_pivot_threshold` (0, off, by default) instead of `lu_pivot_threshold`.
+  `d_HessU_` and `d_HessD_` for a min-max, like `Hess_`; none with `factorization="lu"`) and read
+  them after `solve(max_iter=k)` at the failing step.
+- **LU on C** (equilibrium, or `factorization="lu"` in the other solvers): pivots smaller than
+  `lu_pivot_threshold` (1e-8) times their column's largest entry are perturbed, and the direction is
+  refined at most `lu_refinement_steps` (2) times while its relative residual is above
+  `lu_refinement_tolerance` (1e-8). With `lu_pivot_threshold=0`, a solve that then fails at once
+  shows that the fixed pivots are the problem. If the refinement cannot recover the accuracy, try
+  `typical_instance` (on `c`: the pivot order from the Newton matrix at an instance of the problem)
+  or, in the equilibrium solver, `factorization="normal_equations"`. On `c-blocks`, a Newton matrix
+  with stages is factored by an LU on the stages, whose guard is `stage_lu_pivot_threshold` (0, off,
+  by default) instead of `lu_pivot_threshold`.
 - **Fixed-order LDL** (optimization, min-max, equilibrium with `factorization="normal_equations"`)
   has no perturbed pivots yet: an exactly zero pivot gives NaN, and can occur at particular values
   of the multiples of the identity. A solver that adjusts its multiples (the optimization solver by
@@ -397,6 +410,7 @@ here.
 | `NAN` with a finite gradient: `log(x) >= -1` from `x = 5` (iteration 0), or a matrix inequality in single precision                        | the line search's trial points                                                                                                                                                                                                                                                                        | the trial point was outside the inequality, where it is NaN, and the loop took that for a failed direction                                                                                                                                                                      | fixed: NaN counts as outside, and the step is shortened; the reason `NAN` only for a NaN at the smallest step                                                                           |
 | Infeasible steps accepted on nonlinear constraints                                                                                         | the trial point's value against its definition                                                                                                                                                                                                                                                        | variables substituted one after another in the line search                                                                                                                                                                                                                      | simultaneous substitution (`substitute_all`)                                                                                                                                            |
 | NaN gradient at iteration 0                                                                                                                | the start's inequalities                                                                                                                                                                                                                                                                              | a start on the boundary (division by F = 0)                                                                                                                                                                                                                                     | now `VIOLATED_INEQUALITIES` with 0 iterations: fix the start                                                                                                                            |
+| `NAN` at iteration 0 (3 on `c`): `x[0]**2 + x[1]**2 == 1` from `x = 0`                                                                     | the start moved by 1e-3 (solved)                                                                                                                                                                                                                                                                      | the gradient of the equality is 0 at the start, and so was its multiple, scaled by that gradient: the matrix of the multipliers' estimate and the Newton matrix were singular                                                                                                   | fixed: the multiple of such an equality is not scaled; a start away from 0 still takes fewer steps                                                                                      |
 | `lu(S .* mask)` gives NaN                                                                                                                  | the pivots against the mask's zeros                                                                                                                                                                                                                                                                   | a dense constant (too many blocks of nonzeros) hides its zeros from the fixed pivot order                                                                                                                                                                                       | pass the matrix as a parameter (`ConstantZerosWarning`)                                                                                                                                 |
 
 ## Reporting

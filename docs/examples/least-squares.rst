@@ -3,12 +3,12 @@
 Least squares and estimation
 ============================
 
-These examples fit data with a :term:`convex` cost, solved by
-:func:`tc.optimize <pytenscalc.solvers.optimize_solver.optimize>`: least squares over a vector or a
-matrix, smoothing with L1 penalties against outliers, the square-root lasso and the distance to a
-convex hull. Most solve one problem several ways (without constraints, with bounds, with
-equalities, or with a slack variable for a nonsmooth term), to show how each formulation is
-written and what it costs, and check the solutions against numpy, SciPy or a closed form. The solve
+These examples fit data by minimizing a :term:`convex` cost with
+:func:`tc.optimize <pytenscalc.solvers.optimize_solver.optimize>`: a linear model whose coefficients
+must stay within bounds or satisfy equations, or form a matrix; a smooth curve through data with a
+few very wrong measurements; a linear model in which only a few variables matter; and the weighted
+average of given points that is nearest to a target. Most solve one problem several ways, to show how
+each is written and what it costs, and check the solutions against numpy, SciPy or a closed form. The solve
 times are together at the end, in `Timings`_. More problems of fitting are on another page:
 :ref:`example-lasso`, :ref:`example-svm`, :ref:`example-hougen-watson` and
 :ref:`example-localization`.
@@ -38,23 +38,26 @@ solution is the same. The excerpt is the third problem.
 .. code-block:: python
    :class: no-test
 
-   A = tc.variable("A", N, n)
-   b = tc.variable("b", N)
-   x = tc.variable("x", n)
-   J = tc.sum_squares(A @ x - b) / N
+   def build_solver(N, n, folder):
+       A = tc.variable("A", N, n)
+       b = tc.variable("b", N)
+       x = tc.variable("x", n)
+       J = tc.sum_squares(A @ x - b) / N
 
-   Solver = tc.optimize(
-       objective=J,
-       variables=[x],
-       constraints=[x >= 0, x <= 0.05],
-       parameters=[A, b],
-       outputs={"J": J, "x": x},
-       backend="c",
-       classname="tmp_minslsc2",
-       folder=folder,
-   )
+       return tc.optimize(
+           objective=J,
+           variables=[x],
+           constraints=[x >= 0, x <= 0.05],
+           parameters=[A, b],
+           outputs={"J": J, "x": x},
+           backend="c",
+           classname="tmp_minslsc2",
+           folder=folder,
+       )
+
+   Solver = build_solver(N, n, folder)
    solver = Solver()
-   solver.set(A=this_A, b=this_b, x=x0)  # numpy arrays: the data and a first guess
+   solver.set(A=A, b=b, x=x0)  # numpy arrays: the data and a first guess
    result = solver.solve(mu0=1.0, max_iter=30)
    assert result.success
    x_star = solver.get_outputs()["x"]
@@ -214,9 +217,10 @@ Smoothing of measurements with outliers
 ---------------------------------------
 
 Smoothing recovers a trajectory from noisy measurements by penalizing large accelerations, but a few
-very wrong measurements (outliers) pull a least-squares estimate toward them. The script smooths 200
-position measurements, some of them outliers, with a quadratic penalty (the L2 estimate), and then
-with added L1 penalties that resist the outliers (the L1-L2 estimate).
+very wrong measurements (outliers) pull a least-squares estimate toward them, because the square of
+a large error is very large. An absolute value grows more slowly, so it lets a few errors be large.
+The script smooths 200 position measurements, some of them outliers, first with squares only (the L2
+estimate), and then with sums of absolute values added (L1 penalties; the L1-L2 estimate).
 
 .. math::
 
@@ -227,9 +231,9 @@ with added L1 penalties that resist the outliers (the L1-L2 estimate).
 
 Here :math:`y` holds the measurements taken at the times :math:`t_i`, :math:`p` the positions,
 and :math:`a` the accelerations, with :math:`v_i = (p_{i+1} - p_i)/(t_{i+1} - t_i)` and
-:math:`a_i = (v_{i+1} - v_i)/(t_{i+1} - t_i)`. In the second problem, :math:`n_1` and :math:`a_1`
-are the parts of the noise and of the acceleration that pay an L1 cost, so outliers and jumps cost
-less. The weights are :math:`w_2 = 10` and :math:`w_{1n} = w_{1a} = 1`.
+:math:`a_i = (v_{i+1} - v_i)/(t_{i+1} - t_i)`. In the second problem, the vectors :math:`n_1` and
+:math:`a_1` (the 1 stands for L1, not for the first entry) are the parts of the noise and of the
+acceleration that pay their absolute value instead of their square, so outliers and jumps cost less. The weights are :math:`w_2 = 10` and :math:`w_{1n} = w_{1a} = 1`.
 
 An absolute value has a corner at 0, which the solver cannot differentiate, so it is written with
 slack variables: :math:`-\bar n_1 \le n_1 \le \bar n_1` and
@@ -286,7 +290,7 @@ iterations), since it does not seem to speed up this solver, and
 With ``--plot``, it saves the figure below, and ``--show`` displays it.
 
 **Results.** The first problem takes 1 :term:`Newton step`, since it is a least-squares problem
-without constraints, and the second takes 28 (see `Timings`_). The script prints the Newton steps
+without constraints, and the second takes 22 (see `Timings`_). The script prints the Newton steps
 and the solve times of each problem, the optimal costs and the sizes of the noises and errors. It
 checks the L2 estimate against the solution of its normal equations (the linear equations that say that the
 gradient of the cost is zero). For the L1-L2 estimate, it
@@ -336,13 +340,13 @@ code). Minimizing the cost pushes each :math:`\bar\theta_i` down to :math:`|\the
    :class: no-test
 
    v2 = tc.sum_squares(y - theta0 * tc.ones(m) - H @ theta)
-   J = tc.sqrt(v2) + lambda_ * tc.sum(abs_theta)
+   J = tc.sqrt(v2) + weight * tc.sum(abs_theta)
 
    Solver = tc.optimize(
        objective=J,
        variables=[theta0, theta, abs_theta],
        constraints=[abs_theta > theta, abs_theta > -theta],
-       parameters=[lambda_, y, H],
+       parameters=[weight, y, H],
        outputs={"theta": theta, "theta0": theta0, "J": J},
        options=tc.OptimizeOptions(scale_cost=1),
        backend="c",
@@ -448,38 +452,71 @@ measured in December 2026 on a MacBook Pro with an Intel Core i7-8850H.
      - TensCalc MATLAB
    * - :ref:`example-sls`: 400 by 32, with bounds
      - 16
-     - 0.59
-     - 0.037
-     - 0.66
-     - 15.8
+     - 0.62
+     - 0.039
+     - 0.64
+     - 17.8
      - 0.62
      - 13.3
    * - :ref:`example-smoothing`: L2, 200 measurements
      - 1
-     - 0.017
-     - 0.017
-     - 0.017
-     - 1.28
+     - 0.040
+     - 0.040
+     - 0.040
+     - 1.05
      - 0.05
      - 0.63
    * - :ref:`example-smoothing`: L1-L2, 200 measurements
-     - 28
-     - 1.57
+     - 22
+     - 1.24
      - 0.056
-     - 1.54
-     - 77.0
+     - 1.36
+     - 65.9
      - 2.33
      - 101
    * - :ref:`example-smoothing`: L1-L2, 1000 measurements
-     - 32 or 33
-     - 8.7
-     - 0.27
-     - 6.8
-     - 239
+     - 24
+     - 5.1
+     - 0.21
+     - 4.9
+     - 194
      - 16.2
      - 421
+   * - :ref:`example-mls`: 100 by 30, 20 right-hand sides
+     - 1
+     - 0.21
+     - 0.21
+     - 0.30
+     - 2.15
+     - —
+     - —
+   * - :ref:`example-mls`: the same, with bounds
+     - 21
+     - 3.73
+     - 0.18
+     - 3.83
+     - 70.8
+     - —
+     - —
+   * - :ref:`example-square-root-lasso`: 1000 by 15
+     - 28
+     - 0.89
+     - 0.032
+     - 0.90
+     - 75.5
+     - —
+     - —
+   * - :ref:`example-convex-hull`: 100 points in 9 dimensions
+     - 17
+     - 2.37
+     - 0.14
+     - 2.03
+     - 27.4
+     - —
+     - —
 
-The rows of :ref:`example-sls` and :ref:`example-smoothing` are the benchmarks ``sls_box_400_32``,
+The other rows were timed with the options of the scripts, and not on TensCalc. The rows of
+:ref:`example-sls` and :ref:`example-smoothing` are the benchmarks ``sls_box_400_32``,
 ``l2_200``, ``l1l2_200`` and ``l1l2_1000`` of the repository's ``benchmarks/README.md``: medians of
 repeated solves, with both C solvers compiled with ``-O1`` and with TensCalc's rule for the
 regularization (``regularization="curvature"``), to compare the same method. The large dense

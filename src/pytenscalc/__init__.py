@@ -22,6 +22,7 @@ from .codegen.core.block_instructions import ScalarNodesWarning
 from .codegen.core.orderings import VanishingPivotWarning
 from .solvers import (
     DecoupledWarning,
+    DomainWarning,
     EquilibriumOptions,
     ExitReason,
     MinmaxOptions,
@@ -63,6 +64,7 @@ from .symbolic.arithmetic import (
     tensor_min,
     tensor_sum,
     times,
+    where,
 )
 from .symbolic.componentwise import (
     abs,

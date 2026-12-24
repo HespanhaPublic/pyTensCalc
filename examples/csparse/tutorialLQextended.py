@@ -1,16 +1,27 @@
-"""Port of TensCalc's examples/csparse/tutorialLQextended.m: a Newton step with LU and with LDL.
+"""One Newton step that minimizes a linear-quadratic cost, with the LU and the LDL factorizations.
 
-As in tutorialLQ, with ``x = A x0 + B u`` the cost ``J = |x|^2 + |u|^2`` is quadratic in ``u``, so
-one Newton step from ``u = 0``, ``u* = -H^{-1} g``, gives its minimum. Here the step is computed
-twice, with the Hessian ``H`` factored by LU and by LDL, and both are applied from ``u = 0``. The
-script also prints the methods of the generated class, as TensCalc's ``help``. The computation is
-generated in C (TensCalc's ``cmex2compute``), in a temporary folder.
+As in ``tutorialLQ.py``, the state ``x`` depends linearly on the control ``u``, and the cost is
+quadratic::
 
-The data are drawn as MATLAB's ``rand`` after ``RandStream('mt19937ar', 'Seed', 0)``: numpy's
-``RandomState(5489)`` is the same Mersenne twister, and MATLAB fills arrays column by column, so the
-numbers match TensCalc's run.
+    x = A x0 + B u
+    J = |x|^2 + |u|^2
 
-Run from the repository root with ``uv run python examples/csparse/tutorialLQextended.py``.
+so one Newton step from ``u = 0``, with the gradient ``g`` and the Hessian ``H``, gives the
+minimum::
+
+    u* = -H^{-1} g
+
+Here the step is computed twice, with ``H`` factored by LU and by LDL, and both are applied from
+``u = 0``. The script also prints the methods of the generated class. The computation is generated
+in C, in a temporary folder.
+
+This is a port of TensCalc's ``examples/csparse/tutorialLQextended.m``. The data are the same as
+MATLAB's ``rand`` after ``RandStream('mt19937ar', 'Seed', 0)``: numpy's ``RandomState(5489)`` is
+the same Mersenne twister, and MATLAB fills arrays column by column.
+
+Run from the repository root with::
+
+    uv run python examples/csparse/tutorialLQextended.py
 """
 
 import tempfile

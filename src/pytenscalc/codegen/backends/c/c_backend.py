@@ -727,6 +727,8 @@ def _statement(target: str, type_: str, parameters: Any, x: list[str]) -> str:
     if type_ == "componentwise":
         name, function_parameters = parameters
         return f"{target}=({function(name).c_template(x[0], *function_parameters)});"
+    if type_ == "where":
+        return f"{target}=({x[0]}{'!=' if parameters else '=='}0)?{x[1]}:0.0;"
     if type_ == "plus_sqr":
         return f"{target}={'+'.join(f'{a}*{a}' for a in x)};"
     # reductions are written as one statement per operand: nested calls would exceed the

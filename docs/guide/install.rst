@@ -10,7 +10,7 @@ With Python 3.12 or later, make a virtual environment and install the package in
    pip install pytenscalc
 
 That is all that the Python backends need; the faster C code also needs a C compiler (below). To check the
-installation, save the example at the end of `A C compiler for the C backend`_ as ``check.py`` and run
+installation, save the example of `Checking the installation`_ as ``check.py`` and run
 ``python check.py``; without a C compiler, first change ``backend="c"`` to ``backend="python"`` in it. The
 rest of this page is about other ways to install, and details.
 
@@ -21,8 +21,45 @@ here that your installed version lacks is newer than the last release (then inst
 repository, below). Its dependencies are numpy, SciPy, ``qdldl`` (the
 QDLDL sparse LDL :term:`factorization` of symmetric matrices, used to solve the linear systems, for the ``"python-sparse"`` and ``"python-scipy"`` :term:`backends <backend>`) and
 ``pedigrees``, a small package of the same repository (in ``packages/pedigrees``, also on PyPI)
-that keeps the cache of generated solvers. Unlike TensCalc, which needs the MATLAB toolboxes FunParTools and
-CmexTools, pyTensCalc needs no other toolbox.
+that keeps the cache of generated solvers. 
+
+Checking the installation
+-------------------------
+
+The example below checks the installation: it generates a solver for a small constrained least
+squares problem with the C backend, compiles it (about a second) and solves it once.
+
+.. code-block:: python
+
+   import numpy as np
+   import pytenscalc as tc
+
+   A = tc.variable("A", 5, 3)
+   b = tc.variable("b", 5)
+   x = tc.variable("x", 3)
+   J = tc.sum_squares(A @ x - b)  # the squared Euclidean norm ||Ax - b||^2
+   Solver = tc.optimize(
+       objective=J,
+       variables=[x],
+       constraints=[x >= 0],
+       parameters=[A, b],
+       outputs={"J": J, "x": x},
+       backend="c",
+       cache="solver-cache",  # optional: the folder that keeps the generated solver
+   )
+   solver = Solver()
+   rng = np.random.default_rng(0)
+   # x starts strictly inside the inequality x > 0, which the solver requires
+   solver.set(A=rng.random((5, 3)), b=rng.random(5), x=np.full(3, 0.1))
+   result = solver.solve()
+   print(result.success)  # True
+   print(solver.get_outputs()["x"])  # [1.37e-04 3.76e-01 5.75e-01], approximately
+
+The solver prints a summary of each solve (its options, the number of iterations, why it stopped and
+the cost); the option ``verbose_level`` of :class:`~pytenscalc.solvers.options.OptimizeOptions`
+controls how much it prints (0 silences it, 3 prints a line per iteration). If there is no C compiler, the call to
+:func:`~pytenscalc.solvers.optimize_solver.optimize` fails with ``FileNotFoundError: ... 'cc'``: install one
+(`A C compiler for the C backend`_), or change ``backend="c"`` to ``backend="python"``, which needs none.
 
 With uv
 -------
@@ -81,41 +118,6 @@ the one given by the argument ``compiler`` of the solver generators, or by the e
 (MinGW-w64). The generated code is plain C99 and needs
 only the C standard library and ``libm``.
 
-The example below checks the installation: it generates a solver for a small constrained least
-squares problem with the C backend, compiles it (about a second) and solves it once.
-
-.. code-block:: python
-
-   import numpy as np
-   import pytenscalc as tc
-
-   A = tc.variable("A", 5, 3)
-   b = tc.variable("b", 5)
-   x = tc.variable("x", 3)
-   J = tc.sum_squares(A @ x - b)  # the squared Euclidean norm ||Ax - b||^2
-   Solver = tc.optimize(
-       objective=J,
-       variables=[x],
-       constraints=[x >= 0],
-       parameters=[A, b],
-       outputs={"J": J, "x": x},
-       backend="c",
-       cache="solver-cache",  # optional: the folder that keeps the generated solver
-   )
-   solver = Solver()
-   rng = np.random.default_rng(0)
-   # x starts strictly inside the inequality x > 0, which the solver requires
-   solver.set(A=rng.random((5, 3)), b=rng.random(5), x=np.full(3, 0.1))
-   result = solver.solve()
-   print(result.success)  # True
-   print(solver.get_outputs()["x"])  # [1.37e-04 3.76e-01 5.75e-01], approximately
-
-The solver prints a summary of each solve (its options, the number of iterations, why it stopped and
-the cost); the option ``verbose_level`` of :class:`~pytenscalc.solvers.options.OptimizeOptions`
-controls how much it prints (0 silences it, 3 prints a line per iteration). If there is no C compiler, the call to
-:func:`~pytenscalc.solvers.optimize_solver.optimize` fails with ``FileNotFoundError: ... 'cc'``: install one
-as above, or change ``backend="c"`` to ``backend="python"``, which needs none.
-
 The cache of generated solvers
 ------------------------------
 
@@ -146,8 +148,9 @@ Known issues
   :func:`~pytenscalc.codegen.backends.c.c_backend.compile_c` also takes the flags as arguments.
 * On Windows, a loaded library cannot be deleted: :func:`~pytenscalc.solvers.cache.clear_cache`
   keeps, with a warning, the entries whose solvers are loaded in a running Python process.
-* The builds of ``"python-sparse"`` and ``"c"`` scalarize the computation, writing one
-  instruction per structural nonzero, so they get slow for large problems (about 6 and 17 seconds
+* The builds of ``"python-sparse"`` and ``"c"`` work out which entries of every tensor
+  can be nonzero, one entry at a time, and ``"c"`` also writes one instruction for each, so they get
+  slow for large problems (about 6 and 17 seconds
   for the largest benchmark, a smoothing of 1000 measurements); ``"python-scipy"`` builds it in about 0.4 seconds.
 * The dense ``"python"`` backend ignores sparsity, so it is very slow on large sparse problems.
 

@@ -567,7 +567,10 @@ def factor_sums(graph: EGraph) -> list[list[ENode]]:
                     )
                 )
                 key = (product.prototype.shape, product.prototype.parameters, labels[k], others)
-                groups.setdefault(key, []).append((position, product, k))
+                members = groups.setdefault(key, [])
+                # x * x has the same other operand for both factors: it is still one term
+                if not members or members[-1][0] != position:
+                    members.append((position, product, k))
         used: set[int] = set()
         for members in groups.values():
             members = [m for m in members if m[0] not in used]
@@ -615,6 +618,9 @@ RULES: dict[str, Rule] = {
 # as_products makes some computations larger; the others were at worst 4% slower on 24 problems, and up
 # to 2.1 times faster (benchmarks/results/study_rounds.json)
 DEFAULT_RULES: tuple[str, ...] = tuple(rule for rule in RULES if rule != "as_products")
+# the expressions with more nodes are left as they are: problems written with tensors have a few
+# hundred nodes, while on formulas written term by term, with thousands, the extraction takes minutes
+MAX_EXPRESSION_NODES = 1000
 DEFAULT_ROUNDS = 2  # more rounds take longer to build and gained nothing
 """The rules applied by default."""
 
@@ -663,16 +669,17 @@ def rewrite(
         rules (Sequence[str]): the names of the rules (:data:`RULES`).
         rounds (int): the most rounds.
         max_nodes (int | None): the most nodes of the e-graph, after which no round starts
-            (default: 10 times the nodes of the expressions, plus 1000).
+            (default: 10 times the nodes of the expressions, plus 1000; and expressions of more
+            than ``MAX_EXPRESSION_NODES`` nodes are left as they are).
         report (dict[str, Any] | None): when given, filled with what happened: ``rules``,
             ``objective``,
             ``rounds`` (run), ``max_nodes``, ``expression_nodes`` (before the rules),
             ``egraph_nodes`` and ``egraph_classes`` (after them), ``seconds``; why the rounds
             stopped (``stopped``: ``"saturated"`` when a round added no node, ``"max_nodes"``,
-            or ``"rounds"``) and ``saturated``; ``best_round``, the last round that created a
-            node of the extracted expressions (0 when they are the original ones), so that
-            the same choice was within reach after it; ``original_cost`` and ``cost``, the
-            operation counts of the original and extracted expressions; ``extraction``
+            ``"rounds"``, or ``"too_large"`` when no rule was applied) and ``saturated``;
+            ``best_round``, the last round that created a node of the extracted expressions (0 when
+            they are the original ones), so that the same choice was within reach after it;
+            ``original_cost`` and ``cost``, the operation counts of the original and extracted expressions; ``extraction``
             (:meth:`~pytenscalc.codegen.core.egraph.EGraph.extract`'s report); for each round, in
             ``by_round``, the ``nodes`` it added, the ``egraph_nodes`` and ``egraph_classes``
             after it, the ``changes`` its rules proposed, the nodes of the extracted expressions
@@ -695,6 +702,9 @@ def rewrite(
     graph = EGraph()
     classes = [graph.add_expression(root) for root in roots]
     expression_nodes = len(graph.nodes)
+    too_large = max_nodes is None and expression_nodes > MAX_EXPRESSION_NODES
+    if too_large:
+        rules = ()
     if max_nodes is None:
         max_nodes = 10 * expression_nodes + 1000
     changes: list[list[ENode]] = []
@@ -733,7 +743,7 @@ def rewrite(
             }
         )
         if len(graph.nodes) == before:
-            stopped = "saturated"
+            stopped = "too_large" if too_large else "saturated"
             break
         if len(graph.nodes) > max_nodes:
             stopped = "max_nodes"

@@ -1,40 +1,48 @@
-"""Min-max MPC-MHE for a linear system with constraints, from Section 8 of the TensCalc paper
-(MATLAB script ``mpc_mhe_TL.m``).
+"""Min-max MPC-MHE for a linear system with constraints, from Section 8 of the TensCalc paper.
 
-Controls a system given by the ARX model of order ``n = 5``, with an unmeasured disturbance ``d``,
+The system is an ARX model of order ``n = 5``, with an unmeasured disturbance ``d``::
 
     y(k+1) = alpha_0 y(k) + ... + alpha_{n-1} y(k-n+1)
              + beta_0 u(k) + ... + beta_{n-1} u(k-n+1) + d(k)
 
-from ``L`` past noisy measurements ``tilde y(k-L+1), ..., tilde y(k)`` and the past inputs
-``u(k-L+1), ..., u(k-1)``. The inputs ``u(k), ..., u(k+T-1)`` minimize, and the initial outputs
-``y(k-L+1), ..., y(k-L+n)`` and the disturbances ``d(k-L+n), ..., d(k+T-1)`` maximize,
+The controller knows ``L`` past noisy measurements ``tilde y(k-L+1), ..., tilde y(k)`` and the past
+inputs ``u(k-L+1), ..., u(k-1)``. It solves a zero-sum game with the cost::
 
-    sum_{l=k}^{k+T-1} y(l+1)^2 + lambda_u u(l)^2
-      - lambda_n sum_{l=k-L+1}^{k} (y(l) - tilde y(l))^2 - lambda_d sum_l d(l)^2
+    J = sum_{l=k}^{k+T-1} y(l+1)^2 + lambda_u u(l)^2
+        - lambda_n sum_{l=k-L+1}^{k} (y(l) - tilde y(l))^2 - lambda_d sum_l d(l)^2
 
-subject to ``|u| <= u_max``, ``|d| <= d_max`` and ``|y(l) - tilde y(l)| <= n_max``. The other
-outputs are latent variables, tied to the inputs and disturbances by the model as equality
-constraints, which keeps the Newton matrix sparse. As in the paper, the saddle point is computed
-with the equilibrium solver (``cmex2equilibriumLatentCS``), for the costs ``J`` and ``-J``.
+    subject to  |u| <= u_max,  |d| <= d_max,  |y(l) - tilde y(l)| <= n_max
 
-The paper times it against ``N = T = L``. As in the MATLAB script, ``lambda_u = 0.001``,
-``lambda_n = lambda_d = 1000`` (the paper's formula has no ``lambda_u``), the bounds are 1; each
-instance draws a stable model (:func:`mpc_arx.random_model`), standard normal past inputs and
-initial outputs, past disturbances and measurement noise of standard deviation 0.01, and starts
-from ``u = 0``, ``d = 0`` and the outputs that the model gives from the first ``n`` measurements.
+The inputs ``u(k), ..., u(k+T-1)`` minimize it. The initial outputs ``y(k-L+1), ..., y(k-L+n)`` and
+the disturbances ``d(k-L+n), ..., d(k+T-1)`` maximize it. The other outputs are latent variables,
+tied to the inputs and disturbances by the model as equality constraints, which keeps the Newton
+matrix sparse.
 
-The solver options are the MATLAB script's: no multiple of the identity added to the Hessian.
-As the script, the solver takes an affine step (``affine_step=True``) and factors the Newton
-matrix with LU. On ``c``, the LU's pivot order comes from a typical instance
-(:func:`typical_instance`, the default of :func:`build`): with its order fixed from random values,
-the default of :func:`tc.equilibrium` without a typical instance, the entries of its factors grow
+As in the paper, the equilibrium solver computes the saddle point, for the costs ``J`` and ``-J``.
+Since the game is zero-sum, :func:`tc.equilibrium` warns that :func:`tc.minmax` would solve it
+faster; :mod:`mpcmhe_arx_minmax` does.
+
+The paper times it against ``N = T = L``. As in its MATLAB script ``mpc_mhe_TL.m``:
+
+- ``lambda_u = 0.001`` (the paper's formula has none), ``lambda_n = lambda_d = 1000``, and the
+  bounds are 1;
+- each instance draws a stable model (:func:`mpc_arx.random_model`), standard normal past inputs
+  and initial outputs, and past disturbances and measurement noise of standard deviation 0.01;
+- the solver starts from ``u = 0``, ``d = 0`` and the outputs that the model gives from the first
+  ``n`` measurements;
+- it adds no multiple of the identity to the Hessian, takes an affine step (``affine_step=True``)
+  and factors the Newton matrix with LU.
+
+**The pivots of the LU.** On ``c``, their order comes from a typical instance
+(:func:`typical_instance`, the default of :func:`build`). With an order fixed from random values,
+the default of :func:`tc.equilibrium` without a typical instance, the entries of the factors grow
 by about 1e21 at ``N = 158``, and the solves fail (18 of 100 at ``N = 158``, all at ``N = 1000``).
-The game is zero-sum, so :func:`tc.equilibrium` warns that :func:`tc.minmax` would solve it
-faster: :mod:`mpcmhe_arx_minmax` does, with the latent outputs among the maximizer's variables
-(time per Newton step on ``c``: 87, 270 and 992 us at ``N = 158``, 398 and 1000, against 140, 607
-and 2,041 for LU with a typical instance; 1,664 at ``N = 158`` for LDL on the normal equations,
-``factorization="normal_equations"``).
+
+**The time per Newton step** on ``c``, in microseconds, of the ways to solve this game:
+
+- the min-max solver: 87, 270 and 992 at ``N = 158``, 398 and 1000;
+- LU with a typical instance: 140, 607 and 2,041;
+- LDL on the normal equations (``factorization="normal_equations"``): 1,664 at ``N = 158``.
 
 Run from the repository root with (``N`` defaults to 100)::
 
@@ -166,12 +174,8 @@ def set_fixed(solver: Any) -> None:
     Args:
         solver (Any): an instance of the solver class.
     """
-    solver.set_lambda_u(LAMBDA_U)
-    solver.set_lambda_n(LAMBDA_N)
-    solver.set_lambda_d(LAMBDA_D)
-    solver.set_umax(U_MAX)
-    solver.set_dmax(D_MAX)
-    solver.set_nmax(N_MAX)
+    solver.set(lambda_u=LAMBDA_U, lambda_n=LAMBDA_N, lambda_d=LAMBDA_D)
+    solver.set(umax=U_MAX, dmax=D_MAX, nmax=N_MAX)
 
 
 def set_instance(solver: Any, rng: np.random.Generator, N: int) -> dict[str, np.ndarray]:
@@ -192,19 +196,14 @@ def set_instance(solver: Any, rng: np.random.Generator, N: int) -> dict[str, np.
     u_past = rng.standard_normal(L - 1)  # shape: (L - 1,)
     y = arx_outputs(alpha, beta, rng.standard_normal(n), u_past, L - n, d)  # shape: (L,)
     tilde_y = y + NOISE_N * rng.standard_normal(L)  # shape: (L,)
-    solver.set_alpha(alpha)
-    solver.set_beta(beta)
-    solver.set_u_past(u_past)
-    solver.set_tilde_y(tilde_y)
+    solver.set(alpha=alpha, beta=beta, u_past=u_past, tilde_y=tilde_y)
     # initial values: u = 0, d = 0 and the outputs of the model from the first measurements
     u_future0 = np.zeros(T)
     y_start = arx_outputs(
         alpha, beta, tilde_y[:n], np.concatenate([u_past, u_future0]), T + L - n
     )  # shape: (L + T,)
-    solver.set_u_future(u_future0)
-    solver.set_d(np.zeros(T + L - n))
-    solver.set_y0(y_start[:n])
-    solver.set_y1(y_start[n:])
+    solver.set(u_future=u_future0, d=np.zeros(T + L - n))
+    solver.set(y0=y_start[:n], y1=y_start[n:])
     return {"alpha": alpha, "beta": beta, "u_past": u_past, "tilde_y": tilde_y, "y": y}
 
 

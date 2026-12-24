@@ -12,7 +12,7 @@ The problem is ``min_u max_d f(u, d)``, with the minimizer's constraints ``Gu(u)
     [ -Fu_z                          0  -diag(Fu/lambdaU) 0] [dlamU] [ Fu - mu/lambdaU    ]
     [ Fd_z                           0   0  diag(Fd/lambdaD) ] [dlamD] [ -Fd + mu/lambdaD   ]
 
-with ``G = (Gu, Gd)``, factored with LDL. ``aU``, ``aD`` and ``aE`` are the multiples of
+with ``G = (Gu, Gd)``, factored with LDL (or LU, ``factorization="lu"``, which gives no inertia). ``aU``, ``aD`` and ``aE`` are the multiples of
 ``initial_regularization``; the solver can adjust them from the inertia of this matrix and of the
 maximizer's block. The block ``-aE I`` of the equalities is in fact ``-aE I`` for ``Gu`` and
 ``+aE I`` for ``Gd`` (TensCalc subtracts both), or, with ``regularization="inertia_refinement"``,
@@ -62,6 +62,7 @@ from .ipm_build import (
     equalities_block,
     hkm_dual_step,
     hkm_newton_terms,
+    newton_factor,
     newton_operand,
     newton_solve,
     pivot_counts,
@@ -348,7 +349,7 @@ def declare_minmax(
         pieces.append(Fu - repmat(reshape(mu, (1,)), (nFu,)) / lambdaU)
     if nFd > 0:
         pieces.append(-Fd + repmat(reshape(mu, (1,)), (nFd,)) / lambdaD)
-    factor = ldl(newton_operand(newton_matrix, options))
+    factor = newton_factor(newton_matrix, options)
     F_z = _jacobian(F, [u, d]) if nF > 0 else None
     corrections: list[Expression] = []  # Mehrotra's corrections of the dual matrices' steps
     if nF + nM > 0 and options.affine_step:
@@ -441,10 +442,11 @@ def declare_minmax(
         rows_d.append(row)
     hessian_d = _stack([_stack(row, axis=1) for row in rows_d])
     out["HessD"] = hessian_d
-    out["d_HessD"] = ldl_d(ldl(newton_operand(hessian_d, options)))
-    out["d_HessU"] = ldl_d(factor)
-    code.declare_get(pivot_counts(out["d_HessD"], strict=True), "_get_hessian_d_inertia")
-    code.declare_get(pivot_counts(out["d_HessU"], strict=True), "_get_hessian_inertia")
+    if options.factorization == "ldl":
+        out["d_HessD"] = ldl_d(ldl(newton_operand(hessian_d, options)))
+        out["d_HessU"] = ldl_d(factor)
+        code.declare_get(pivot_counts(out["d_HessD"], strict=True), "_get_hessian_d_inertia")
+        code.declare_get(pivot_counts(out["d_HessU"], strict=True), "_get_hessian_inertia")
     if options.check_inertia:
         positive_desired = nU + nGd + nFd  # of the Newton matrix
         size_d = nD + nGd + nFd  # of the maximizer's block, whose negative ones should be nD
@@ -463,7 +465,7 @@ def declare_minmax(
             "_get_wrong_inertia",
         )
 
-    if inertia_refinement:
+    if inertia_refinement or options.factorization == "lu":
         dx = declare_refined_direction(code, newton_matrix, factor, right, options)
     else:
         dx = newton_solve(factor, right, options)

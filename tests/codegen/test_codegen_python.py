@@ -41,6 +41,8 @@ EXPRESSIONS = [
     A.T,
     tc.max(A, 0),
     tc.maximum(x, 0.0),
+    tc.where(tc.sum(x), x, 2.0),
+    tc.where(tc.sum(x) - tc.sum(x), tc.log(-x * x), x),
     tc.solve(tc.ldl(SPD), x),
     tc.logdet(tc.lu(SPD)),
     tc.inv(tc.ldl(SPD)),
@@ -371,6 +373,26 @@ def test_scipy_format_ldl_reuses_analysis() -> None:
         np.testing.assert_allclose(lower @ np.diag(diagonal) @ lower.T, matrix, atol=1e-10)
     (factor_value,) = [v for v in vars(obj).values() if isinstance(v, runtime.ScipyFactor)]
     assert factor_value.analyses == 1
+
+
+@pytest.mark.parametrize("name", ["python-sparse", "python-scipy"])
+def test_ldl_without_correct_digits_is_solved_with_pivoting(name: str) -> None:
+    """A tiny first pivot, 1e-20, takes every digit of the solution of an LDL without pivoting: the
+    system is then solved with pivoting, and the inertia still comes from the LDL."""
+    matrix = tc.variable("M", 2, 2)
+    b = tc.variable("b", 2)
+    code = Computation()
+    code.declare_set(matrix)
+    code.declare_set(b)
+    factor = tc.ldl(matrix)
+    code.declare_get([tc.solve(factor, b), tc.ldl_d(factor)], "get_all")
+    obj = compile_python(code, "Pivoting", None, VALUE_FORMATS[name])()
+    obj.set_b(np.array([1.0, 2.0]))
+    for value in ([[1e-20, 1.0], [1.0, 1.0]], [[1.0, 1.0], [1.0, 1e-20]]):
+        obj.set_M(np.array(value))
+        solution, diagonal = obj.get_all()
+        np.testing.assert_allclose(np.array(value) @ solution, [1.0, 2.0], atol=1e-12)
+        assert sorted(np.sign(diagonal)) == [-1.0, 1.0]
 
 
 def test_scipy_ldl_of_zero_matrix_fails() -> None:

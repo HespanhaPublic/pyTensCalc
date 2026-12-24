@@ -1,25 +1,29 @@
-"""Distance-based localization, from Section 8 of the TensCalc paper (MATLAB script
-``d_local.m``).
+"""Localization of a moving point from distances, from Section 8 of the TensCalc paper.
 
-Reconstructs the positions ``p(t)`` in ``R^3``, ``t = 1, ..., N``, of a moving point from noisy
-measurements ``tilde d_i(t)`` of its distances to ``M = 5`` beacons at the fixed positions ``b_i``,
-by maximum likelihood:
+The point's positions ``p(t)``, ``t = 1, ..., N``, are reconstructed from noisy measurements
+``tilde d_i(t)`` of its distances to ``M = 5`` beacons at the fixed positions ``b_i``, by maximum
+likelihood::
 
-    minimize    sum_t sum_i (|p(t) - b_i| - tilde d_i(t))^2 + lambda sum_t |a(t)|^2
+    minimize    sum_t sum_i (|p(t) - b_i| - tilde d_i(t))^2 + weight sum_t |a(t)|^2
     w.r.t.      p(t) in R^3, t = 1, ..., N
     subject to  p_min <= p(t) <= p_max
 
-where ``a(t) = v(t + 1) - v(t)`` and ``v(t) = p(t + 1) - p(t)`` are the point's acceleration and
-velocity. The problem is not convex.
+where the velocity and the acceleration of the point are::
 
-The paper times it against ``N``. As in the MATLAB script, the beacons are at 5 corners of the
-cube ``[-2, 2]^3``, the box is ``[-1, 1]^3``, ``lambda = 1``; each instance draws a trajectory with
-accelerations of standard deviation ``0.1 / N`` and a constant velocity ``1 / N`` in each
-coordinate, centered at the origin, and distances with noise of standard deviation 0.1. The solver
-starts from ``p = 0``.
+    v(t) = p(t + 1) - p(t),    a(t) = v(t + 1) - v(t)
 
-The solver options are the MATLAB script's: no multiple of the identity added to the Hessian.
-As the script, the solver takes an affine step (``affine_step=True``).
+The problem is not convex.
+
+The paper times it against ``N``. As in its MATLAB script ``d_local.m``:
+
+- the beacons are at 5 corners of the cube ``[-2, 2]^3``, the box is ``[-1, 1]^3``, and ``weight =
+  1`` (the paper's ``lambda``);
+- each instance draws a trajectory centered at the origin, with a constant velocity ``1 / N`` in
+  each coordinate and accelerations of standard deviation ``0.1 / N``, and distances with noise of
+  standard deviation 0.1;
+- the solver starts from ``p = 0``;
+- it adds no multiple of the identity to the Hessian, and takes an affine step
+  (``affine_step=True``).
 
 Run from the repository root with (``N`` defaults to 100)::
 
@@ -45,7 +49,7 @@ BEACONS = 2 * np.array(
     dtype=float,
 )  # shape: (3, M), one beacon per column
 M = BEACONS.shape[1]
-LAMBDA = 1.0
+LAMBDA = 1.0  # the weight of the accelerations
 BOX = np.array([[-1.0, 1.0]] * 3)  # shape: (3, 2), columns p_min and p_max
 OPTIONS = tc.OptimizeOptions(
     affine_step=True,
@@ -85,13 +89,13 @@ def build(
         classname (str | None): name of the class (default ``localization_<N>``).
 
     Returns:
-        type: the solver class; parameters ``B`` (3 x M), ``tilde_d`` (N x M), ``lambda`` and
+        type: the solver class; parameters ``B`` (3 x M), ``tilde_d`` (N x M), ``weight`` and
         ``pbox`` (3 x 2); variable ``p`` (3 x N); outputs ``J`` and ``p``.
     """
     # parameters
     B = tc.variable("B", 3, M)
     tilde_d = tc.variable("tilde_d", N, M)
-    lambda_ = tc.variable("lambda")
+    weight = tc.variable("weight")
     pbox = tc.variable("pbox", 3, 2)
     # optimization variables
     p = tc.variable("p", 3, N)
@@ -102,7 +106,8 @@ def build(
     d = tc.sqrt(tc.tprod(pB, [-1, 1, 2], pB, [-1, 1, 2]))  # distances; shape: (N, M)
     v = p[:, 1:] - p[:, :-1]  # velocity
     a = v[:, 1:] - v[:, :-1]  # acceleration
-    J = tc.sum_squares(tilde_d - d) + lambda_ * tc.sum_squares(a)  # log-likelihood
+    # the errors of the distances, plus the penalty on the acceleration
+    J = tc.sum_squares(tilde_d - d) + weight * tc.sum_squares(a)
     # constraints
     constraints = [
         p >= tc.tile(pbox[:, 0:1], (1, N)),
@@ -112,7 +117,7 @@ def build(
         objective=J,
         variables=[p],
         constraints=constraints,
-        parameters=[B, tilde_d, lambda_, pbox],
+        parameters=[B, tilde_d, weight, pbox],
         outputs={"J": J, "p": p},
         options=options,
         backend=backend,
@@ -127,9 +132,7 @@ def set_fixed(solver: Any) -> None:
     Args:
         solver (Any): an instance of the solver class.
     """
-    solver.set_B(BEACONS)
-    solver.set_lambda(LAMBDA)
-    solver.set_pbox(BOX)
+    solver.set(B=BEACONS, weight=LAMBDA, pbox=BOX)
 
 
 def set_instance(solver: Any, rng: np.random.Generator, N: int) -> dict[str, np.ndarray]:
@@ -149,8 +152,7 @@ def set_instance(solver: Any, rng: np.random.Generator, N: int) -> dict[str, np.
     p = np.hstack([np.zeros((3, 1)), np.cumsum(v, axis=1)])  # shape: (3, N)
     p = p - p.mean(axis=1, keepdims=True)
     tilde_d = distances(p, BEACONS) + 0.1 * rng.standard_normal((N, M))  # shape: (N, M)
-    solver.set_tilde_d(tilde_d)
-    solver.set_p(np.zeros((3, N)))
+    solver.set(tilde_d=tilde_d, p=np.zeros((3, N)))
     return {"p": p, "tilde_d": tilde_d}
 
 

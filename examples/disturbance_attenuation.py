@@ -1,73 +1,90 @@
-"""The numerical examples of section VII of D. Mannini, J. P. Hespanha and J. B. Rawlings,
-"Disturbance Attenuation for Linear Systems: Optimal Solutions and Nonlinear Control", IEEE
-Transactions on Automatic Control, 2025 (DOI 10.1109/TAC.2025.3584708), solved with the min-max
-solver.
+"""Disturbance attenuation for linear systems, with the min-max solver.
 
-For the linear system ``x+ = A x + B u + w``, with the control ``u = K x + v`` (``K`` the
-H-infinity gain, fixed) and the cost::
+These are the numerical examples of section VII of D. Mannini, J. P. Hespanha and J. B. Rawlings,
+"Disturbance Attenuation for Linear Systems: Optimal Solutions and Nonlinear Control", IEEE
+Transactions on Automatic Control, 2025 (DOI 10.1109/TAC.2025.3584708), "the paper" below.
+
+**The problem.** A linear system has the control ``u``, which is the feedback with the H-infinity
+gain ``K`` (fixed) plus a correction ``v``, and the disturbance ``w``::
+
+    x(i+1) = A x(i) + B u(i) + w(i),    u(i) = K x(i) + v(i)
 
     V_N(x0; v, w) = sum_{i=0}^{N-1} (x(i)' Q x(i) + u(i)' R u(i)) / 2 + x(N)' Pf x(N) / 2
 
-the controller chooses ``v = (v(0), ..., v(N-1))`` first, the disturbance
-``w = (w(0), ..., w(N-1))`` then (problem (12) of the paper)::
+The controller chooses ``v = (v(0), ..., v(N-1))`` first, and the disturbance ``w = (w(0), ...,
+w(N-1))`` then, with a bounded energy (problem (12) of the paper)::
 
-    min_v max_w V_N(x0; v, w) / alpha   subject to |w|^2 = alpha
+    min_v max_w V_N(x0; v, w) / alpha    subject to  |w|^2 = alpha
 
-(the paper's Proposition 8: the bound ``|w|^2 <= alpha`` is active at the solution; the equality
-gives the same solutions in about a third of the Newton steps). The states ``x(1), ..., x(N)`` are
-the maximizer's variables, and the dynamics its equality constraints, which depend on ``v``.
+The paper has the bound ``|w|^2 <= alpha``, which is active at the solution (its Proposition 8);
+the equality gives the same solutions in about a third of the Newton steps. In the solver, the
+states ``x(1), ..., x(N)`` are variables of the maximizer, and the dynamics are its equality
+constraints, which depend on ``v``.
 
-The space of initial states has two regions (the paper's section VI):
+**The two regions of initial states** (the paper's section VI):
 
-- ``XNL``: the optimal ``v`` is a nonlinear function of ``x0``, and the min-max solution is a
-  saddle point. The min-max solver finds it: its controls match the paper's Algorithm 1 (and, for
-  ``N = 2``, a brute-force min-max over ``v`` with the maximum over the circle ``|w|^2 = alpha``)
-  to about 1e-6.
-- ``XL``, around 0: the optimal control is ``u = K x0`` (``v = 0``, the paper's Proposition 15),
-  but the min-max solution is a Stackelberg equilibrium that is not a stationary point (the
-  disturbance's best response is not unique), so no solver of the first-order conditions can find
-  it. The min-max solver converges there to a stationary point that is not a local min-max (lower
-  cost, a disturbance that is not a maximum), which ``check_inertia`` (on by default) reports as
-  ``WRONG_INERTIA`` (``pytenscalc.debugging.describe_second_order`` shows the disturbance's
-  direction of positive curvature), or does not converge. The inertia check tests local conditions
-  only, so the script also computes the global maximum against the solver's controls
-  (:func:`worst_disturbance`, a trust-region subproblem), tries several starts (:func:`solve`), and
-  where none gives a min-max solution (``XL``) applies the paper's result, ``v = 0``.
+- In ``XNL``, the optimal ``v`` is a nonlinear function of ``x0``, and the min-max solution is a
+  saddle point. The solver finds it: its controls match the paper's Algorithm 1 to about 1e-6 (and,
+  for ``N = 2``, a brute-force min-max over ``v`` with the maximum over the circle
+  ``|w|^2 = alpha``).
 
-The script computes ``K`` for scalar systems (the gain that minimizes the H-infinity norm from
-``w`` to ``z = [Q^(1/2) x; R^(1/2) u] / sqrt(2)``), and prints:
+- In ``XL``, around 0, the optimal control is ``u = K x0`` (``v = 0``, the paper's Proposition 15),
+  but the min-max solution is a Stackelberg equilibrium that is not a stationary point, because the
+  disturbance's best response is not unique. No solver of the first-order conditions can find it.
 
-- ``alpha``: the control at ``x0 = 4`` as a function of ``alpha`` for system (13) (``A = B = Q =
-  R = 1``, ``N = 2``, ``Pf = 2``; the paper's Fig. 4), with the region.
-- ``gap``: the duality gap between problem (12) and its dual ``max_w min_v`` (solved by the
-  min-max solver with the roles exchanged: its solutions are stationary in both regions) for
-  system (13) (Fig. 3), and the cost of ``u = K x0`` minus that of the optimal control (Fig. 6).
-  The paper's figures show twice these values (the gap at ``x0 = 0`` is about 1.15 in Fig. 3,
-  0.59 here), with the same shapes: likely costs without the factor 1/2.
-- ``gain``: the gain ``u / x0`` as a function of ``x0`` for ``A = 0.5``, ``Q = 0.2``, ``N = 1500``,
-  ``Pf = 0.4`` (Fig. 5; ``XL = {0}``).
-- ``closed-loop``: the receding-horizon closed loops of systems (13) and (14) (``A = 0.5``,
-  ``Q = 0.4``, ``N = 10``, ``Pf = 0.65``) from ``x0 = 5`` against ``u = K x`` (Figs. 8 and 9): the
-  disturbance is the worst one of problem (12) (the maximizer's ``w(0)``) outside ``XL`` and
-  random in ``[-1, 1]`` inside (the same draws for both loops), and the script prints the
-  decrease of the time-averaged stage cost. For system (13) it is transient, as in the paper
-  (21% at the first step, under 1% after 1000); for system (14) it starts as in the paper (30%)
-  but falls to about 1% after 1000 steps, where the paper finds a persistent 8%: the paper does
-  not say how its random draws and the controller's region were chosen.
+**What the script does in** ``XL``. There, the solver does not converge, or converges to a
+stationary point that is not a local min-max: its cost is lower, and its disturbance is not a
+maximum. The inertia check (``check_inertia``, on by default) reports such a point as
+``WRONG_INERTIA``, and ``pytenscalc.debugging.describe_second_order`` shows the disturbance's
+direction of positive curvature. That check tests local conditions only, so the script also
 
-The paper's text gives ``XL = {|x0| <= sqrt(3)}`` for system (13); with ``K = -1`` (the
-H-infinity gain), both the Algorithm 1 and the brute-force min-max give
-``|x0| <= 4 / sqrt(5) = 1.789``, as the paper's Fig. 3 shows. For system (14), they give
-``|x0| <= 0.8329`` (the paper: ``sqrt(0.69) = 0.8307``).
+- computes the global maximum against the solver's controls (:func:`worst_disturbance`, a
+  trust-region subproblem);
+- tries several starts (:func:`solve`);
+- where none gives a min-max solution, applies the paper's result, ``v = 0``.
+
+**What it prints.** The script computes ``K`` for scalar systems (the gain that minimizes the
+H-infinity norm from ``w`` to ``z = [Q^(1/2) x; R^(1/2) u] / sqrt(2)``). Its parts are:
+
+- ``alpha``: the control at ``x0 = 4`` as a function of ``alpha``, with the region (the paper's
+  Fig. 4), for system (13): ``A = B = Q = R = 1``, ``N = 2``, ``Pf = 2``.
+
+- ``gap``, for the same system: the duality gap between problem (12) and its dual ``max_w min_v``
+  (Fig. 3), and the cost of ``u = K x0`` minus that of the optimal control (Fig. 6). The min-max
+  solver solves the dual with the roles exchanged; its solutions are stationary in both regions.
+  The paper's figures show twice these values, with the same shapes (the gap at ``x0 = 0`` is about
+  1.15 in Fig. 3, 0.59 here): likely costs without the factor 1/2.
+
+- ``gain``: the gain ``u / x0`` as a function of ``x0`` (Fig. 5) for ``A = 0.5``, ``Q = 0.2``,
+  ``N = 1500``, ``Pf = 0.4``, where ``XL = {0}``.
+
+- ``closed-loop``: the receding-horizon closed loops of systems (13) and (14) (``A = 0.5``, ``Q =
+  0.4``, ``N = 10``, ``Pf = 0.65``) from ``x0 = 5``, against ``u = K x`` (Figs. 8 and 9). The
+  disturbance is the worst one of problem (12) (the maximizer's ``w(0)``) outside ``XL``, and
+  random in ``[-1, 1]`` inside, with the same draws for both loops. The script prints the decrease
+  of the time-averaged stage cost.
+
+**Differences from the paper.**
+
+- For system (13), the decrease is transient, as in the paper: 21% at the first step, under 1%
+  after 1000. For system (14), it starts as in the paper (30%) but falls to about 1% after 1000
+  steps, where the paper finds a persistent 8%: the paper does not say how its random draws and the
+  controller's region were chosen.
+
+- For system (13), the paper's text gives ``XL = {|x0| <= sqrt(3)}``. With ``K = -1`` (the
+  H-infinity gain), both Algorithm 1 and the brute-force min-max give ``|x0| <= 4 / sqrt(5) =
+  1.789``, as the paper's Fig. 3 shows. For system (14), they give ``|x0| <= 0.8329`` (the paper:
+  ``sqrt(0.69) = 0.8307``).
 
 Run from the repository root with::
 
     uv run python examples/disturbance_attenuation.py [alpha] [gap] [gain] [closed-loop]
         [--steps STEPS] [--backend BACKEND] [--plot [FOLDER]] [--show]
 
-(default: all, with closed loops of 2000 steps, the paper's 12000 with ``--steps 12000``, on the
-``c`` backend; about 10 minutes). With ``--plot``, it also saves the paper's Figs. 3 to 6, 8 and 9
-as PNG files (``examples/plotting.py``; matplotlib, from the dependency group ``examples``).
+By default it runs all the parts, with closed loops of 2000 steps (the paper's 12000 with ``--steps
+12000``), on the ``c`` backend, in about 10 minutes. With ``--plot``, it also saves the paper's
+Figs. 3 to 6, 8 and 9 as PNG files (``examples/plotting.py``; matplotlib, from the dependency group
+``examples``).
 """
 
 from __future__ import annotations

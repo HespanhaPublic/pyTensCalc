@@ -1,5 +1,7 @@
-"""Helpers shared by the examples of the TensCalc paper: repeated solves of random instances, as
-the paper's MATLAB scripts do, and the command-line arguments of each example.
+"""Helpers shared by the examples of the TensCalc paper.
+
+They repeat the solves of random instances, as the paper's MATLAB scripts do, and define the
+command-line arguments of each example.
 
 The paper is J. P. Hespanha, "TensCalc: A toolbox to generate fast code to solve nonlinear
 constrained minimizations and compute Nash equilibria", Mathematical Programming Computation
@@ -25,9 +27,9 @@ IGNORE_FIRST = 3  # solves left out of the statistics, as in the MATLAB scripts
 
 
 class Collector:
-    """Stands for a solver instance and collects the values given to its ``set_<name>`` methods,
-    by name: the parameters and start of an instance, for another solver or for
-    ``typical_instance`` of :func:`tc.equilibrium`.
+    """Stands for a solver instance and collects the values given to its method ``set``, by name:
+    the parameters and start of an instance, for another solver or for ``typical_instance`` of
+    :func:`tc.equilibrium`.
 
     Attributes:
         values (dict[str, np.ndarray]): the values set, by name.
@@ -38,10 +40,8 @@ class Collector:
     def __init__(self) -> None:
         self.values = {}
 
-    def __getattr__(self, name: str) -> Any:
-        if not name.startswith("set_"):
-            raise AttributeError(name)
-        return lambda value: self.values.__setitem__(name[4:], np.asarray(value, dtype=float))
+    def set(self, **values: Any) -> None:
+        self.values.update({name: np.asarray(value, dtype=float) for name, value in values.items()})
 
 
 @dataclass

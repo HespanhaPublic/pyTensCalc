@@ -35,6 +35,7 @@ from .optimize_solver import (
     replace_placeholders,
     solver_generator,
     start_code,
+    typical_inputs,
     unscale_duals,
     write_solver,
 )
@@ -78,6 +79,7 @@ def minmax(
     compiler: str | None = None,
     folder: str | Path | None = None,
     cache: bool | str | Path = True,
+    typical_instance: Mapping[str, Any] | None = None,
 ) -> None:
     """Generate a solver class for ``min_u max_d objective`` (``class2minmaxCS``), or load it from
     the cache when it was generated before.
@@ -88,7 +90,7 @@ def minmax(
     the placeholders ``minimizerlambda1_``, ``minimizernu1_``, ``maximizerlambda1_``,
     ``maximizernu1_``, ... (duals of the constraints, in order), ``minimizerLambda1_``,
     ``maximizerLambda1_``, ... (dual matrices of the matrix inequalities), ``mu_``, ``Hess_`` (Newton
-    matrix), ``HessD_`` (maximizer's block), ``d_HessU_``, ``d_HessD_`` (their LDL diagonals),
+    matrix), ``HessD_`` (maximizer's block), ``d_HessU_``, ``d_HessD_`` (their LDL diagonals, not with ``factorization="lu"``),
     ``Lf_z_``, ``Lf_zz_`` (gradient and Hessian of the Lagrangian), ``b_``, ``dx_``,
     ``addEye2HessianU_``, ``addEye2HessianD_`` and ``addEye2HessianEq_``.
 
@@ -114,6 +116,10 @@ def minmax(
         folder (str | Path | None): folder for the generated files, which are then neither looked
             up in the cache nor saved there; default an entry of the cache.
         cache (bool | str | Path): the cache folder, as in :func:`~pytenscalc.solvers.optimize`.
+        typical_instance (Mapping[str, Any] | None): on the backend ``"c"`` with
+            ``factorization="lu"``, the values of the parameters and of the variables (a start), by
+            name, of a typical instance, from which the order of the pivots is chosen, as in
+            :func:`~pytenscalc.solvers.equilibrium_solver.equilibrium`; ignored otherwise.
 
     Returns:
         type: the class (this function's body writes its code into ``folder``; its decorator
@@ -220,4 +226,7 @@ def minmax(
             + "."
         ),
     }
-    write_solver(code, backend, classname, Path(folder), "minmax", options, info, compiler)
+    typical = None
+    if typical_instance is not None and backend == "c" and options.factorization == "lu":
+        typical = typical_inputs(code, typical_instance, options)
+    write_solver(code, backend, classname, Path(folder), "minmax", options, info, compiler, typical)

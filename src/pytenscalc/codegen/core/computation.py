@@ -9,9 +9,9 @@ A :class:`Computation` object collects
 The *input variables* are the variables that are set or copied into; every variable the gets and
 copies use must be one. Each starts as NaN until its first set or copy.
 
-:meth:`Computation.graph` then builds a table of the unique nodes needed (de-duplicated by structural
-key; the table belongs to this object) and groups the nodes as
-``dependencyGroups.m`` does: nodes that depend on the same inputs and are needed by the same outputs
+:meth:`Computation.graph` then builds the *tensor graph* of the computation: the unique nodes needed,
+each one operation on whole tensors (de-duplicated by structural key), divided into *dependency
+groups* as ``dependencyGroups.m`` does: nodes that depend on the same inputs and are needed by the same outputs
 form a group, so that after a set or a copy only the groups that depend on it are recomputed, and a
 get only computes the groups it needs.
 """
@@ -76,7 +76,8 @@ class CopyDeclaration:
 
 @dataclass
 class Graph:
-    """Unique nodes of a computation, in topological order, with their dependency groups.
+    """The tensor graph of a computation: its unique nodes, in topological order, with their
+    dependency groups.
 
     Attributes:
         nodes (list[Expression]): unique nodes; operands come before the nodes that use them.
@@ -245,10 +246,10 @@ class Computation:
     # ------------------------------------------------------------------
 
     def graph(self) -> Graph:
-        """Build the table of unique nodes and the dependency groups.
+        """Build the tensor graph (the unique nodes) and its dependency groups.
 
         Returns:
-            Graph: the graph.
+            Graph: the tensor graph.
         """
         start = time.perf_counter()
         declared = [e for d in self.gets for e in d.expressions]

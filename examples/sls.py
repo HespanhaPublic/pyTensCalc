@@ -1,24 +1,30 @@
-"""Port of TensCalc's example ``examples/sls.m``: many ways to solve a least-squares problem.
+"""Four ways to solve a least-squares problem.
 
-Finds the vector ``x`` that minimizes ``J(x) = |A x - b|^2 / N``, with ``A`` of size ``N x n``:
+The variable is the vector ``x``, with ``n`` entries; the data are ``A``, of size ``N x n``, and
+``b``::
 
-1. unconstrained, with numpy's least squares (MATLAB's ``\\``);
-2. unconstrained, with a pytenscalc solver;
-3. unconstrained, with a slack variable: minimize ``v`` subject to ``v >= J(x)``;
-4. constrained to ``0 <= x <= 0.05``, with a pytenscalc solver, checked against SciPy's
-   ``lsq_linear`` (in place of MATLAB's ``quadprog``).
+    minimize  J(x) = |A x - b|^2 / N
 
-The data are the same as in MATLAB: ``RandomState(5489)`` is MATLAB's ``mt19937ar`` stream with
-seed 0, and MATLAB fills matrices column by column. As in the MATLAB example, each solver is called
-twice (the second call is faster) and uses the C backend (``cmex2optimizeCS``) compiled with
-``-O0``; the generated code goes to a temporary folder.
+The script solves it
+
+1. without constraints, with numpy's least squares;
+2. without constraints, with a pytenscalc solver;
+3. without constraints, with a slack variable: minimize ``v`` subject to ``v >= J(x)``;
+4. subject to ``0 <= x <= 0.05``, with a pytenscalc solver, checked against SciPy's ``lsq_linear``.
+
+Each solver is called twice (the second call is faster). They are generated in C, in a temporary
+folder, and compiled with ``-O0``.
+
+This is a port of TensCalc's ``examples/sls.m``, which uses MATLAB's ``mldivide`` and ``quadprog``
+in place of numpy and SciPy. The data are the same as MATLAB's: ``RandomState(5489)`` is MATLAB's
+``mt19937ar`` stream with seed 0, and the matrices are filled column by column.
 
 Run from the repository root with::
 
     uv run python examples/sls.py [--plot [FOLDER]] [--show]
 
-With ``--plot``, the script also saves the MATLAB example's figure: the entries of the unconstrained
-(with the slack variable) and the constrained solutions.
+With ``--plot``, the script also saves a figure with the entries of the unconstrained (with the
+slack variable) and the constrained solutions.
 """
 
 from __future__ import annotations
@@ -58,6 +64,48 @@ def matlab_rand(stream: np.random.RandomState, *shape: int) -> np.ndarray:
     return stream.random_sample(shape[::-1]).T
 
 
+def build_solver(N: int, n: int, folder: str, problem: str) -> type:
+    """Generate the solver of one of the three problems.
+
+    Args:
+        N (int): number of rows of ``A``.
+        n (int): number of columns of ``A``.
+        folder (str): folder of the generated code.
+        problem (str): ``"unconstrained"``, ``"slack"`` (minimize ``v`` subject to ``v >= J(x)``)
+            or ``"constrained"`` (to ``0 <= x <= 0.05``).
+
+    Returns:
+        type: the solver class; parameters ``A`` (N x n) and ``b`` (N); variables ``x`` (n) and,
+        with a slack variable, ``v``; outputs ``J`` and ``x``.
+    """
+    A = tc.variable("A", N, n)
+    b = tc.variable("b", N)
+    x = tc.variable("x", n)
+    v = tc.variable("v")
+    y = A @ x - b
+    J = tc.sum_squares(y) / N
+    # the objective, the variables, the constraints and the name of the class
+    objective, variables, constraints, classname = {
+        "unconstrained": (J, [x], [], "tmp_minslsu"),
+        "slack": (v, [x, v], [v >= J], "tmp_minslsus1"),
+        "constrained": (J, [x], [x >= 0, x <= 0.05], "tmp_minslsc2"),
+    }[problem]
+    start = time.perf_counter()
+    Solver = tc.optimize(
+        objective=objective,
+        variables=variables,
+        constraints=constraints,
+        parameters=[A, b],
+        outputs={"J": J, "x": x},
+        options=OPTIONS,
+        backend=BACKEND,
+        classname=classname,
+        folder=folder,
+    )
+    print(f"done generating the solver ({time.perf_counter() - start:.3f} sec)")
+    return Solver
+
+
 def plot_solutions(plots: plotting.Plots, xu_star: np.ndarray, xc_star: np.ndarray) -> None:
     """The MATLAB example's figure: the entries of both solutions.
 
@@ -87,44 +135,26 @@ def main() -> None:
     print(f"N = {N}, n = {n}")
     folder = tempfile.mkdtemp(prefix="pytenscalc_sls_")
 
-    # construction of the objective function
-    A = tc.variable("A", N, n)
-    b = tc.variable("b", N)
-    x = tc.variable("x", n)
-    y = A @ x - b
-    J = tc.sum_squares(y) / N
-
     stream = np.random.RandomState(5489)  # MATLAB's RandStream('mt19937ar','Seed',0)
-    this_A = matlab_rand(stream, N, n)  # shape: (N, n)
-    this_b = matlab_rand(stream, N)  # shape: (N,)
+    A = matlab_rand(stream, N, n)  # shape: (N, n)
+    b = matlab_rand(stream, N)  # shape: (N,)
     x0 = 0.02 * matlab_rand(stream, n)  # shape: (n,)
-    J0 = np.linalg.norm(this_A @ x0 - this_b) ** 2 / N
+    J0 = np.linalg.norm(A @ x0 - b) ** 2 / N
     print(f"Cost for initial value = {J0:g}\n")
 
     # unconstrained minimization with numpy (MATLAB's mldivide)
     print("Unconstrained minimization using numpy.linalg.lstsq (mldivide)")
     start = time.perf_counter()
-    xm, *_ = np.linalg.lstsq(this_A, this_b, rcond=None)
+    xm, *_ = np.linalg.lstsq(A, b, rcond=None)
     print(f"Elapsed time = {1000 * (time.perf_counter() - start):.3f}ms")
-    least_squares_cost = np.linalg.norm(this_A @ xm - this_b) ** 2 / N
+    least_squares_cost = np.linalg.norm(A @ xm - b) ** 2 / N
     print(f"\tcost = {least_squares_cost:g}")
 
     # unconstrained minimization
     print("\nUnconstrained minimization")
-    start = time.perf_counter()
-    Solver = tc.optimize(
-        objective=J,
-        variables=[x],
-        parameters=[A, b],
-        outputs={"J": J, "x": x},
-        options=OPTIONS,
-        backend=BACKEND,
-        classname="tmp_minslsu",
-        folder=folder,
-    )
-    print(f"done generating the solver ({time.perf_counter() - start:.3f} sec)")
+    Solver = build_solver(N, n, folder, "unconstrained")
     solver = Solver()
-    solver.set(A=this_A, b=this_b, x=x0)
+    solver.set(A=A, b=b, x=x0)
     results = [solver.solve(mu0=1.0, max_iter=30) for _ in range(2)]
     result = results[-1]
     outputs = solver.get_outputs()
@@ -135,23 +165,10 @@ def main() -> None:
 
     # unconstrained minimization with a slack variable
     print("\nUnconstrained minimization using a slack variable")
-    v = tc.variable("v")
     v0 = J0 + 1
-    start = time.perf_counter()
-    Solver = tc.optimize(
-        objective=v,
-        variables=[x, v],
-        constraints=[v >= J],
-        parameters=[A, b],
-        outputs={"J": J, "x": x},
-        options=OPTIONS,
-        backend=BACKEND,
-        classname="tmp_minslsus1",
-        folder=folder,
-    )
-    print(f"done generating the solver ({time.perf_counter() - start:.3f} sec)")
+    Solver = build_solver(N, n, folder, "slack")
     solver = Solver()
-    solver.set(A=this_A, b=this_b, x=x0, v=v0)
+    solver.set(A=A, b=b, x=x0, v=v0)
     results = [solver.solve(mu0=1.0, max_iter=30) for _ in range(2)]
     result = results[-1]
     outputs = solver.get_outputs()
@@ -162,21 +179,9 @@ def main() -> None:
 
     # constrained minimization: 0 <= x <= 0.05
     print("\nConstrained minimization without a slack variable")
-    start = time.perf_counter()
-    Solver = tc.optimize(
-        objective=J,
-        variables=[x],
-        constraints=[x >= 0, x <= 0.05],
-        parameters=[A, b],
-        outputs={"J": J, "x": x},
-        options=OPTIONS,
-        backend=BACKEND,
-        classname="tmp_minslsc2",
-        folder=folder,
-    )
-    print(f"done generating the solver ({time.perf_counter() - start:.3f} sec)")
+    Solver = build_solver(N, n, folder, "constrained")
     solver = Solver()
-    solver.set(A=this_A, b=this_b, x=x0)
+    solver.set(A=A, b=b, x=x0)
     results = [solver.solve(mu0=1.0, max_iter=30) for _ in range(2)]
     result = results[-1]
     outputs = solver.get_outputs()
@@ -187,8 +192,8 @@ def main() -> None:
     # constrained minimization with SciPy (in place of MATLAB's quadprog)
     print("\nConstrained minimization using scipy.optimize.lsq_linear (quadprog)")
     start = time.perf_counter()
-    reference = scipy.optimize.lsq_linear(this_A, this_b, bounds=(0, 0.05), tol=1e-12)
-    reference_cost = np.linalg.norm(this_A @ reference.x - this_b) ** 2 / N
+    reference = scipy.optimize.lsq_linear(A, b, bounds=(0, 0.05), tol=1e-12)
+    reference_cost = np.linalg.norm(A @ reference.x - b) ** 2 / N
     print(
         f"Elapsed time = {1000 * (time.perf_counter() - start):5.2f}ms "
         f"(status={reference.status}, f-val = {reference_cost:.6f})"

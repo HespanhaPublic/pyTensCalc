@@ -147,7 +147,7 @@ def _sparse_constant(value: Any) -> Expression:
     matrix.sum_duplicates()
     matrix.eliminate_zeros()
     matrix.sort_indices()
-    shape = matrix.shape
+    shape = value.shape  # (rows, columns)
     if matrix.nnz == 0:
         return zeros(shape)
     if matrix.nnz == shape[0] * shape[1] and np.all(matrix.data == 1):

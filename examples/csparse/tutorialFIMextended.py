@@ -1,18 +1,28 @@
-"""Port of TensCalc's examples/csparse/tutorialFIMextended.m: Fisher information, fixed time.
+"""The Fisher information matrix of 100,000 camera images taken at the same time.
 
-A point moves with constant velocity, ``q = theta[0:3] + theta[3:6] t``, and a camera with matrix
-``M`` at position ``p`` sees it at ``mu = M[0:2] (p - q) / (M[2] (p - q))``, with an error of
-covariance ``S``. The Fisher information matrix of ``theta`` for one image is
-``FIM = g' S^{-1} g``, with ``g`` the gradient of ``mu`` with respect to ``theta``. The script sums
-it over 100,000 images taken at one random time from random positions (tutorialFIM draws a new
-time for each image), and prints the methods of the generated class, as TensCalc's ``help``. The
-computation is generated in C (TensCalc's ``cmex2compute``), in a temporary folder.
+A point moves with constant velocity, and a camera with matrix ``M``, at the position ``p``, sees
+it at ``mu``, with an error of covariance ``S``::
 
-The data are drawn as MATLAB's ``rand`` after ``RandStream('mt19937ar', 'Seed', 0)``: numpy's
-``RandomState(5489)`` is the same Mersenne twister, and MATLAB fills arrays column by column, so the
-numbers match TensCalc's run.
+    q  = theta[0:3] + theta[3:6] t
+    mu = M[0:2] (p - q) / (M[2] (p - q))
 
-Run from the repository root with ``uv run python examples/csparse/tutorialFIMextended.py``.
+The Fisher information matrix of ``theta`` for one image tells how much the image says about the
+motion::
+
+    FIM = g' S^{-1} g,    g the gradient of mu with respect to theta
+
+The script sums it over 100,000 images taken at one random time from random positions
+(``tutorialFIM.py`` draws a new time for each image), so what depends only on the time is computed
+once. It also prints the methods of the generated class. The computation is generated in C, in a
+temporary folder.
+
+This is a port of TensCalc's ``examples/csparse/tutorialFIMextended.m``. The data are the same as
+MATLAB's ``rand`` after ``RandStream('mt19937ar', 'Seed', 0)``: numpy's ``RandomState(5489)`` is
+the same Mersenne twister, and MATLAB fills arrays column by column.
+
+Run from the repository root with::
+
+    uv run python examples/csparse/tutorialFIMextended.py
 """
 
 import tempfile

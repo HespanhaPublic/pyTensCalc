@@ -1,5 +1,6 @@
 """Block instructions: the computation of each node as loop nests over its blocks (the
-patterned sparsification of ``c-blocks``, described in the developer notes).
+patterned sparsification of ``c-blocks``, described in the developer notes). They are the nodes of the
+*block graph*, with one node per loop nest instead of one per number.
 
 Each node's structural nonzeros are the disjoint blocks of :mod:`~pytenscalc.codegen.core.blocks`.
 A block's entries are stored contiguously, in box order (the first coordinate the fastest), in a
@@ -773,6 +774,14 @@ class _Builder:
             else:
                 contributions = self.elementwise(operands, "div", output=0)
             return self.assemble(node, blocks, contributions, "assign")
+        if kind == "where":
+            if not operands[0]:  # a condition that is always 0
+                contributions = self.unary(operands[1], lambda f: f)
+                return self.assemble(node, blocks, contributions, "view")
+            contributions = self.elementwise(operands, "where", output=1)
+            for contribution in contributions:
+                contribution.parameters = node.parameters
+            return self.assemble(node, blocks, contributions, "assign")
         if kind == "componentwise":
             name, parameters = node.parameters
             with np.errstate(all="ignore"):
@@ -1301,7 +1310,7 @@ def _is_symmetric(
       coordinate that moves both subscripts by the same step from the diagonal);
     - ``ctranspose``, the aliases, ``componentwise``, ``subsref`` with the same subscripts on both
       axes, of a symmetric matrix; ``rdivide``, ``min2``, ``max2`` of symmetric matrices or
-      scalars;
+      scalars; ``where`` of a symmetric matrix;
     - ``plus`` of symmetric matrices and of pairs ``X`` and ``X'`` with the same sign;
     - ``tprod`` that is its own transpose: a permutation of equal operands, with the output
       labels 1 and 2 swapped and the summed labels renamed, gives the same product, a
@@ -1341,6 +1350,8 @@ def _is_symmetric(
         return symmetric[operands[0]]
     if kind in ("rdivide", "min2", "max2"):
         return all(mark(i) for i in operands)
+    if kind == "where":
+        return symmetric[operands[1]]
     if kind == "subsref":
         rows, columns = node.parameters
         return symmetric[operands[0]] and rows == columns
@@ -1964,6 +1975,8 @@ def _value(type_: str, parameters: Any, x: list[int], table: InstructionTable) -
         return _sum_terms(parameters, x, table)
     if type_ == "div":
         return table.add("div", None, x)
+    if type_ == "where":
+        return table.add("where", parameters, x)
     if type_ == "componentwise":
         return table.add("componentwise", parameters, x)
     if type_ in ("min", "max"):

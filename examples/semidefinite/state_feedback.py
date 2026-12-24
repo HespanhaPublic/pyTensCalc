@@ -1,17 +1,30 @@
-"""A stabilizing state feedback ``u = K x`` for ``dx/dt = A x + B u`` by a linear matrix
-inequality: with ``Q = inv(P)`` and ``Y = K Q``, ``A + B K`` is stable when::
+"""A state feedback that stabilizes a linear system, by a linear matrix inequality.
 
-    A Q + Q A' + B Y + Y' B' negative definite,   Q positive definite
+For the system ``dx/dt = A x + B u``, the feedback ``u = K x`` is stabilizing when ``A + B K`` is
+stable. In the variables ``Q`` (the inverse of a Lyapunov matrix) and ``Y = K Q``, the condition is
+linear::
 
-This example finds the most negative ``t`` with ``A Q + Q A' + B Y + Y' B' <= t I`` and
-``I <= Q <= 100 I`` (the bounds on ``Q`` keep ``t`` finite), with ``rho |Y|^2`` in the cost to keep
-the gain moderate; ``Q`` is a symmetric matrix built from its free entries (``tc.symmetric``). The
-check is independent of the solver: ``A + B K`` is stable, with ``K = Y inv(Q)``, and the
-inequality holds at the solution.
+    A Q + Q A' + B Y + Y' B' negative definite,    Q positive definite
+
+Many pairs satisfy it. This example looks for one that makes the first matrix as negative as
+possible, with a moderate gain::
+
+    min_{t, Q, Y}  t + rho |Y|^2
+    subject to     A Q + Q A' + B Y + Y' B' <= t I,    I <= Q <= 100 I
+
+where the bounds on ``Q`` keep ``t`` finite. The matrix ``Q`` is symmetric and built from its free
+entries (``tc.symmetric``).
+
+The script draws a random unstable system and checks, independently of the solver, that ``A + B K``
+is stable, with ``K = Y inv(Q)``, and that the inequality holds.
 
 Run from the repository root with (``n`` states, default 6, with 2 inputs)::
 
     uv run python examples/semidefinite/state_feedback.py [n] [--backend c] [--seed 0]
+
+Reference: S. Boyd, L. El Ghaoui, E. Feron and V. Balakrishnan, "Linear Matrix Inequalities in
+System and Control Theory", SIAM, 1994 (DOI 10.1137/1.9781611970777), Section 7.2.1 (the change of
+variables ``Y = K Q``).
 """
 
 from __future__ import annotations
@@ -32,17 +45,15 @@ Q_MAX = 100.0  # Q <= Q_MAX I
 RHO = 1e-4  # weight of |Y|^2
 
 
-def example(n: int = 6, backend: str = "c", seed: int = 0) -> dict[str, Any]:
-    """Solve for a random unstable system with ``n`` states and check the feedback.
+def build_solver(n: int, backend: str) -> type:
+    """Generate the solver.
 
     Args:
         n (int): the number of states.
         backend (str): the code generator.
-        seed (int): the seed of the random system.
 
     Returns:
-        dict[str, Any]: the summary: Newton steps, solve time, the bound ``t`` and the largest
-        real part of the eigenvalues of ``A`` and ``A + B K``.
+        type: the solver class.
     """
     A = tc.variable("A", n, n)
     B = tc.variable("B", n, INPUTS)
@@ -51,7 +62,7 @@ def example(n: int = 6, backend: str = "c", seed: int = 0) -> dict[str, Any]:
     t = tc.variable("t")
     eye = tc.eye(n, n)
     lyapunov = A @ Q + Q @ A.T + B @ Y + Y.T @ B.T
-    Solver = tc.optimize(
+    return tc.optimize(
         objective=t + RHO * tc.sum_squares(Y),
         variables=[q, Y, t],
         constraints=[
@@ -65,24 +76,39 @@ def example(n: int = 6, backend: str = "c", seed: int = 0) -> dict[str, Any]:
         backend=backend,
         classname=f"sdp_state_feedback_{n}",
     )
+
+
+def example(n: int = 6, backend: str = "c", seed: int = 0) -> dict[str, Any]:
+    """Solve for a random unstable system with ``n`` states and check the feedback.
+
+    Args:
+        n (int): the number of states.
+        backend (str): the code generator.
+        seed (int): the seed of the random system.
+
+    Returns:
+        dict[str, Any]: the summary: Newton steps, solve time, the bound ``t`` and the largest
+        real part of the eigenvalues of ``A`` and ``A + B K``.
+    """
     rng = np.random.default_rng(seed)
-    A0 = rng.standard_normal((n, n)) + 0.5 * np.eye(n)  # shape: (n, n), unstable
-    B0 = rng.standard_normal((n, INPUTS))  # shape: (n, INPUTS)
+    A = rng.standard_normal((n, n)) + 0.5 * np.eye(n)  # shape: (n, n), unstable
+    B = rng.standard_normal((n, INPUTS))  # shape: (n, INPUTS)
     # a strictly feasible start: Q = 2 I, Y = 0, t above the largest eigenvalue
     Q0 = 2 * np.eye(n)
-    t0 = np.linalg.eigvalsh(A0 @ Q0 + Q0 @ A0.T)[-1] + 1
+    t0 = np.linalg.eigvalsh(A @ Q0 + Q0 @ A.T)[-1] + 1
+    Solver = build_solver(n, backend)
     solver = Solver()
-    solver.set(A=A0, B=B0, Q=Q0, Y=np.zeros((INPUTS, n)), t=t0)
+    solver.set(A=A, B=B, Q=Q0, Y=np.zeros((INPUTS, n)), t=t0)
     result, outputs, elapsed = solve(solver)
-    Q1, Y1 = outputs["Q"], outputs["Y"]
-    K = Y1 @ np.linalg.inv(Q1)  # shape: (INPUTS, n)
-    lmi = A0 @ Q1 + Q1 @ A0.T + B0 @ Y1 + Y1.T @ B0.T
+    Q, Y = outputs["Q"], outputs["Y"]
+    K = Y @ np.linalg.inv(Q)  # shape: (INPUTS, n)
+    lmi = A @ Q + Q @ A.T + B @ Y + Y.T @ B.T
     return {
         "Newton steps": result.iterations,
         "solve time (ms)": 1e3 * elapsed,
         "t": float(outputs["t"]),
-        "largest real part, open loop": float(max(np.linalg.eigvals(A0).real)),
-        "largest real part, closed loop": float(max(np.linalg.eigvals(A0 + B0 @ K).real)),
+        "largest real part, open loop": float(max(np.linalg.eigvals(A).real)),
+        "largest real part, closed loop": float(max(np.linalg.eigvals(A + B @ K).real)),
         "largest eigenvalue of the inequality minus t": float(
             np.linalg.eigvalsh((lmi + lmi.T) / 2)[-1] - outputs["t"]
         ),

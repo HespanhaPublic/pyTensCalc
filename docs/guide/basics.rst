@@ -69,17 +69,18 @@ of the package, which is usually imported as ``tc``:
 The operators and functions available are described in :doc:`operations`.
 
 An expression is immutable: an operation never changes its operands, it builds a new expression
-that refers to them. Printing an expression shows its graph, with the shape of each node in
-brackets:
+that refers to them. Printing an expression shows its *expression graph*,
+the operations that it is built from, with the shape of each node in brackets:
 
 .. code-block:: python
 
    print(x)  # x[3]
    print(x * x + 1)  # (tprod[3](x[3],[1],x[3],[1])+ones([3]))
 
-The node ``tprod`` is the tensor product that pyTensCalc uses for all products (see
-:ref:`operations-tprod`; here it is the entry-by-entry product), and the constant 1
-was expanded to a vector of ones of the shape of ``x``. Constants with up to 4 entries are printed
+The product ``x * x`` is printed as ``tprod``, the tensor product that pyTensCalc uses for all
+products. The list after each operand says how its dimensions enter the result: here both have
+``[1]``, so entries at the same position are multiplied (:ref:`operations-tprod` has the rules). The
+constant 1 was expanded to a vector of ones of the shape of ``x``. Constants with up to 4 entries are printed
 with their values, larger ones only with their shape (``constant[3,4]``). Printing shows the graph
 up to a depth of 3; the function :func:`~pytenscalc.symbolic.display.to_string` takes another depth.
 
@@ -95,8 +96,9 @@ name:
 Given a list of expressions, it returns a list of values. This is meant for checking results; the
 code that pyTensCalc generates (see :doc:`computation`) is much faster for repeated evaluations.
 
-There is nothing to clear before defining a new computation. Expressions are compared by their
-structure, with the method :meth:`~pytenscalc.symbolic.node.Expression.same_as`. Since the operator
+To know whether two expressions are the same formula, use the method
+:meth:`~pytenscalc.symbolic.node.Expression.same_as`, which compares their structure, operation by
+operation. Since the operator
 ``==`` builds an equality constraint for optimization problems, it cannot compare expressions, and
 an expression used as a truth value (as in ``if x == y:``) raises an error:
 
@@ -146,7 +148,7 @@ The following functions create constant tensors directly (the TensCalc names ``t
    print(tc.eye(2, 3, 2, 3).shape)  # (2, 3, 2, 3)
 
 As in numpy, ``tc.zeros(3)`` and ``tc.ones(3)`` are vectors, not 3-by-3 matrices as in MATLAB.
-Unlike TensCalc's ``Teye``, which rejects a single argument, ``tc.eye(n)`` is the identity matrix.
+
 
 .. _basics-variables:
 
@@ -181,8 +183,7 @@ such as the weight of a cost, can be declared so, with
 ``tc.variable("weight", nonneg=True)``: it helps prove that an optimization is :term:`convex`
 (:doc:`optimization`, "Convex problems").
 
-Unlike TensCalc's ``Tvariable a [3,4]``, the function does not create a Python variable in the
-caller's namespace; its result must be assigned.
+
 
 Using numpy arrays in expressions
 ---------------------------------
@@ -199,8 +200,7 @@ constant tensors with the shape that numpy gives them:
    print(B @ tc.variable("u", 2))
    # tprod[2](constant([[1.0, 2.0], [3.0, 4.0]]),[1, -1],u[2],[-1])
 
-Since numpy shapes are kept as they are, the conversion rules of TensCalc (a MATLAB 1-by-1 matrix
-becomes a scalar, an :math:`n`-by-1 matrix an :math:`n`-vector) do not apply: an array of shape
+The shapes of numpy arrays are kept as they are: an array of shape
 ``(3, 1)`` is a 3-by-1 matrix, and ``np.ones(3)`` is a 3-vector.
 
 The functions :func:`~pytenscalc.symbolic.constructors.as_expression` and

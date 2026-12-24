@@ -1,35 +1,45 @@
-"""Port of TensCalc's example ``examples/mpcmhe/mpc_quadcopter.m``: MPC state feedback that takes a
-quadcopter to a desired position.
+"""MPC state feedback that takes a quadcopter to a desired position.
 
-The quadcopter's center of mass, in North-East-Down coordinates (``z < 0`` is above the ground)::
+The quadcopter's center of mass moves, in North-East-Down coordinates (``z < 0`` is above the
+ground), as::
 
-    ddot p = -b_drag dot p + g + u,  u = R_ib [0; 0; 1] m_thrust
+    ddot p = -b_drag dot p + g + u,    u = R_ib [0; 0; 1] m_thrust
 
 where ``p`` is the position, ``b_drag`` a drag coefficient, ``g`` the gravity vector and ``u`` the
-thrust in the inertial frame: a low-level controller sets the thrust's magnitude ``m_thrust =
-|u|`` and the orientation ``R_ib``, recovered from ``u`` (its third column along ``u``, its second
-horizontal). At each step the MPC minimizes, over a horizon of ``T`` samples,
-``J = int |p - p_desired|^2 dt + lambda_v int |v - v_desired|^2 dt + lambda_thrust int m_thrust
-dt`` (trapezoidal rule), where the velocity ``v`` and the acceleration of the dynamics are the
-derivatives of the piecewise-quadratic interpolation of ``p`` (``tsDerivative`` and
-``tsDerivative2``), subject to ``min_thrust <= m_thrust <= max_thrust`` (the upper bound through a
-slack variable ``positive2``) and to a minimum altitude. The thrust magnitude ``sqrt(sum(u^2))``
-makes the problem nonlinear.
+thrust in the inertial frame. A low-level controller sets the thrust's magnitude ``m_thrust = |u|``
+and the orientation ``R_ib``, recovered from ``u``: its third column is along ``u``, its second is
+horizontal.
 
-As in the MATLAB example, the solver is generated in C (``cmex2optimizeCS``) and, at each step,
-started from a cubic through the initial position, its continuation at the initial velocity, and a
-tenth of the way to the desired position; the applied control drives the continuous-time model for
-one sampling time (``scipy.integrate.solve_ivp`` with ``RK23``, MATLAB's ``ode23``). The script
-prints a summary; with ``--plot``, it also saves the MATLAB example's figures (the last MPC
-solution, the closed loop, the solver's statistics) and the closed loop in space as PNG files, in ``plots/mpc_quadcopter`` or
-the folder given, and shows them with ``--show`` as well (matplotlib, the dependency group
-``examples``). When the reference file written by ``benchmarks/mpc_quadcopter_tenscalc.m`` is
-given, the results are compared with TensCalc's.
+At each step, the MPC minimizes, over a horizon of ``T`` samples::
+
+    J = int |p - p_desired|^2 dt + lambda_v int |v - v_desired|^2 dt
+        + lambda_thrust int m_thrust dt
+
+subject to a minimum altitude and to ``min_thrust <= m_thrust <= max_thrust`` (the upper bound
+through a slack variable ``positive2``). The magnitude ``sqrt(sum(u^2))`` makes the problem
+nonlinear.
+
+The variables are the positions and the thrusts. The velocity ``v`` and the acceleration are the
+derivatives of the piecewise-quadratic interpolation of ``p`` (``timeseries.derivative`` and
+``derivative2``), and the integrals use the trapezoidal rule.
+
+The solver is generated in C. Every solve starts from a cubic through the initial position, its
+continuation at the initial velocity, and a tenth of the way to the desired position. The thrust
+applied drives the continuous-time model for one sampling time (``scipy.integrate.solve_ivp``). The
+script prints a summary.
+
+With ``--plot``, it also saves figures (the last MPC solution, the closed loop, in time and in
+space, and the solver's statistics) as PNG files, in ``plots/mpc_quadcopter`` or the folder given,
+and shows them with ``--show`` as well (matplotlib, the dependency group ``examples``).
+
+This is a port of TensCalc's ``examples/mpcmhe/mpc_quadcopter.m``, which integrates the model with
+``ode23`` (``RK23`` here). When the reference file written by
+``benchmarks/mpc_quadcopter_tenscalc.m`` is given, the results are compared with TensCalc's.
 
 Run from the repository root with::
 
-    uv run python examples/mpc_quadcopter.py [mpc_quadcopter_tenscalc.mat] [--plot [FOLDER]] \
-        [--show]
+    uv run python examples/mpc_quadcopter.py [mpc_quadcopter_tenscalc.mat]
+        [--plot [FOLDER]] [--show]
 """
 
 from __future__ import annotations
@@ -175,11 +185,11 @@ def build_solver(
     )
 
 
-def set_data(solver: object) -> None:
+def set_data(solver: Any) -> None:
     """Set the parameters that do not change along the closed loop.
 
     Args:
-        solver (object): the solver.
+        solver (Any): the solver.
     """
     solver.set(
         Ts=SAMPLING_TIME,
@@ -194,7 +204,7 @@ def set_data(solver: object) -> None:
     )
 
 
-def initial_values(
+def cold_start(
     pinit: np.ndarray, vinit: np.ndarray, horizon: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """The starting point of a solve, as in the MATLAB example: the positions on the cubic through
@@ -218,8 +228,8 @@ def initial_values(
     # four points: MATLAB's not-a-knot spline is the cubic through them
     spline = scipy.interpolate.CubicSpline(knots, values, axis=1, bc_type="not-a-knot")
     p = spline(t)  # shape: (3, horizon)
-    v = ts.derivative(p, Ts)  # shape: (3, horizon)
-    a = ts.derivative2(p, Ts)  # shape: (3, horizon)
+    v = np.asarray(ts.derivative(p, Ts))  # shape: (3, horizon)
+    a = np.asarray(ts.derivative2(p, Ts))  # shape: (3, horizon)
     u = a + DRAG * v - GRAVITY[:, None]  # ddot p = -b_drag dot p + g + u
     return p, u, np.ones(horizon)
 
@@ -266,16 +276,16 @@ def main(reference: Path | None, plots: plotting.Plots | None = None) -> None:
         vinit = V_INIT.copy()
         names = ("pinit", "vinit", "u", "m_thrust", "R_ib3", "J", "Jp2", "Jv2")
         history = {name: [] for name in (*names, "reason", "iterations", "time")}
-        first = None
-        last: dict[str, np.ndarray] = {}
+        first: dict[str, np.ndarray] = {}  # the outputs of the first solve
+        latest: dict[str, np.ndarray] = {}
         for step in range(N_STEPS):
-            p_start, u_start, positive2_start = initial_values(pinit, vinit, T)
+            p_start, u_start, positive2_start = cold_start(pinit, vinit, T)
             solver.set(pinit=pinit, vinit=vinit, p=p_start, u=u_start, positive2=positive2_start)
             result = solver.solve(mu0=MU0, max_iter=MAX_ITER)
             outputs = solver.get_outputs()
-            if first is None:
+            if not first:
                 first = outputs
-            last = outputs
+            latest = outputs
             history["pinit"].append(pinit)
             history["vinit"].append(vinit)
             history["u"].append(outputs["u"][:, 0])
@@ -308,7 +318,7 @@ def main(reference: Path | None, plots: plotting.Plots | None = None) -> None:
     if reference is not None:
         compare(reference, first, history)
     if plots is not None and plots.enabled:
-        plot_results(plots, last, history)
+        plot(plots, latest, history)
         plots.finish()
 
 
@@ -413,19 +423,19 @@ def plot_trajectory_3d(plots: plotting.Plots, title: str, trajectory: dict[str, 
     return figure
 
 
-def plot_results(
-    plots: plotting.Plots, last: dict[str, np.ndarray], history: dict[str, list]
-) -> None:
+def plot(plots: plotting.Plots, latest: dict[str, np.ndarray], history: dict[str, list]) -> None:
     """The MATLAB example's figures: the last MPC solution, the closed loop (``Actual control``)
     and the solver's statistics; and the closed loop in space.
 
     Args:
         plots (plotting.Plots): where the figures go.
-        last (dict[str, np.ndarray]): the outputs of the last solve.
+        latest (dict[str, np.ndarray]): the outputs of the last solve.
         history (dict[str, list]): the closed loop's history.
     """
-    horizon = last["p"].shape[1]
-    figure = plot_trajectory(plots, "Latest MPC solution", SAMPLING_TIME * np.arange(horizon), last)
+    horizon = latest["p"].shape[1]
+    figure = plot_trajectory(
+        plots, "Latest MPC solution", SAMPLING_TIME * np.arange(horizon), latest
+    )
     plots.save(figure, "latest_mpc_solution")
 
     t = SAMPLING_TIME * np.arange(len(history["J"]))  # shape: (steps,)
@@ -441,33 +451,8 @@ def plot_results(
     figure = plot_trajectory_3d(plots, "Closed loop in space", closed_loop)
     plots.save(figure, "closed_loop_3d")
 
-    figure, axes = plots.subplots(2, 1, sharex=True, figsize=(7, 6))
-    figure.suptitle("Solver statistics")
-    for name in ("J", "Jp2", "Jv2"):
-        axes[0].plot(t, history[name], ".-", label=name)
-    axes[0].legend(loc="best")
-    axes[0].grid(True)
-    plot_solver_effort(axes[1], t, history["iterations"], history["time"])
-    plots.save(figure, "solver_statistics")
-
-
-def plot_solver_effort(axis: Any, t: np.ndarray, iterations: list, times: list) -> None:
-    """The Newton steps (left axis) and the solve times (right axis) of each solve.
-
-    Args:
-        axis (Any): the matplotlib axes.
-        t (np.ndarray): the times of the solves, shape (steps,).
-        iterations (list): the Newton steps of each solve.
-        times (list): the solve times in seconds.
-    """
-    left = axis.plot(t, iterations, ".-", color="C0")
-    axis.set_ylabel("# solver iter", color="C0")
-    axis.grid(True)
-    right_axis = axis.twinx()
-    right = right_axis.plot(t, 1e3 * np.array(times, dtype=float), ".-", color="C1")
-    right_axis.set_ylabel("solver time [ms]", color="C1")
-    axis.set_xlabel("t [s]")
-    axis.legend(left + right, ["Newton steps", "solve time"], loc="best")
+    costs = {name: history[name] for name in ("J", "Jp2", "Jv2")}
+    plots.solver_statistics(t, costs, history["iterations"], history["time"])
 
 
 def compare(reference: Path, first: dict[str, np.ndarray], history: dict[str, list]) -> None:
@@ -513,7 +498,7 @@ def compare(reference: Path, first: dict[str, np.ndarray], history: dict[str, li
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     parser.add_argument(
         "reference",
         nargs="?",

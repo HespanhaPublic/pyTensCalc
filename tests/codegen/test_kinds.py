@@ -57,6 +57,9 @@ EXAMPLES: dict[str, Expression] = {
     "componentwise": tc.exp(x),
     "min2": tc.minimum(x, s),
     "max2": tc.maximum(S, S.T),
+    "where": tc.where(tc.sum(x * x) >= 0, S @ x, x)
+    + tc.where(s - s, tc.log(-x * x), x)
+    + tc.where(s * s, tc.diag(x * x), tc.diag(x)) @ y[:3],
     "subsref": A[1:3, ::2],
     "reshape": A.reshape(2, 6),
     "vec2tensor": tc.vec2tensor(x, (2, 2), [[0, 0], [1, 1], [0, 1]]),

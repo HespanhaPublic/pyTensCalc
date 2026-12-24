@@ -26,6 +26,8 @@ POSITIVE = random_values(VARIABLES, seed=4, positive=True)
         lambda: tc.sum_squares(A @ x - y),
         lambda: x * x,
         lambda: s * x,
+        lambda: tc.where(1.0, x * x, s * x) + tc.where(tc.constant(0.0), x, s * x),
+        lambda: tc.where(s >= 100, x, s * x * x),
         lambda: x @ S @ x,
         lambda: tc.sum_squares(x, S),
         lambda: (A @ x) * y,

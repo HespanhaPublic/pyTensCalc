@@ -42,16 +42,25 @@ after the affine step adds ``tr(M Lambda)`` at the new point, and Mehrotra's cor
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from typing import Any
 
 from ..codegen.core.computation import Computation
-from ..symbolic.arithmetic import largest_step, maximum, minimum, norminf, tensor_min, tensor_sum
+from ..symbolic.arithmetic import (
+    largest_step,
+    maximum,
+    minimum,
+    norminf,
+    tensor_min,
+    tensor_sum,
+    where,
+)
 from ..symbolic.componentwise import abs as tc_abs
-from ..symbolic.componentwise import double, heaviside, single
+from ..symbolic.componentwise import double, heaviside, log, single
 from ..symbolic.constructors import constant, eye, ones, variable, zeros
 from ..symbolic.gradient import gradient
-from ..symbolic.linalg import ldl, ldl_d, ldl_l, solve
+from ..symbolic.linalg import ldl, ldl_d, ldl_l, lu, solve
 from ..symbolic.node import Expression
 from ..symbolic.shaping import concatenate, diag, repmat, reshape
 from ..symbolic.substitute import substitute
@@ -62,6 +71,7 @@ from .options import TINY, OptimizeOptions
 # (wrong_inertia)
 INERTIA_TOLERANCE = 1e-9
 LARGEST_PIVOT = 1e30  # check_inertia takes larger pivots, or NaN, as a factorization that failed
+DUAL_SAFEGUARD = 1e10  # the duals stay within this factor of mu / F (line_search="filter")
 NO_STEP_LIMIT = 1e10  # largest step along the direction when no scalar inequality limits it
 
 
@@ -219,6 +229,11 @@ def direction_error(
     return error / maximum(size, TINY[options.precision])
 
 
+VANISHING_ROW = 1e-8
+"""The sum of the squares of an equality's gradient below which the equality's multiple is not scaled
+by it (:func:`equalities_block`)."""
+
+
 def equalities_block(
     add_eye_eq: Expression, jacobian: Expression, options: OptimizeOptions
 ) -> Expression:
@@ -233,14 +248,16 @@ def equalities_block(
 
     Returns:
         Expression: ``-add_eye_eq * I``, or, with ``regularization="inertia_refinement"``, the
-        diagonal matrix of ``-add_eye_eq`` times the sum of the squares of each row of ``jacobian``; shape
-        (nG, nG).
+        diagonal matrix of ``-add_eye_eq`` times the sum of the squares of each row of ``jacobian``,
+        or times 1 for a row of nearly zero (``VANISHING_ROW``), which would make the Newton matrix
+        singular: the gradient of ``x[0]**2 + x[1]**2 - 1`` at 0; shape (nG, nG).
     """
     rows = jacobian.shape[0]
     if not options.inertia_refinement:
         return -add_eye_eq * eye(rows, rows)
     row_sizes = tprod(jacobian * jacobian, (1, -1))  # shape: (nG,)
-    return diag(-add_eye_eq * maximum(row_sizes, TINY[options.precision]))
+    row_sizes = row_sizes + heaviside(VANISHING_ROW - row_sizes)
+    return diag(-add_eye_eq * row_sizes)
 
 
 def pivot_counts(diagonal: Expression, strict: bool) -> list[Expression]:
@@ -270,6 +287,27 @@ def newton_operand(x: Expression, options: OptimizeOptions) -> Expression:
     return single(x) if options.precision == "mixed" else x
 
 
+def newton_factor(matrix: Expression, options: OptimizeOptions) -> Expression:
+    """The factorization of the Newton matrix (option ``factorization``): LDL, or LU with the guard
+    of its pivots.
+
+    Args:
+        matrix (Expression): the Newton matrix, shape (n, n).
+        options (OptimizeOptions): the options.
+
+    Returns:
+        Expression: the factorization of its :func:`newton_operand`.
+    """
+    operand = newton_operand(matrix, options)
+    if options.factorization != "lu":
+        return ldl(operand)
+    return lu(
+        operand,
+        options.threshold(options.lu_pivot_threshold),
+        options.threshold(options.stage_lu_pivot_threshold),
+    )
+
+
 def newton_solve(factor: Expression, right: Expression, options: OptimizeOptions) -> Expression:
     """The solution of the Newton system: solved in single precision with ``precision="mixed"``,
     and returned in double.
@@ -295,13 +333,13 @@ def declare_refined_direction(
     options: OptimizeOptions,
 ) -> Expression:
     """Declare the Newton direction as a variable, so that the solver's loop decides when to refine
-    it (``regularization="inertia_refinement"``): the copies ``_compute_direction`` and ``_refine_direction``
+    it (``regularization="inertia_refinement"``, and ``factorization="lu"``): the copies ``_compute_direction`` and ``_refine_direction``
     and the get ``_get_relative_direction_error``.
 
     Args:
         code (Computation): where the declarations go.
         newton_matrix (Expression): the Newton matrix ``W``, shape (n, n).
-        factor (Expression): its LDL factorization.
+        factor (Expression): its factorization (:func:`newton_factor`).
         right (Expression): the right-hand side ``b``, shape (n,).
         options (OptimizeOptions): the options.
 
@@ -320,6 +358,24 @@ def declare_refined_direction(
     return dx
 
 
+def _variables_of(vector: Expression) -> list[Expression]:
+    """The variables that a vector stacks: itself, or the pieces of a concatenation of vectors."""
+    return [vector] if vector.kind == "variable" else list(vector.operands)
+
+
+def _packed_gradient(f: Expression, variables: list[Expression]) -> Expression:
+    """The gradient with respect to the vector that stacks some vectors, along the last axis."""
+    return concatenate([gradient(f, v) for v in variables], axis=f.ndim)
+
+
+def _pieces(vector: Expression, variables: list[Expression]) -> list[Expression]:
+    """A vector cut into pieces with the sizes of some vectors, in order."""
+    if len(variables) == 1:
+        return [vector]
+    ends = [sum(v.size for v in variables[: k + 1]) for k in range(len(variables))]
+    return [vector[end - v.size : end] for v, end in zip(variables, ends)]
+
+
 def _block_matrix(rows: list[list[Expression]]) -> Expression:
     """Matrix from blocks (no block may have size 0)."""
     stacked = [row[0] if len(row) == 1 else concatenate(row, axis=1) for row in rows]
@@ -330,6 +386,51 @@ def _stack(pieces: list[Expression]) -> Expression:
     """Vector from pieces, leaving out pieces of size 0."""
     kept = [p for p in pieces if p.size > 0]
     return kept[0] if len(kept) == 1 else concatenate(kept, axis=0)
+
+
+@dataclasses.dataclass
+class RestorationTerms:
+    """What the Newton system of ``line_search="filter"`` shares with its restoration phase
+    (:mod:`pytenscalc.solvers.restoration`), a problem with another cost and more variables, which
+    are eliminated from its Newton system: the variables that tell the two systems apart, and the
+    parts of the optimization that the restoration's computations use.
+
+    Attributes:
+        active (Expression): a scalar variable, not 0 during a restoration.
+        reference (Expression): the variable ``u_R``, shape (nU,).
+        proximal (Expression): the variable ``zeta D^2``, shape (nU,).
+        equality_diagonal (Expression): the variable subtracted from the diagonal of the equalities'
+            block, shape (nG,); 0 in the optimization.
+        equality_shift (Expression): the variable subtracted from their right-hand side ``-G``.
+        variables (list[Expression]): the primal variables, which ``u`` stacks.
+        u (Expression): the vector of primal variables.
+        G (Expression): the equalities.
+        F (Expression): the scaled inequalities, or size 0.
+        F_u (Expression): their Jacobian.
+        nu (Expression): the multipliers of the equalities.
+        lambda_ (Expression): those of the inequalities, or size 0.
+        lagrangian_u (Expression): the gradient of the Lagrangian, of the problem that ``active``
+            chooses.
+        dx (Expression): the direction, in ``u``, ``nu`` and (relative) ``lambda_``.
+        alphas (tuple[Expression, Expression, Expression]): the steps of the primal variables, of
+            ``nu`` and of ``lambda_``.
+    """
+
+    active: Expression
+    reference: Expression
+    proximal: Expression
+    equality_diagonal: Expression
+    equality_shift: Expression
+    variables: list[Expression]
+    u: Expression
+    G: Expression
+    F: Expression
+    F_u: Expression
+    nu: Expression
+    lambda_: Expression
+    lagrangian_u: Expression
+    dx: Expression
+    alphas: tuple[Expression, Expression, Expression]
 
 
 def declare_ipm(
@@ -348,12 +449,13 @@ def declare_ipm(
     Args:
         code (Computation): where the declarations go; the sets of ``u``, ``nu`` and ``lambda_`` must
             already be declared when they are not empty.
-        u (Expression): vector of primal variables (a variable).
+        u (Expression): vector of primal variables (a variable, or a concatenation of them).
         objective (Expression): the scalar cost, as a function of ``u``.
         equalities (Expression): vector ``G`` with the equality constraints ``G = 0``.
         inequalities (Expression): vector ``F`` with the inequality constraints ``F >= 0``.
         nu (Expression): vector of dual variables of the equalities (a variable, or size 0).
-        lambda_ (Expression): vector of dual variables of the inequalities (a variable, or size 0).
+        lambda_ (Expression): vector of dual variables of the inequalities (a variable, a
+            concatenation of them, or size 0).
         options (OptimizeOptions): the options.
         matrix_inequalities (list[Expression] | None): square matrices, functions of ``u``,
             whose symmetric parts must be positive definite (log-det barrier, see the module's
@@ -364,7 +466,8 @@ def declare_ipm(
         without the trailing ``_`` (``Hess`` for ``Hess_``), and the sizes ``nU``, ``nG``,
         ``nF`` and ``nM`` (the sum of the sizes of the matrix inequalities). Those of the problem (``F``, ``G``, ``lambda``, ``nu``, ``mu``, ``Lf_u``,
         ``Lf_uu``) do not depend on the scaling options; those of the Newton system (``Hess``,
-        ``dHess``, ``lHess``, ``b``, ``dx``) are of the scaled problem the solver works on.
+        ``dHess``, ``lHess``, ``b``, ``dx``) are of the scaled problem the solver works on. With
+        ``line_search="filter"`` and equalities, ``restoration`` is the :class:`RestorationTerms`.
     """
     f = objective
     F = inequalities
@@ -372,6 +475,8 @@ def declare_ipm(
     # the symmetric parts, which are positive definite when x'Mx > 0 for every x != 0
     M = [(m + m.T) / 2 for m in matrix_inequalities or []]
     nU, nG, nF = u.size, G.size, F.size
+    variables = _variables_of(u)
+    duals_F = _variables_of(lambda_) if nF > 0 else []
     nM = sum(m.shape[0] for m in M)
     # duals of the matrix inequalities
     duals_M: list[Expression] = []
@@ -429,25 +534,38 @@ def declare_ipm(
     code.declare_get(f, "_get_cost")
 
     # Lagrangian and its derivatives
-    f_u = gradient(f, u)
+    f_u = _packed_gradient(f, variables)
     lagrangian = f
     gap_M: Expression = zeros(())
     for m, dual in zip(M, duals_M):
         gap_M = gap_M + tensor_sum(dual * m)  # tr(Lambda M), both symmetric
     lagrangian = lagrangian - gap_M
     if nF > 0:
-        F_u = gradient(F, u)  # shape: (nF, nU)
+        F_u = _packed_gradient(F, variables)  # shape: (nF, nU)
         gap = tensor_sum(lambda_ * F)
         lagrangian = lagrangian - gap
     else:
         F_u = zeros(0, nU)
     if nG > 0:
-        G_u = gradient(G, u)  # shape: (nG, nU)
+        G_u = _packed_gradient(G, variables)  # shape: (nG, nU)
         lagrangian = lagrangian + tensor_sum(nu * G)
     else:
         G_u = zeros(0, nU)
-    lagrangian_u = gradient(lagrangian, u)  # shape: (nU,)
-    lagrangian_uu = gradient(lagrangian_u, u)  # shape: (nU, nU)
+    lagrangian_u = _packed_gradient(lagrangian, variables)  # shape: (nU,)
+    lagrangian_uu = _packed_gradient(lagrangian_u, variables)  # shape: (nU, nU)
+    restores = options.line_search == "filter" and nG > 0
+    if restores:
+        # the same Newton system serves the restoration phase, whose cost in u is
+        # sum(proximal * (u - reference)**2) / 2
+        restoration_active = variable("restorationActive__")
+        reference = variable("restorationReference__", nU)
+        proximal = variable("restorationProximal__", nU, nonneg=True)
+        equality_diagonal = variable("restorationEqualityDiagonal__", nG)
+        cost_u = where(restoration_active, proximal * (u - reference), f_u)
+        cost_uu = where(restoration_active, diag(proximal), _packed_gradient(f_u, variables))
+        constraints_u = _packed_gradient(lagrangian - f, variables)
+        lagrangian_u = cost_u + constraints_u
+        lagrangian_uu = cost_uu + _packed_gradient(constraints_u, variables)
     # the outputs are those of the problem as written: the Lagrangian of the scaled problem is
     # scale_cost times the Lagrangian of the original problem
     out["Lf_u"] = lagrangian_u / scale_cost
@@ -460,8 +578,8 @@ def declare_ipm(
     init_sources: list[Expression] = []
     if nF > 0:
         mu_ones = repmat(reshape(mu, (1,)), (nF,))
-        init_destinations.append(lambda_)
-        init_sources.append(mu_ones / F)
+        init_destinations.extend(duals_F)
+        init_sources.extend(_pieces(mu_ones / F, duals_F))
     else:
         mu_ones = zeros(0)
     for m, dual in zip(M, duals_M):
@@ -492,7 +610,8 @@ def declare_ipm(
         # least-squares estimate of nu
         block_eq = equalities_block(add_eye_eq, G_u, options)  # shape: (nG, nG)
         matrix0 = _block_matrix([[eye(nU, nU), G_u.T], [G_u, block_eq]])
-        right0 = -f_u if nF == 0 else F_u.T @ lambda_ - f_u
+        start_u = cost_u if restores else f_u
+        right0 = -start_u if nF == 0 else F_u.T @ lambda_ - start_u
         solution0 = solve(ldl(matrix0), _stack([right0, zeros(nG)]))
         code.declare_copy(nu, solution0[nU:], "_init_dual_equalities_least_squares")
         code.declare_get(norminf(G), "_get_norminf_equalities")
@@ -518,7 +637,7 @@ def declare_ipm(
     for m, dual in zip(M, duals_M):
         # HKM direction of the log-det barrier (module's docstring)
         factor_m = ldl(m)
-        m_u = gradient(m, u)  # shape: (n, n, nU)
+        m_u = _packed_gradient(m, variables)  # shape: (n, n, nU)
         coupling, trace_inv_m_m_u, trace_dual_m_u = hkm_newton_terms(factor_m, m_u, dual)
         hessian_block = hessian_block + coupling
         right_u = right_u + mu * trace_inv_m_m_u - trace_dual_m_u
@@ -527,7 +646,7 @@ def declare_ipm(
     rows = [[hessian_block]]
     if nG > 0:
         rows[0].append(G_u.T)
-        rows.append([G_u, block_eq])
+        rows.append([G_u, block_eq - diag(equality_diagonal) if restores else block_eq])
     if nF > 0:
         F_u_lambda = diag(lambda_) @ F_u  # shape: (nF, nU)
         rows[0].append(-F_u_lambda.T)
@@ -538,10 +657,11 @@ def declare_ipm(
             rows.append([-F_u_lambda, -diag(F * lambda_)])
     newton_matrix = _block_matrix(rows)
     out["Hess"] = newton_matrix
-    factor = ldl(newton_operand(newton_matrix, options))
-    out["dHess"] = ldl_d(factor)
-    out["lHess"] = ldl_l(factor)
-    if not options.skips_inertia:
+    factor = newton_factor(newton_matrix, options)
+    if options.factorization == "ldl":
+        out["dHess"] = ldl_d(factor)
+        out["lHess"] = ldl_l(factor)
+    if options.factorization == "ldl" and not options.skips_inertia:
         counts = pivot_counts(out["dHess"], options.inertia_refinement)
         code.declare_get(counts, "_get_hessian_inertia")
     if options.check_inertia:
@@ -556,7 +676,14 @@ def declare_ipm(
             "_get_wrong_inertia",
         )
     pieces = [right_u]
-    if nG > 0:
+    filter_search = options.line_search == "filter"
+    if filter_search and nM > 0:
+        raise ValueError('line_search="filter" does not accept matrix inequalities')
+    if nG > 0 and filter_search:
+        # the second-order correction adds what the linearization of the equalities left
+        equality_shift = variable("equalityShift__", nG)
+        pieces.append(-G - equality_shift)
+    elif nG > 0:
         pieces.append(-G)
     if nF > 0:
         pieces.append(lambda_ * F - mu_ones)
@@ -576,7 +703,7 @@ def declare_ipm(
         new_gap_affine: Expression = zeros(())
         if nF > 0:
             dlambda_affine = dx_affine[nU + nG :]  # relative, as dlambda below
-            new_F_affine = substitute(F, u, u + alpha_primal * du_affine)
+            new_F_affine = substitute(F, variables, u + alpha_primal * du_affine)
             new_lambda_affine = lambda_ * (ones(nF) + alpha_dual_ineq * dlambda_affine)
             max_alphas_affine = [
                 largest_step(F, F_u @ du_affine),
@@ -590,7 +717,7 @@ def declare_ipm(
         new_matrices_affine: list[Expression] = []
         for m, dual, factor_m, m_u in matrix_steps:
             ddual_affine, inv_m_dm = hkm_dual_step(factor_m, m_u, dual, du_affine, None)
-            new_m = substitute(m, u, u + alpha_primal * du_affine)
+            new_m = substitute(m, variables, u + alpha_primal * du_affine)
             new_dual = dual + alpha_dual_ineq * ddual_affine
             new_gap_affine = new_gap_affine + tensor_sum(new_m * new_dual)
             # the duals take the primal step (same_step), as in the combined step
@@ -615,7 +742,7 @@ def declare_ipm(
         # sigma = rho ** affine_exponent
         code.declare_get(new_gap_affine / full_gap, "_get_rho")
     right = _stack(pieces)
-    if options.inertia_refinement:
+    if options.inertia_refinement or options.factorization == "lu":
         dx = declare_refined_direction(code, newton_matrix, factor, right, options)
     else:
         dx = newton_solve(factor, right, options)
@@ -627,15 +754,15 @@ def declare_ipm(
     du = dx[:nU]
     new_u = u + alpha_primal * du
     code.declare_get(tensor_sum(du * (hessian_block @ du)), "_get_curvature")
-    destinations = [u]
-    sources = [new_u]
+    destinations = list(variables)
+    sources = _pieces(new_u, variables)
     if nG > 0:
         destinations.append(nu)
         sources.append(nu + alpha_dual_eq * dx[nU : nU + nG])
     if nF > 0:
         dlambda = dx[nU + nG :]
-        destinations.append(lambda_)
-        sources.append(lambda_ * (ones(nF) + alpha_dual_ineq * dlambda))
+        destinations.extend(duals_F)
+        sources.extend(_pieces(lambda_ * (ones(nF) + alpha_dual_ineq * dlambda), duals_F))
         code.declare_get(
             [largest_step(F, F_u @ du), largest_step(ones(nF), dlambda)], "_get_max_alphas"
         )
@@ -650,15 +777,68 @@ def declare_ipm(
             ddual = ddual - corrections[k]
         destinations.append(dual)
         sources.append(dual + alpha_dual_ineq * ddual)
-        new_matrices.append(substitute(m, u, new_u))
+        new_matrices.append(substitute(m, variables, new_u))
         if options.same_step:  # the duals take the primal step
             new_matrices.append(dual + alpha_primal * ddual)
         else:  # their own step, searched by the loop (_get_min_dual_matrices)
             new_duals.append(dual + alpha_dual_ineq * ddual)
     if nF + nM > 0:
         code.declare_get(
-            smallest_inequality(substitute(F, u, new_u), new_matrices), "_get_min_inequality"
+            smallest_inequality(substitute(F, variables, new_u), new_matrices),
+            "_get_min_inequality",
         )
+    if filter_search:
+        # the barrier function, the violation and the derivative of the first along the direction
+        # (pytenscalc.solvers.filter_search)
+        barrier, slope = f, tensor_sum(f_u * du)
+        error = norminf(lagrangian_u)
+        if nF > 0:
+            barrier = f - mu * tensor_sum(log(F))
+            slope = slope - mu * tensor_sum((F_u @ du) / F)
+            error = maximum(error, norminf(F * lambda_ - mu_ones))
+            bound = DUAL_SAFEGUARD * mu_ones / F
+            smallest = mu_ones / (DUAL_SAFEGUARD * F)
+            safe = minimum(maximum(lambda_, smallest), bound)
+            code.declare_copy(duals_F, _pieces(safe, duals_F), "_safeguard_duals")
+        violation = zeros(())
+        if nG > 0:
+            violation = tensor_sum(tc_abs(G))
+            error = maximum(error, norminf(G))
+            shift = alpha_primal * (G + equality_shift) + substitute(G, variables, new_u) - G
+            code.declare_copy(equality_shift, shift, "_correct_equalities")
+            code.declare_copy(equality_shift, zeros(nG), "_reset_equality_shift")
+        code.declare_get([barrier, violation, slope], "_get_barrier")
+        code.declare_get(
+            [substitute(barrier, variables, new_u), substitute(violation, variables, new_u)],
+            "_get_barrier_trial",
+        )
+        if nF > 0:
+            code.declare_get(error, "_get_barrier_error")
+        if nG > 0:
+            # what the restoration phase reads and sets (pytenscalc.solvers.restoration), with the
+            # sum of the logarithms apart from its factor mu, which that phase changes
+            logarithms = tensor_sum(log(F)) if nF > 0 else zeros(())
+            smallest = smallest_inequality(F, []) if nF > 0 else ones(())
+            code.declare_get([f, logarithms, violation, smallest], "_get_merit")
+            code.declare_get(norminf(nu), "_get_norminf_dual_equalities")
+            code.declare_copy(nu, zeros(nG), "_reset_dual_equalities")
+            out["restoration"] = RestorationTerms(
+                active=restoration_active,
+                reference=reference,
+                proximal=proximal,
+                equality_diagonal=equality_diagonal,
+                equality_shift=equality_shift,
+                variables=variables,
+                u=u,
+                G=G,
+                F=F,
+                F_u=F_u,
+                nu=nu,
+                lambda_=lambda_,
+                lagrangian_u=lagrangian_u,
+                dx=dx,
+                alphas=(alpha_primal, alpha_dual_eq, alpha_dual_ineq),
+            )
     if new_duals:
         code.declare_get(smallest_inequality(zeros(0), new_duals), "_get_min_dual_matrices")
     code.declare_copy(destinations, sources, "_update_primal_dual")

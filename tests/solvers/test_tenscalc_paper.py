@@ -33,7 +33,7 @@ SVM_ZERO_PIVOT_BACKENDS = ("c", "c-blocks", "python-sparse")
 
 def _solve(module, backend: str, tmp_path, N: int, seed: int = 0, **build_keywords):
     """Build the example's solver, set an instance, solve it, and return the outputs and data."""
-    if backend == "jax" and not module.OPTIONS.affine_step:
+    if backend == "jax" and module.OPTIONS.affine_step:
         pytest.skip("the JAX loop has no affine step")
     folder = tmp_path if backend.startswith("c") else None
     solver = module.build(N, backend=backend, folder=folder, **build_keywords)()

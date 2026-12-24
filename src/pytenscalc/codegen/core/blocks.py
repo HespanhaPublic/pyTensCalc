@@ -1226,9 +1226,9 @@ def _stage_blocks(
     """The blocks of a node of the stage path, or None: an ``ldl`` whose consumers are all
     ``ldl_d`` or ``solve`` of a vector, or an ``lu`` whose consumers are all ``solve`` of a
     vector (factored on stages, no blocks; the ``lu`` on the rows permuted by
-    :func:`~pytenscalc.codegen.core.stage_lu.row_matching`), or such a consumer (dense)."""
+    :func:`~pytenscalc.codegen.core.stage_lu.matched_stage_factor`), or such a consumer (dense)."""
     from .stage_ldl import NoStages, stage_factor
-    from .stage_lu import permuted_blocks, row_matching
+    from .stage_lu import matched_stage_factor
 
     graph = result.graph
     if node.kind in ("ldl", "lu"):
@@ -1247,14 +1247,13 @@ def _stage_blocks(
         n, blocks = matrix.shape[0], list(matrix.blocks)
         try:
             if node.kind == "lu":
-                runs = row_matching(n, blocks)
-                blocks = permuted_blocks(blocks, runs)
-            result.stage_factors[k] = stage_factor(n, blocks, ldl=node.kind == "ldl")
+                runs, blocks, result.stage_factors[k] = matched_stage_factor(n, blocks)
+                result.row_matchings[k] = runs
+            else:
+                result.stage_factors[k] = stage_factor(n, blocks, ldl=True)
         except NoStages as reason:
             result.reasons[f"{node.kind}: no stages ({reason})"] += 1
             return None
-        if node.kind == "lu":
-            result.row_matchings[k] = runs
         return []
     operands = graph.operands[k]
     if node.kind in ("ldl_d", "solve") and operands[0] in result.stage_factors:
@@ -1330,6 +1329,9 @@ def _node_blocks(
         return union([list(blocks) for blocks in operands])
     if kind == "tprod":
         return _tprod(node, operands)
+    if kind == "where":
+        condition, x = operands
+        return list(x) if condition or not node.parameters else []
     if kind == "rdivide":
         numerator, denominator = operands
         if not node.operands[0].shape and node.operands[1].shape:  # scalar / tensor

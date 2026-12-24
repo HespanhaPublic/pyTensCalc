@@ -17,11 +17,13 @@ import scipy.optimize
 from test_optimize import BACKENDS
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples"))
+import cournot
 import disturbance_attenuation
 import mpc_dcmotor
 import mpc_quadcopter
 import mpcmhe_dcmotor
 import mpcmhe_unicycle
+import portfolio
 
 import pytenscalc as tc
 
@@ -310,9 +312,7 @@ def test_mpc_quadcopter(backend, tmp_path):
     )
     solver = solver_class()
     example.set_data(solver)
-    p_start, u_start, positive2_start = example.initial_values(
-        example.P_INIT, example.V_INIT, horizon
-    )
+    p_start, u_start, positive2_start = example.cold_start(example.P_INIT, example.V_INIT, horizon)
     solver.set(
         pinit=example.P_INIT,
         vinit=example.V_INIT,
@@ -583,3 +583,41 @@ def test_disturbance_attenuation_on_c_blocks(tmp_path) -> None:
     ]
     assert all(solution.verified for solution in solutions)
     np.testing.assert_allclose(solutions[1].v, solutions[0].v, atol=1e-8)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_cournot(backend) -> None:
+    """``cournot.py``: the closed form without active capacities, and no firm gains by changing its
+    quantities alone when one is active (checked inside ``solve``)."""
+    solver = cournot.build_solver(len(cournot.PRICE), backend, verbose_level=0)()
+    outputs = cournot.solve(solver, 100.0, 100.0)
+    for name, own, other in (
+        ("q1", cournot.COST_1, cournot.COST_2),
+        ("q2", cournot.COST_2, cournot.COST_1),
+    ):
+        known = (cournot.PRICE - 2 * own + other) / (3 * cournot.SLOPE)
+        np.testing.assert_allclose(outputs[name], known, atol=1e-4)
+    outputs = cournot.solve(solver, 3.0, 100.0)
+    assert outputs["q1"].sum() == pytest.approx(3.0, abs=1e-4)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_portfolio(backend) -> None:
+    """``portfolio.py``: the cost against SciPy's SLSQP, with the limit of each part active."""
+    n = 10
+    returns, covariance = portfolio.make_data(n)
+    solver = portfolio.build_solver(n, backend, verbose_level=0)()
+    solver.set(r=returns, C=covariance, aversion=1.0, most=0.2, x=np.full(n, 1 / n))
+    result = solver.solve()
+    assert result.success
+    outputs = solver.get_outputs()
+    reference = scipy.optimize.minimize(
+        lambda x: x @ covariance @ x - returns @ x,
+        np.full(n, 1 / n),
+        method="SLSQP",
+        bounds=[(0, 0.2)] * n,
+        constraints=[{"type": "eq", "fun": lambda x: x.sum() - 1}],
+        options={"ftol": 1e-14, "maxiter": 1000},
+    )
+    assert outputs["x"].max() == pytest.approx(0.2, abs=1e-3)
+    assert outputs["variance"] - outputs["expected"] == pytest.approx(reference.fun, abs=1e-4)

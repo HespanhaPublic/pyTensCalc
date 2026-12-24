@@ -341,6 +341,40 @@ def test_check_inertia_with_equalities(backend, player, tmp_path):
     assert reasons == {True: {tc.ExitReason.SUCCESS}, False: {tc.ExitReason.WRONG_INERTIA}}
 
 
+@pytest.mark.parametrize("bounds", [False, True])
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_stops_at_the_minimum_with_flat_directions(backend, bounds, tmp_path):
+    """Convex quadratic costs of rank 4 in 8 variables with 2 equalities, not declared convex: two
+    directions are flat, the rounding errors choose the signs of their pivots, and the Hessian's
+    multiple stays above its tolerance at the solution (3 of 4 such solves reached the iteration
+    limit). With bounds, the default rule stops, but ``check_inertia`` took the rounding errors for a
+    wrong inertia in 1 of 20 solves."""
+    if bounds and backend in ("jax", "python"):
+        pytest.skip("eliminates the variables first, where rounding can also change the first step")
+    n, k, rank = 8, 2, 4
+    x = tc.variable("x", n)
+    Q, q = tc.variable("Q", n, n), tc.variable("q", n)
+    E, e = tc.variable("E", k, n), tc.variable("e", k)
+    solver = tc.optimize(
+        0.5 * (x @ (Q @ x)) + q @ x, [x], [E @ x == e] + ([x >= -5, x <= 5] if bounds else []), parameters=[Q, q, E, e], outputs={"x": x},
+        options=tc.OptimizeOptions(verbose_level=0, convexity="ignore"), backend=backend,
+        classname="flat_directions", folder=_folder(backend, tmp_path),
+    )()  # fmt: skip
+    rng = np.random.default_rng(0)
+    for _ in range(100 if bounds else 12):
+        root = rng.standard_normal((rank, n)) * 10 ** rng.uniform(-0.5, 1.5)
+        q0 = root.T @ rng.standard_normal(rank)
+        E0 = rng.standard_normal((k, n))
+        solver.set(Q=root.T @ root, q=q0, E=E0, e=E0 @ rng.random(n), x=rng.random(n))
+        result = solver.solve(max_iter=30)
+        assert result.success and result.regularization <= 1e-6
+        if bounds:
+            continue  # the gradient is not zero where a bound is active
+        gradient = root.T @ (root @ solver.get_outputs()["x"]) + q0
+        null_space = np.linalg.svd(E0)[2][k:]  # shape: (n - k, n)
+        np.testing.assert_allclose(null_space @ gradient, 0, atol=1e-3)
+
+
 @pytest.mark.parametrize("case", list(MINMAX_CASES))
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_minmax_test_cases(backend, case, tmp_path):

@@ -441,6 +441,19 @@ def test_positive_componentwise_values() -> None:
     np.testing.assert_allclose(value(tc.sqrt(P)), np.sqrt(VP))
 
 
+def test_where() -> None:
+    np.testing.assert_array_equal(value(tc.where(tc.sum(x), A, 2.0)), VA)
+    np.testing.assert_array_equal(value(tc.where(0.0, A, 2.0)), np.full(VA.shape, 2.0))
+    # the one not chosen counts as 0, also when it is NaN
+    with np.errstate(invalid="ignore"):
+        np.testing.assert_array_equal(value(tc.where(1.0, x, tc.log(-x * x))), VX)
+        np.testing.assert_array_equal(value(tc.where(0.0, tc.log(-x * x))), 0 * VX)
+    with pytest.raises(ValueError, match="scalar"):
+        tc.where(x, x, x)
+    with pytest.raises(ValueError):
+        tc.where(1.0, x, A)
+
+
 def test_reductions_and_norms() -> None:
     np.testing.assert_allclose(value(tc.max(A, 0)), VA.max(0))
     np.testing.assert_allclose(value(tc.min(A)), VA.min())

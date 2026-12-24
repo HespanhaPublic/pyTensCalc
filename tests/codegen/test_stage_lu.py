@@ -14,6 +14,7 @@ from test_stage_ldl import _chain_blocks
 import pytenscalc as tc
 from pytenscalc.codegen import Computation, compile_c
 from pytenscalc.codegen.backends.c.c_blocks import _slot_statements, generate_c_blocks
+from pytenscalc.codegen.core import stage_ldl, stage_lu
 from pytenscalc.codegen.core.blocks import block_sparsities
 from pytenscalc.codegen.core.stage_ldl import (
     NoStages,
@@ -27,6 +28,7 @@ from pytenscalc.codegen.core.stage_lu import (
     entry_key,
     lu_program,
     lu_solve_program,
+    matched_stage_factor,
     permutation,
     permuted_blocks,
     row_matching,
@@ -429,6 +431,66 @@ def test_c_blocks_solves_with_the_stage_lu(tmp_path, threshold: float) -> None:
     np.testing.assert_allclose(x, np.linalg.solve(A, b), rtol=1e-10, atol=1e-12)
 
 
+def _saddle_blocks(stages: int) -> list[AffineBlock]:
+    """A matrix of 2 variables per stage with a symmetric pattern, ``[[D, B'], [B, 0]]``: ``D``
+    diagonal and ``B`` with a diagonal and a subdiagonal, as the Newton matrix of an optimization
+    with a dynamical constraint."""
+    n = stages
+    return [
+        AffineBlock((0, 0), ((1, 1),), (n,)),
+        AffineBlock((n, 0), ((1, 1),), (n,)),
+        AffineBlock((n + 1, 0), ((1, 1),), (n - 1,)),
+        AffineBlock((0, n), ((1, 1),), (n,)),
+        AffineBlock((0, n + 1), ((1, 1),), (n - 1,)),
+    ]
+
+
+@pytest.mark.parametrize("threshold", [0.0, 1e-8])
+def test_symmetric_pattern_with_a_zero_diagonal_block_is_not_permuted(threshold: float) -> None:
+    """With a symmetric pattern, the zeros of the diagonal are pivoted once filled, with no row
+    permutation (whose fill was 15 times the operations on an MPC), and the LU is exact though
+    the slots of the fill hold stale values."""
+    stages = 40
+    blocks = _saddle_blocks(stages)
+    assert len(row_matching(2 * stages, blocks)) > 1
+    runs, permuted, factor = matched_stage_factor(2 * stages, blocks)
+    assert permutation(2 * stages, runs).tolist() == list(range(2 * stages))
+    error, residual, _ = _run_lu(factor, _random_values(permuted), threshold, stale=1e9)
+    assert error < 1e-12
+    assert residual < 1e-9
+
+
+def test_c_blocks_lu_of_a_saddle_matrix(tmp_path) -> None:
+    """On ``c-blocks``, the LU of a matrix with a zero diagonal block and a symmetric pattern,
+    called twice (the slots then hold the values of the first call)."""
+    stages = 40
+    p = [tc.variable(f"p{i}", stages) for i in range(3)]
+    q = [tc.variable(f"q{i}", stages - 1) for i in range(2)]
+    b = tc.variable("b", 2 * stages)
+    A = tc.vstack(
+        [
+            tc.hstack([tc.diag(p[0]), tc.diag(p[1]) + tc.diag(q[0], 1)]),
+            tc.hstack([tc.diag(p[2]) + tc.diag(q[1], -1), tc.zeros(stages, stages)]),
+        ]
+    )
+    code = Computation()
+    for parameter in [*p, *q, b]:
+        code.declare_set(parameter)
+    code.declare_get([tc.solve(tc.lu(A), b), A], "get")
+    solver = compile_c(code, "SaddleLU", tmp_path, blocks=True)()
+    rng = np.random.default_rng(0)
+    for _ in range(2):
+        for parameter in [*p, *q]:
+            value = rng.uniform(1, 1.5, parameter.shape[0])
+            getattr(solver, f"set_{parameter.name}")(
+                0.5 * value if parameter.name.startswith("q") else value
+            )
+        value = rng.standard_normal(2 * stages)  # shape: (80,)
+        solver.set_b(value)
+        x, matrix = solver.get()
+        np.testing.assert_allclose(x, np.linalg.solve(matrix, value), rtol=1e-9, atol=1e-11)
+
+
 def test_c_blocks_stage_lu_does_not_grow_with_the_size() -> None:
     """The C source of the stage LU and its solve is the same at two sizes, but for the numbers
     (the copies into the slots are loops, the ``L`` and ``U`` keys alternating along a line)."""
@@ -486,3 +548,150 @@ def test_stage_and_scalar_lu_thresholds_are_separate() -> None:
     assert tc.lu(a, 1e-6).same_as(tc.lu(a, 1e-6, 1e-6))
     with pytest.raises(ValueError):
         tc.lu(a, 0.0, -1.0)
+
+
+def _dynamics_blocks(stages: int) -> list[AffineBlock]:
+    """The Newton matrix of an MPC with 3 states and 1 input, with no multiples: the states ``x``
+    and inputs ``u``, with a diagonal Hessian, then the multipliers of ``x[t] == A x[t-1] + B
+    u[t]``, with zeros on their diagonal. One input fills the entries of 3 multipliers."""
+    x, u, nu = 0, 3 * stages, 4 * stages
+    lower = [
+        AffineBlock((nu, x), ((1, 1),), (3 * stages,)),
+        *(
+            AffineBlock((nu + 3 + i, x + j), ((3, 3),), (stages - 1,))
+            for i in range(3)
+            for j in range(3)
+        ),
+        *(AffineBlock((nu + i, u), ((3, 1),), (stages,)) for i in range(3)),
+    ]
+    upper = [
+        AffineBlock(
+            (block.start[1], block.start[0]),
+            tuple((column, row) for row, column in block.steps),
+            block.counts,
+        )
+        for block in lower
+    ]
+    return [AffineBlock((0, 0), ((1, 1),), (4 * stages,)), *lower, *upper]
+
+
+def test_vanishing_pivot_of_a_filled_block_of_low_rank() -> None:
+    """A zero diagonal entry that is filled can still have a pivot that vanishes for every value:
+    the elimination of an LDL avoids it, by postponing the row, and ``vanishing_pivot`` finds it
+    in the eliminations that do not."""
+    stages = 30
+    n, blocks = 7 * stages, _dynamics_blocks(stages)
+    values = _random_values(blocks)
+    for i, j in list(values):
+        values[i, j] = values[max(i, j), min(i, j)]
+    plain = [
+        stage_ldl.eliminate_by_stages(stage_ldl.find_stages(stage_ldl.Rows(n, blocks)), *o)
+        for o in stage_ldl.OPTIONS
+    ]
+    for factor in plain:
+        try:
+            _, residual, _ = _run_lu(factor, values, stale=1e9)
+        except ZeroDivisionError:  # the pivot is exactly zero
+            residual = np.inf
+        assert (stage_ldl.vanishing_pivot(factor) is None) == (residual < 1e-6)
+    assert any(stage_ldl.vanishing_pivot(factor) is not None for factor in plain)
+    factor = stage_factor(n, blocks, ldl=True)
+    assert stage_ldl.vanishing_pivot(factor) is None
+    error, residual, _ = _run_lu(factor, values, stale=1e9)
+    assert error < 1e-12
+    assert residual < 1e-9
+
+
+class _Captured(Exception):
+    """Raised instead of generating the code, carrying the blocks of the Newton matrix."""
+
+
+def _newton_blocks(monkeypatch: pytest.MonkeyPatch, build) -> tuple[int, list[AffineBlock]]:
+    """The size and the blocks of the Newton matrix whose LU ``build`` generates on ``c-blocks``."""
+
+    def capture(n: int, blocks: list[AffineBlock]) -> None:
+        raise _Captured(n, blocks)
+
+    monkeypatch.setattr(stage_lu, "matched_stage_factor", capture)
+    with pytest.raises(_Captured) as raised:
+        build()
+    return raised.value.args
+
+
+def test_the_lu_of_an_mpc_keeps_the_symmetric_order(monkeypatch, tmp_path) -> None:
+    """The row permutation would multiply the operations of the LU of an MPC's Newton matrix, so
+    the order is the LDL's."""
+    states, inputs, horizon = 4, 2, 30
+    A = tc.variable("A", states, states)
+    B = tc.variable("B", states, inputs)
+    x0 = tc.variable("x0", states, 1)
+    x = tc.variable("x", states, horizon)
+    u = tc.variable("u", inputs, horizon)
+    previous = tc.hstack([x0, x[:, :-1]])
+    n, blocks = _newton_blocks(
+        monkeypatch,
+        lambda: tc.optimize(
+            tc.sum_squares(x) + tc.sum_squares(u),
+            [x, u],
+            [x == A @ previous + B @ u, u >= -1, u <= 1],
+            parameters=[A, B, x0],
+            outputs={"x": x},
+            options=tc.OptimizeOptions(
+                verbose_level=0,
+                factorization="lu",
+                regularization="none",
+                check_inertia=False,
+            ),
+            backend="c-blocks",
+            classname="LUOfMPC",
+            folder=tmp_path,
+        ),
+    )
+    runs, _, factor = matched_stage_factor(n, blocks)
+    assert permutation(n, runs).tolist() == list(range(n))
+    assert stage_ldl.factor_operations(factor) == 6208
+
+
+def _game_blocks(monkeypatch, folder, rows: int, columns: int) -> tuple[int, list[AffineBlock]]:
+    """The size and the blocks of the Newton matrix of a zero-sum matrix game."""
+    A = tc.variable("A", rows, columns)
+    u = tc.variable("u", rows)
+    d = tc.variable("d", columns)
+    J = u @ A @ d
+    return _newton_blocks(
+        monkeypatch,
+        lambda: tc.equilibrium(
+            J,
+            -J,
+            [u],
+            [d],
+            constraints1=[tc.sum(u) == 1, u >= 0],
+            constraints2=[tc.sum(d) == 1, d >= 0],
+            parameters=[A],
+            outputs={"u": u},
+            options=tc.EquilibriumOptions(verbose_level=0),
+            backend="c-blocks",
+            classname="LUOfGame",
+            folder=folder,
+        ),
+    )
+
+
+def test_the_lu_of_a_small_game_is_left_to_the_scalar_lu(monkeypatch, tmp_path) -> None:
+    """The diagonal of a matrix game's Newton matrix tends to zero near the solution, so the
+    symmetric order, which pivots on it, does not replace the matched one, even when that one has
+    no stages."""
+    n, blocks = _game_blocks(monkeypatch, tmp_path, 5, 3)
+    with pytest.raises(NoStages):
+        matched_stage_factor(n, blocks)
+
+
+@pytest.mark.parametrize("rows", [40, 50, 60, 70])
+def test_the_stages_of_a_large_game_end_with_its_chains(monkeypatch, tmp_path, rows: int) -> None:
+    """The rows of a chain that ends before the others, coupled only to rows of its own stage and
+    of the border, are eliminated once: its last stage was repeated past the chain's end, and the
+    build failed."""
+    n, blocks = _game_blocks(monkeypatch, tmp_path, rows, 20)
+    factor = stage_ldl.stage_factor(n, blocks, ldl=True)
+    pivots = [pivot for pivot, _ in stage_ldl.factor_pivots(factor)]
+    assert sorted(pivots) == list(range(n))

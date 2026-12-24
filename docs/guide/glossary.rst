@@ -64,10 +64,11 @@ page in the menu leads here from anywhere.
       ``rewrite_rules``.
 
    factorization
-      Writing the :term:`Newton matrix` as a product of triangular matrices (and a diagonal one),
-      which makes the linear system of each :term:`Newton step` cheap to solve. The solvers use LDL
-      (:math:`L D L'`, for a symmetric matrix) or LU (for a matrix that is not symmetric, as in an
-      :term:`equilibrium <Nash equilibrium>`).
+      Writing a matrix as a product of triangular matrices (and possibly a diagonal one), after
+      which linear systems with that matrix are cheap to solve. LDL (:math:`L D L'`) is for symmetric
+      matrices, and LU for any square matrix. The solvers factor the :term:`Newton matrix` at each
+      :term:`Newton step`: with LDL when it is symmetric, or with LU, as in an
+      :term:`equilibrium <Nash equilibrium>`.
 
    first-order optimality conditions
       The equations a solution satisfies: the gradient of the :term:`Lagrangian` is zero, the
@@ -170,8 +171,8 @@ page in the menu leads here from anywhere.
 
    scalarized
       Code in which every entry of every tensor is computed separately, so that the entries known to
-      be zero (the :term:`structural zeros <structural zero>`) are skipped. The backends
-      ``"python-sparse"`` and ``"c"`` generate scalarized code.
+      be zero (the :term:`structural zeros <structural zero>`) are skipped. The backend ``"c"`` generates scalarized code; ``"python-sparse"``
+      finds in the same way which entries it stores.
 
    second-order conditions
       The test that a point satisfying the :term:`first-order optimality conditions` is a minimum,
@@ -230,8 +231,10 @@ page in the menu leads here from anywhere.
       written twice.
 
    slack variable
-      An extra variable set equal to the expression of an inequality, and required to be nonnegative
-      in its place. It lets a solve start where the original inequality does not hold.
+      An extra variable that takes the place of an expression that the solver cannot handle well. Set
+      equal to the expression of an inequality, and required to be nonnegative in its place, it lets
+      a solve start where the original inequality does not hold. Required to be at least an absolute
+      value or a norm, and minimized in its place, it keeps the problem :term:`smooth`.
 
    smooth
       A function without corners or jumps, whose first and second derivatives exist and vary

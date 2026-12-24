@@ -1,15 +1,25 @@
-"""Port of TensCalc's example ``examples/dist2convex.m``: distance from a point to the convex hull
-of others.
+"""The distance from a point to the convex hull of others, by a quadratic program.
 
-Finds the convex combination ``x`` (``sum(x) == 1``, ``x >= 0``, size ``N = 100``) that minimizes
-``|A x - b|^2``, with ``A`` of size ``d x N`` (``d = 9``), written with the norm expanded, as the
-MATLAB example does by default: ``J(x) = x' (A' A) x - (2 A' b)' x``, with the parameters
-``AA = A' A`` and ``bA2 = 2 A' b``. The solver is called 1000 times, from the same initial value, to
-time it. The result is checked against SciPy's ``minimize`` (SLSQP).
+The point is ``b``, with ``d = 9`` coordinates, and the others are the ``N = 100`` columns of the
+matrix ``A``. Every point of their convex hull is a combination ``A x`` whose weights ``x`` are
+nonnegative and sum to 1, so the closest one solves::
 
-The C backend is used (``cmex2optimizeCS``), with the MATLAB example's regularization
-(``regularization="fixed"``) but without its affine step. MATLAB's ``randn`` cannot be
-reproduced in numpy, so the data, and the cost, differ from MATLAB's.
+    minimize    |A x - b|^2
+    subject to  sum(x) == 1,  x >= 0
+
+The norm is written expanded, without the constant ``b' b``::
+
+    J(x) = x' AA x - bA2' x,    AA = A' A,    bA2 = 2 A' b
+
+so the parameters of the solver are ``AA`` (``N x N``) and ``bA2`` (``N``), and the number of
+coordinates ``d`` does not affect its size.
+
+The script generates one solver in C, calls it 1000 times from the same initial value to time it,
+and checks the result against SciPy's ``minimize`` (SLSQP).
+
+This is a port of TensCalc's ``examples/dist2convex.m``, with the same formulation and
+``regularization="fixed"``, but without its affine step. MATLAB's ``randn`` cannot be reproduced in
+numpy, so the data, and the cost, differ from MATLAB's.
 
 Run from the repository root with::
 
@@ -36,12 +46,16 @@ OPTIONS = tc.OptimizeOptions(
 )
 
 
-def main() -> None:
-    if isinstance(sys.stdout, io.TextIOWrapper):
-        sys.stdout.reconfigure(line_buffering=True)
-    N = 100
-    d = 9
+def build_solver(N: int) -> type:
+    """Generate the solver.
 
+    Args:
+        N (int): number of points.
+
+    Returns:
+        type: the solver class; parameters ``AA`` (N x N) and ``bA2`` (N); variable ``x`` (N);
+        outputs ``J`` and ``x``.
+    """
     # using an equality constraint
     x = tc.variable("x", N)
     constraints = [tc.sum(x) == 1, x >= 0]
@@ -51,8 +65,7 @@ def main() -> None:
     bA2 = tc.variable("bA2", N)
     J = x @ AA @ x - bA2 @ x
 
-    start = time.perf_counter()
-    Solver = tc.optimize(
+    return tc.optimize(
         objective=J,
         variables=[x],
         constraints=constraints,
@@ -63,6 +76,16 @@ def main() -> None:
         classname="tmp_mind2cvx",
         folder=tempfile.mkdtemp(prefix="pytenscalc_dist2convex_"),
     )
+
+
+def main() -> None:
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(line_buffering=True)
+    N = 100
+    d = 9
+
+    start = time.perf_counter()
+    Solver = build_solver(N)
     print(f"done generating the solver ({time.perf_counter() - start:.3f} sec)")
 
     rng = np.random.default_rng(0)
@@ -71,8 +94,7 @@ def main() -> None:
 
     solver = Solver()
     solver.set(AA=A.T @ A, bA2=2 * A.T @ b)
-    x0 = 1 / 2 / N * np.ones(N)  # shape: (N,)
-    solver.set_x(x0)
+    solver.set(x=1 / 2 / N * np.ones(N))  # the initial value
 
     # solve the optimization, many times, to time it
     repeats = 1000
@@ -93,8 +115,9 @@ def main() -> None:
     )
 
     outputs = solver.get_outputs()
-    print(f"cost = {outputs['J']:.6g}, distance = {np.sqrt(outputs['J'] + b @ b):.6g}")
-    print(f"sum(x) = {outputs['x'].sum():.6g}, min(x) = {outputs['x'].min():.3g}")
+    J, x = outputs["J"], outputs["x"]
+    print(f"cost = {J:.6g}, distance = {np.sqrt(J + b @ b):.6g}")
+    print(f"sum(x) = {x.sum():.6g}, min(x) = {x.min():.3g}")
 
     # the same quadratic program with SciPy
     reference = scipy.optimize.minimize(
@@ -106,7 +129,7 @@ def main() -> None:
         options={"ftol": 1e-14, "maxiter": 1000},
     )
     print(f"SciPy's SLSQP: cost = {reference.fun:.6g}")
-    assert abs(outputs["J"] - reference.fun) < 1e-4
+    assert abs(J - reference.fun) < 1e-4
 
 
 if __name__ == "__main__":

@@ -175,6 +175,8 @@ class _Rules:
                 if first.kind in (AFFINE, curvature):
                     return Curvature(curvature, int(nonnegative))
             return self.unknown(f"the function {name} of an expression of the variables")
+        if kind == "where" and first.kind == CONSTANT:  # an expression or 0
+            return Curvature(operands[1].kind, operands[1].sign)
         if kind == "rdivide":
             if operands[1].kind != CONSTANT:
                 return self.unknown("a division by an expression of the variables")
@@ -210,6 +212,8 @@ class _Rules:
             if node.parameters[0] in _CONVERSIONS:
                 return signs[0]
             return int(node.parameters[0] in _NONNEGATIVE_FUNCTIONS)
+        if kind == "where":
+            return signs[1]
         if kind in _SHAPING or kind in ("min", "max", "min2", "max2"):
             return _common(signs)
         return 0

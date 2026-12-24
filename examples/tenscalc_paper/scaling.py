@@ -1,8 +1,8 @@
-"""How the examples of the TensCalc paper scale with their size: the counterpart of the paper's
-figures of memory and solve time against ``N`` (its ``scalabilityPlots.m``).
+"""How the examples of the TensCalc paper scale with their size.
 
-For each problem and each size ``N`` (default ``common.PAPER_SIZES``, the paper's), it builds the
-solver in a fresh folder and measures:
+This is the counterpart of the paper's figures of memory and solve time against ``N`` (its
+``scalabilityPlots.m``). For each problem and each size ``N`` (default ``common.PAPER_SIZES``, the
+paper's), the script builds the solver in a fresh folder and measures:
 
 - the build time (code generation and compilation, seconds);
 - the size of the generated C source and of the compiled library (bytes; the paper's "object code
@@ -16,7 +16,9 @@ solver in a fresh folder and measures:
 
 Each quantity gets an exponent ``b`` of ``a N^b`` fitted on its last 3 sizes, as the paper's
 ``complexityFit.m`` (which used MATLAB's robust fit; this one is plain least squares in ``a`` and
-``b``). With ``--paper FOLDER``, the paper's measurements are read from its ``.mat`` files
+``b``).
+
+With ``--paper FOLDER``, the paper's measurements are read from its ``.mat`` files
 (``<script>_Ofast_LDL1_sm0_umf0_lp50_in100.mat``, the final figures) and fitted the same way; its
 mean iterations become Newton steps (TensCalc's ``iter`` minus 1, as pytenscalc counts them).
 

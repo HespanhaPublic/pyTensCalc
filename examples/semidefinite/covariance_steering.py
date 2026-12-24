@@ -1,36 +1,55 @@
-"""Covariance steering by linear feedback over a horizon, with one matrix inequality per time step:
-the structure of an MPC whose stages each carry a semidefinite constraint.
+"""Covariance steering by linear feedback, with matrix inequalities at every time step.
 
-The system ``x(k+1) = A x(k) + B u(k) + w(k)``, ``x(0) ~ N(0, S0)``, ``w(k) ~ N(0, W)``, is a
-double integrator sampled every ``dt``. The feedback ``u(k) = K(k) x(k)`` minimizes::
+The system is a double integrator sampled every ``dt``, with a random initial state and noise::
+
+    x(k+1) = A x(k) + B u(k) + w(k),    x(0) ~ N(0, S0),    w(k) ~ N(0, W)
+
+The feedback ``u(k) = K(k) x(k)`` shapes the covariances ``S(k)`` of ``x(k)``, to minimize the
+expected cost over a horizon ``T``::
 
     E[ sum_{k<T} x(k)'Q x(k) + u(k)'R u(k) + x(T)'Q x(T) ]
       = sum_{k<=T} trace(Q S(k)) + sum_{k<T} trace(R K(k) S(k) K(k)')
 
-over the covariances ``S(k)`` of ``x(k)``, and optionally keeps every ``S(k)``, ``k >= 1``, below
-``smax(k) I``. With ``U(k) = K(k) S(k)`` and a bound ``Y(k)`` of ``K(k) S(k) K(k)'``, the problem is a
-semidefinite program with, at every step ``k < T``, the two matrix inequalities (Schur
-complements)::
+and, as an option (``--bound``), to keep every ``S(k)``, ``k >= 1``, below ``smax(k) I``.
+
+**The semidefinite program.** The products of ``K`` and ``S`` are not linear. With ``U(k) = K(k)
+S(k)`` and a bound ``Y(k)`` of ``K(k) S(k) K(k)'``, the problem becomes a semidefinite program
+with, at every step ``k < T``, two matrix inequalities (Schur complements)::
 
     [ S(k+1) - W        A S(k) + B U(k) ]           [ Y(k)   U(k) ]
     [ (A S(k) + B U(k))'     S(k)       ]  >= 0,    [ U(k)'  S(k) ]  >= 0,
 
-and ``S(k+1) <= smax(k) I`` with the bound: ``3 T`` matrix inequalities, each on the variables of one or
-two consecutive steps, so the Newton matrix is block banded as in MPC. At the solution the
-inequalities are tight, and ``S(k+1)`` is the covariance of the closed loop with the gains
-``K(k) = U(k) S(k)^-1``.
+and a third one, ``S(k+1) <= smax(k) I``, with the bound. Each has the variables of one or two
+consecutive steps, so the Newton matrix is block banded: the structure of an MPC whose stages each
+carry a semidefinite constraint. At the solution the inequalities are tight, and ``S(k+1)`` is the
+covariance of the closed loop with the gains ``K(k) = U(k) S(k)^-1``.
 
-Checked, without the bound, against the finite-horizon LQR (Riccati recursion), which is the
-optimal linear feedback: its gains and its cost. With the bound (``--bound``), against the
-closed-loop covariances of the gains found (tight inequalities, bound met) and, when cvxpy is
-installed, against cvxpy's solution of the same program. The bound ``smax(k)`` is 1.02 times the
-largest eigenvalue of the covariances of a more aggressive LQR (weight of the state times
-``AGGRESSIVE``), which gives the strictly feasible start: in the middle of the horizon it is below
-the LQR's covariances, and the bound is active there.
+**The checks.** Without the bound, the gains and the cost are compared with those of the
+finite-horizon LQR (Riccati recursion), the optimal linear feedback. With the bound, the script
+checks that the covariances found are those of the closed loop with the gains found and that the
+bound holds, and, when cvxpy is installed, compares the cost with cvxpy's.
+
+**The bound** ``smax(k)`` is 1.02 times the largest eigenvalue of the covariances of a more
+aggressive LQR (weight of the state times ``AGGRESSIVE``), which gives the strictly feasible start.
+In the middle of the horizon it is below the LQR's covariances, and the bound is active there.
 
 Run from the repository root with (the horizon ``T`` defaults to 20)::
 
-    uv run python examples/semidefinite/covariance_steering.py [T] [--backend c] [--seed 0] [--bound]
+    uv run python examples/semidefinite/covariance_steering.py [T] [--backend c] [--seed 0]
+        [--bound] [--plot [FOLDER]] [--show]
+
+With ``--plot``, it also saves two figures: the covariances over time, in space, and the standard
+deviations with the bound (``examples/plotting.py``).
+
+References:
+
+- A. Hotz and R. E. Skelton, "Covariance control theory", International Journal of Control
+  46(1):13-32, 1987 (DOI 10.1080/00207178708933880), where the state's covariance is what the
+  feedback assigns.
+- F. Liu, G. Rapakoulias and P. Tsiotras, "Optimal covariance steering for discrete-time linear
+  stochastic systems", IEEE Transactions on Automatic Control 70(4):2289-2304, 2025 (DOI
+  10.1109/TAC.2024.3472788), Section IV.B, for the finite horizon and its semidefinite program
+  (there, with a given final covariance).
 """
 
 from __future__ import annotations
@@ -43,7 +62,7 @@ from typing import Any
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from sdp_common import OPTIONS, solve
+from sdp_common import OPTIONS, plotting, print_summary, solve
 
 import pytenscalc as tc
 
@@ -117,7 +136,7 @@ def closed_loop(
     return covariances
 
 
-def build(T: int, backend: str, bound: bool) -> type:
+def build_solver(T: int, backend: str, bound: bool) -> type:
     """Generate the solver.
 
     Args:
@@ -226,7 +245,13 @@ def cvxpy_cost(A: np.ndarray, B: np.ndarray, T: int, smax: np.ndarray) -> float 
     return float(problem.value)
 
 
-def example(T: int = 20, backend: str = "c", seed: int = 0, bound: bool = False) -> dict[str, Any]:
+def example(
+    T: int = 20,
+    backend: str = "c",
+    seed: int = 0,
+    bound: bool = False,
+    plots: plotting.Plots | None = None,
+) -> dict[str, Any]:
     """Solve over a horizon ``T`` and check the solution.
 
     Args:
@@ -234,6 +259,7 @@ def example(T: int = 20, backend: str = "c", seed: int = 0, bound: bool = False)
         backend (str): the code generator.
         seed (int): unused (the data are fixed); kept for the command line of the examples.
         bound (bool): whether every ``S(k+1)``, ``k < T``, must stay below ``smax(k) I``.
+        plots (plotting.Plots | None): the figures to save; ``None`` for no figures.
 
     Returns:
         dict[str, Any]: the summary: Newton steps, solve time, the cost and the errors.
@@ -248,7 +274,8 @@ def example(T: int = 20, backend: str = "c", seed: int = 0, bound: bool = False)
         smax = 1.02 * np.array([np.linalg.eigvalsh(S)[-1] for S in covariances[1:]])  # shape: (T,)
     else:
         s0, U0, y0 = start(A, B, lqr_gains)
-    solver = build(T, backend, bound)()
+    Solver = build_solver(T, backend, bound)
+    solver = Solver()
     solver.set(A=A, B=B, S0=SIGMA0, W=W_NOISE, Q=Q_WEIGHT, R=R_WEIGHT[0, 0], s=s0, U=U0, y=y0)
     if bound:
         solver.set(smax=smax)
@@ -292,7 +319,71 @@ def example(T: int = 20, backend: str = "c", seed: int = 0, bound: bool = False)
         summary["error of the gains (LQR)"] = float(
             max(np.abs(K - L).max() for K, L in zip(gains, lqr_gains))
         )
+    if plots is not None and plots.enabled:
+        plot(plots, exact, closed_loop(A, B, lqr_gains), smax if bound else None)
     return summary
+
+
+def plot(
+    plots: plotting.Plots,
+    covariances: list[np.ndarray],
+    lqr_covariances: list[np.ndarray],
+    smax: np.ndarray | None,
+) -> None:
+    """The covariances as ellipses along the time, and the standard deviations over time.
+
+    Args:
+        plots (plotting.Plots): where the figures go.
+        covariances (list[np.ndarray]): those of the closed loop found, ``S(0), ..., S(T)``.
+        lqr_covariances (list[np.ndarray]): those of the LQR.
+        smax (np.ndarray | None): the bounds of ``S(1), ..., S(T)``, shape (T,), if any.
+    """
+    t = DT * np.arange(len(covariances))  # shape: (T + 1,)
+    angle = np.linspace(0, 2 * np.pi, 61)
+    circle = np.array([np.cos(angle), np.sin(angle)])  # shape: (2, 61)
+    figure = plots.figure(figsize=(8, 5.5))
+    axis = figure.add_subplot(projection="3d")
+    for k, S in enumerate(covariances):
+        ellipse = np.linalg.cholesky(S) @ circle  # one standard deviation, shape: (2, 61)
+        axis.plot(np.full(61, t[k]), *ellipse, color="C0", label="" if k else "one std. deviation")
+        if smax is not None and k:
+            limit = np.sqrt(smax[k - 1]) * circle  # shape: (2, 61)
+            axis.plot(
+                np.full(61, t[k]),
+                *limit,
+                ":",
+                color="C3",
+                linewidth=1,
+                label="" if k > 1 else "bound",
+            )
+    axis.set_xlabel("t", labelpad=12)
+    axis.set_ylabel("position", labelpad=8)
+    axis.set_zlabel("velocity")
+    axis.locator_params(axis="y", nbins=4)
+    axis.locator_params(axis="z", nbins=4)
+    axis.set_title("Covariance of the state")
+    axis.set_box_aspect((2.5, 1, 1))
+    axis.legend(loc="upper right")
+    plots.save(figure, "covariances")
+
+    figure, axes = plots.subplots(3, 1, sharex=True, figsize=(7, 7))
+    for S, style, color, label in (
+        (np.array(lqr_covariances), ".--", "0.6", "LQR"),
+        (np.array(covariances), ".-", "C0", "solution"),
+    ):  # shape: (T + 1, NX, NX)
+        axes[0].plot(t, np.sqrt(S[:, 0, 0]), style, color=color, label=label)
+        axes[1].plot(t, np.sqrt(S[:, 1, 1]), style, color=color, label=label)
+        axes[2].plot(t, np.linalg.eigvalsh(S)[:, -1], style, color=color, label=label)
+    if smax is not None:
+        axes[2].plot(t[1:], smax, ":", color="C3", label="bound")
+    axes[0].set_ylabel("std. deviation\nof the position")
+    axes[1].set_ylabel("std. deviation\nof the velocity")
+    axes[2].set_ylabel("largest eigenvalue\nof the covariance")
+    axes[2].set_xlabel("t")
+    for axis in axes:
+        axis.legend(loc="best")
+        axis.grid(True)
+    plots.save(figure, "standard_deviations")
 
 
 if __name__ == "__main__":
@@ -301,8 +392,11 @@ if __name__ == "__main__":
     parser.add_argument("--backend", default="c", help="code generator (default c)")
     parser.add_argument("--seed", type=int, default=0, help="unused (the data are fixed)")
     parser.add_argument("--bound", action="store_true", help="keep every S(k) below smax(k) I")
+    plotting.add_arguments(parser)
     arguments = parser.parse_args()
     print("Covariance steering with one matrix inequality per step")
-    summary = example(arguments.size, arguments.backend, arguments.seed, arguments.bound)
-    for name, value in summary.items():
-        print(f"  {name}: {value:.6g}" if isinstance(value, float) else f"  {name}: {value}")
+    plots = plotting.Plots("covariance_steering", arguments.plot, arguments.show)
+    print_summary(
+        example(arguments.size, arguments.backend, arguments.seed, arguments.bound, plots)
+    )
+    plots.finish()

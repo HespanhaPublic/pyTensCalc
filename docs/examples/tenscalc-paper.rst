@@ -62,12 +62,12 @@ not :term:`smooth`, so it does not appear in the code: :math:`|\beta|` is a vect
    :class: no-test
 
    J = tc.sum_squares(y - X @ beta)
-   constraints = [beta >= -abs_beta, beta <= abs_beta, tc.sum(abs_beta) <= lambda_]
+   constraints = [beta >= -abs_beta, beta <= abs_beta, tc.sum(abs_beta) <= bound]
    Solver = tc.optimize(
        objective=J,
        variables=[beta, abs_beta],
        constraints=constraints,
-       parameters=[X, y, lambda_],
+       parameters=[X, y, bound],
        outputs={"J": J, "beta": beta, "abs_beta": abs_beta},
        ...
    )
@@ -104,13 +104,13 @@ with :math:`\lambda = 1`. The vector :math:`\beta` and the number :math:`b` defi
 .. code-block:: python
    :class: no-test
 
-   J = tc.sum(zeta) / N + lambda_ * tc.sum_squares(beta)
+   J = tc.sum(zeta) / N + weight * tc.sum_squares(beta)
    constraints = [y * (X @ beta + b) >= 1 - zeta, zeta >= 0]
    Solver = tc.optimize(
        objective=J,
        variables=[beta, b, zeta],
        constraints=constraints,
-       parameters=[y, X, lambda_],
+       parameters=[y, X, weight],
        outputs={"J": J, "beta": beta, "b": b, "zeta": zeta},
        ...
    )
@@ -152,7 +152,7 @@ multiply each other there, so the problem is not :term:`convex`.
 .. code-block:: python
    :class: no-test
 
-   J = tc.sum_squares(tilde_y - y) + lambda_ * tc.sum_squares(tilde_abc - abc)
+   J = tc.sum_squares(tilde_y - y) + weight * tc.sum_squares(tilde_abc - abc)
    a, b, c = abc[:, 0], abc[:, 1], abc[:, 2]
    constraints = [
        (1 + a * beta[1] + b * beta[2] + c * beta[3]) * y == b * beta[0] - c * beta[4],
@@ -163,7 +163,7 @@ multiply each other there, so the problem is not :term:`convex`.
        objective=J,
        variables=[abc, y, beta],
        constraints=constraints,
-       parameters=[tilde_abc, tilde_y, lambda_, beta_bounds],
+       parameters=[tilde_abc, tilde_y, weight, beta_bounds],
        outputs={"J": J, "beta": beta, "abc": abc, "y": y},
        ...
    )
@@ -210,7 +210,7 @@ coordinate stays between -1 and 1. The problem is not :term:`convex`.
    d = tc.sqrt(tc.tprod(pB, [-1, 1, 2], pB, [-1, 1, 2]))  # distances; shape: (N, M)
    v = p[:, 1:] - p[:, :-1]  # velocity
    a = v[:, 1:] - v[:, :-1]  # acceleration
-   J = tc.sum_squares(tilde_d - d) + lambda_ * tc.sum_squares(a)  # log-likelihood
+   J = tc.sum_squares(tilde_d - d) + weight * tc.sum_squares(a)  # errors of the distances, plus the penalty on the acceleration
    constraints = [
        p >= tc.tile(pbox[:, 0:1], (1, N)),
        p <= tc.tile(pbox[:, 1:2], (1, N)),

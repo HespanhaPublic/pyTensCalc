@@ -45,7 +45,8 @@ available as ``tc.<name>`` after ``import pytenscalc as tc``, except where a mod
    * - ``A\b``, ``b/A``
      - ``tc.solve(A, b)``, ``tc.mrdivide(b, A)``
    * - ``X(i,j)``, ``X(i,j)=Y``
-     - ``X[i - 1, j - 1]``, ``tc.subsasgn(X, (i - 1, j - 1), Y)``
+     - ``X[i - 1, j - 1]``, ``X = tc.subsasgn(X, (i - 1, j - 1), Y)`` (it returns a new expression;
+       ``X[...] = Y`` is not possible)
    * - ``[X;Y]``, ``[X,Y]``, ``cat(d,X,Y)``
      - ``tc.concatenate([X, Y], axis=d - 1)`` (``tc.vstack`` and ``tc.hstack`` follow numpy)
    * - ``repmat``
@@ -124,8 +125,9 @@ Expressions are built with Python's operators wherever one exists: ``+ - * / **`
 ``[]``, and ``== >= <=`` for constraints. Two of them mean something else than in MATLAB:
 
 - The operator ``*`` multiplies entry by entry (MATLAB's ``.*``); the matrix product is ``@``.
-- The transpose ``.T`` does nothing on a vector, as TensCalc's transpose of a vector. An inner
-  product is ``x @ y``, not ``x.T @ y``.
+- The transpose ``.T`` does nothing on a vector, as in TensCalc (which warns). So ``x @ y`` is the
+  inner product, and ``x @ y.T`` is the same scalar, not the matrix of MATLAB's ``x*y'``: that outer
+  product is ``tc.tprod(x, (1,), y, (2,))``.
 
 As in TensCalc, only scalars are expanded to the shape of the other operand: the shapes of the two
 operands of ``+`` or ``*`` must otherwise be equal (there is no numpy broadcasting).
@@ -225,8 +227,8 @@ by name), and the solver options are a
 their names). It returns a class, whose
 instances have:
 
-- ``set_<name>`` for each parameter and each variable (TensCalc's ``setP_<name>`` and
-  ``setV_<name>``), and ``set(**values)`` to set several at once;
+- ``set(**values)``, which sets parameters and variables by name, one or several at once (TensCalc's
+  ``setP_<name>`` and ``setV_<name>``);
 - ``solve(mu0, max_iter, initial_regularization)``, which returns a
   :class:`~pytenscalc.solvers.result.SolveResult` with ``success``, ``reason`` (one
   :class:`~pytenscalc.solvers.result.ExitReason`, where TensCalc has a bit mask), the final gradient, gap and
@@ -304,9 +306,12 @@ The options that TensCalc also has:
    * - ``addEye2HessianUtolerance``, ``addEye2HessianDtolerance``
      - ``regularization_tolerance``, ``regularization_tolerance_max``
    * - ``useLDL``
-     - ``factorization``, in ``tc.equilibrium``: ``"lu"`` or ``"normal_equations"``
+     - ``factorization``: ``"ldl"`` or ``"lu"``; in ``tc.equilibrium``, ``"lu"`` or
+       ``"normal_equations"``
    * - ``scaleInequalities``, ``scaleCost``, ``solverVerboseLevel``
      - ``scale_inequalities``, ``scale_cost``, ``verbose_level``
+   * - ``compilerOptimization``
+     - ``c_flags``, a tuple of flags such as ``("-O3",)``
 
 Generated solvers are cached: a second call with the same problem, options, backend and class name
 loads the class without generating or compiling the code again. The cache is a folder
@@ -361,8 +366,9 @@ are compared:
   code does not).
 - **NaN in minimums and maximums.** ``min``, ``max`` and ``norminf`` return NaN when any entry is
   NaN, on every backend, as numpy's ``min`` and ``max`` do. MATLAB's ``min`` skips NaN, and
-  TensCalc's generated code returns NaN only when the last entry is NaN. A NaN pivot of the Newton
-  matrix then makes the solvers' smallest inequality NaN, which counts as outside.
+  TensCalc's generated code returns NaN only when the last entry is NaN. In ``tc.optimize``, a trial step
+  at which the smallest inequality is NaN counts as one that leaves the inequalities: the step is
+  shortened, and if even the smallest step gives NaN, the solver stops with the reason ``NAN``.
 - **Rounding in C.** The function ``round`` rounds halves away from zero in the C backend, as C
   does; the Python backends round them to even, as numpy.
 - **Division in the** ``python-scipy`` **backend.** A sparse matrix divided by a dense one divides
@@ -374,7 +380,8 @@ are compared:
   ``sigmoid`` exist at any order (TensCalc's third derivatives fail).
 - **The C solver loop** is generated from pyTensCalc's Python loop, not taken from TensCalc's C
   templates; it prints only when compiled with a verbose flag (the option ``verbose_level``).
-- **LU in the equilibrium solver.** The C backend's LU uses pivots fixed when the code is
+- **LU in the solvers** (the default of ``tc.equilibrium``, and ``factorization="lu"`` in the other
+  two). The C backend's LU uses pivots fixed when the code is
   generated, as TensCalc's, and near a solution one of them can cancel to 0, which stops the solver
   with a singular Newton matrix. By default, the code of ``"c"`` (and of ``"c-blocks"`` only with
   ``stage_lu_pivot_threshold`` set, 0 by default) replaces each pivot smaller than ``1e-8``

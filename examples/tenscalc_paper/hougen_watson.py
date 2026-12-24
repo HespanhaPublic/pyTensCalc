@@ -1,28 +1,29 @@
-"""Hougen-Watson model identification, from Section 8 of the TensCalc paper (MATLAB script
-``hw_model.m``).
+"""Identification of the Hougen-Watson model, from Section 8 of the TensCalc paper.
 
-Estimates the parameters ``beta_1, ..., beta_5`` of the Hougen-Watson model
+The model has the inputs ``(a, b, c)``, the output ``y`` and the parameters ``beta_1, ...,
+beta_5``::
 
     y = (beta_1 b - beta_5 c) / (1 + beta_2 a + beta_3 b + beta_4 c)
 
-from ``N`` noisy measurements of its inputs ``(a, b, c)`` and output ``y``, by maximum likelihood:
+From ``N`` noisy measurements ``tilde abc_i`` and ``tilde y_i`` of the inputs and of the output,
+the parameters are estimated by maximum likelihood::
 
-    minimize    sum_i (tilde y_i - y_i)^2 + lambda |tilde abc_i - abc_i|^2
+    minimize    sum_i (tilde y_i - y_i)^2 + weight |tilde abc_i - abc_i|^2
     w.r.t.      beta in R^5, abc_i = (a_i, b_i, c_i) in R^3, y_i in R
     subject to  (1 + beta_2 a_i + beta_3 b_i + beta_4 c_i) y_i = beta_1 b_i - beta_5 c_i,
                 beta_min <= beta <= beta_max
 
-with the model written as an equality constraint on the noiseless outputs ``y_i``, which are
-optimization variables. The problem is not convex.
+The noiseless inputs and outputs are optimization variables, and the model is an equality
+constraint on them. The problem is not convex.
 
-The paper times it against ``N``. Each instance draws, as the MATLAB script, the true parameters
-uniformly in ``[2, 3]``, the true inputs uniformly in ``[1, 4]``, and adds to the inputs and to the
-output noise uniform in ``[0, 0.01 / sqrt(lambda)]`` and ``[0, 0.01]`` (``rand``, not ``randn``, in
-the script); ``lambda = 10``, ``beta`` between 1 and 10. The solver starts from ``beta = 3``, the
-measured outputs and, as in the script, the true (noiseless) inputs.
+The paper times it against ``N``. As in its MATLAB script ``hw_model.m``:
 
-The solver options are the MATLAB script's: no multiple of the identity added to the Hessian, no
-affine step.
+- each instance draws the true parameters uniformly in ``[2, 3]`` and the true inputs uniformly in
+  ``[1, 4]``, and adds noise uniform in ``[0, 0.01 / sqrt(weight)]`` to the inputs and in ``[0,
+  0.01]`` to the output;
+- ``weight = 10`` (the paper's ``lambda``), and ``beta`` is between 1 and 10;
+- the solver starts from ``beta = 3``, the measured outputs and the true (noiseless) inputs;
+- it adds no multiple of the identity to the Hessian, and takes no affine step.
 
 Run from the repository root with (``N`` defaults to 100)::
 
@@ -39,7 +40,7 @@ import numpy as np
 
 import pytenscalc as tc
 
-LAMBDA = 10.0
+LAMBDA = 10.0  # the weight of the errors of the inputs
 BETA_BOUNDS = np.array([[1.0, 10.0]] * 5)  # shape: (5, 2), columns beta_min and beta_max
 NOISE = 0.01
 OPTIONS = tc.OptimizeOptions(
@@ -79,21 +80,21 @@ def build(
         classname (str | None): name of the class (default ``hougen_watson_<N>``).
 
     Returns:
-        type: the solver class; parameters ``tilde_abc`` (N x 3), ``tilde_y`` (N), ``lambda`` and
+        type: the solver class; parameters ``tilde_abc`` (N x 3), ``tilde_y`` (N), ``weight`` and
         ``beta_bounds`` (5 x 2); variables ``abc`` (N x 3), ``y`` (N) and ``beta`` (5); outputs
         ``J``, ``beta``, ``abc`` and ``y``.
     """
     # parameters (measured inputs and outputs)
     tilde_abc = tc.variable("tilde_abc", N, 3)
     tilde_y = tc.variable("tilde_y", N)
-    lambda_ = tc.variable("lambda")
+    weight = tc.variable("weight")
     beta_bounds = tc.variable("beta_bounds", 5, 2)
     # optimization variables (noiseless inputs and outputs, model parameters)
     abc = tc.variable("abc", N, 3)
     y = tc.variable("y", N)
     beta = tc.variable("beta", 5)
     # criteria (log-likelihood)
-    J = tc.sum_squares(tilde_y - y) + lambda_ * tc.sum_squares(tilde_abc - abc)
+    J = tc.sum_squares(tilde_y - y) + weight * tc.sum_squares(tilde_abc - abc)
     # constraints
     a, b, c = abc[:, 0], abc[:, 1], abc[:, 2]
     constraints = [
@@ -105,7 +106,7 @@ def build(
         objective=J,
         variables=[abc, y, beta],
         constraints=constraints,
-        parameters=[tilde_abc, tilde_y, lambda_, beta_bounds],
+        parameters=[tilde_abc, tilde_y, weight, beta_bounds],
         outputs={"J": J, "beta": beta, "abc": abc, "y": y},
         options=options,
         backend=backend,
@@ -120,8 +121,7 @@ def set_fixed(solver: Any) -> None:
     Args:
         solver (Any): an instance of the solver class.
     """
-    solver.set_lambda(LAMBDA)
-    solver.set_beta_bounds(BETA_BOUNDS)
+    solver.set(weight=LAMBDA, beta_bounds=BETA_BOUNDS)
 
 
 def set_instance(solver: Any, rng: np.random.Generator, N: int) -> dict[str, np.ndarray]:
@@ -141,11 +141,8 @@ def set_instance(solver: Any, rng: np.random.Generator, N: int) -> dict[str, np.
     y = model_output(abc, beta)  # shape: (N,)
     tilde_abc = abc + NOISE / np.sqrt(LAMBDA) * rng.random((N, 3))  # shape: (N, 3)
     tilde_y = y + NOISE * rng.random(N)  # shape: (N,)
-    solver.set_tilde_abc(tilde_abc)
-    solver.set_tilde_y(tilde_y)
-    solver.set_beta(3 * np.ones(5))
-    solver.set_abc(abc)
-    solver.set_y(tilde_y)
+    solver.set(tilde_abc=tilde_abc, tilde_y=tilde_y)
+    solver.set(beta=3 * np.ones(5), abc=abc, y=tilde_y)
     return {"beta": beta, "abc": abc, "tilde_abc": tilde_abc, "tilde_y": tilde_y}
 
 

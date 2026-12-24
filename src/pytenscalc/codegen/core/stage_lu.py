@@ -24,6 +24,13 @@ Method (:func:`row_matching`):
 The matching works on entries (time linear in the nonzeros, with searches only at the ends of
 runs); its result, the runs, does not grow with the size on the benchmarks (9 runs on
 ``mpcmhe_dcmotor_60_40`` and ``_300_200``). :func:`permuted_blocks` gives the blocks of ``P W``.
+
+A matrix whose pattern is symmetric, as an optimization's Newton matrix, may not need the
+permutation even with zeros on its diagonal: an elimination in a symmetric order with no pivot that
+vanishes (:func:`~pytenscalc.codegen.core.stage_ldl.vanishing_pivot`), as the LDL's, keeps the fill
+of the LDL, which the permutation can multiply. But its pivots are the diagonal entries themselves,
+which may tend to zero (those of a matrix game do, near its solution) where the matched ones do not:
+:func:`matched_stage_factor` takes it only when ``P W`` has stages too, and costs more.
 """
 
 from __future__ import annotations
@@ -46,7 +53,9 @@ from .stage_ldl import (
     _LeftLooking,
     _program,
     block_lines,
+    factor_operations,
     pivot_items,
+    stage_factor,
 )
 
 
@@ -274,6 +283,49 @@ def permuted_blocks(blocks: list[AffineBlock], runs: list[MatchedRun]) -> list[A
                 else:
                     result.append(AffineBlock((row, column), ((step, line.dc),), (stay,)))
     return result
+
+
+def symmetric_pattern(n: int, blocks: list[AffineBlock]) -> bool:
+    """Whether the matrix with the pattern of ``blocks`` has an entry ``(c, r)`` for each entry
+    ``(r, c)``."""
+    entries = {(r, c) for r, row in enumerate(_entries(n, matrix_lines(blocks))) for c in row}
+    return all((c, r) in entries for r, c in entries)
+
+
+def matched_stage_factor(
+    n: int, blocks: list[AffineBlock]
+) -> tuple[list[MatchedRun], list[AffineBlock], StageFactor]:
+    """The row permutation ``P`` of an LU on stages and the elimination of ``P W``.
+
+    When ``P`` of :func:`row_matching` is not the identity (``W`` has structural zeros on its
+    diagonal) and the pattern of ``W`` is symmetric, the identity replaces it, with the eliminations
+    of an LDL, if it takes fewer operations. A matrix whose ``P W`` has no elimination by stages is
+    left to the scalar LU, which chooses its pivots from typical values: in the symmetric order, the
+    LU of a small matrix game divides by diagonal entries that tend to zero near its solution.
+
+    Args:
+        n (int): the matrix's rows (and columns).
+        blocks (list[AffineBlock]): the blocks of ``W``.
+
+    Returns:
+        tuple[list[MatchedRun], list[AffineBlock], StageFactor]: the runs of ``P``, the blocks of
+        ``P W`` and their elimination.
+
+    Raises:
+        NoStages: if the matrix is structurally singular or ``P W`` has no elimination by stages.
+    """
+    runs = row_matching(n, blocks)
+    permuted = permuted_blocks(blocks, runs)
+    factor = stage_factor(n, permuted)
+    identity = [MatchedRun(0, 0, 1, n)]
+    if runs != identity and symmetric_pattern(n, blocks):
+        try:
+            symmetric = stage_factor(n, blocks, ldl=True)
+        except NoStages:
+            return runs, permuted, factor
+        if factor_operations(symmetric) < factor_operations(factor):
+            return identity, blocks, symmetric
+    return runs, permuted, factor
 
 
 # ----------------------------------------------------------------------------------------------

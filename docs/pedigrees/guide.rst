@@ -88,8 +88,10 @@ in any earlier run:
 
 Without the cache, the second loop would redo the four simulations of the first; with
 :func:`functools.cache`, it would redo them in every new run of the script. Changing the function
-``simulate`` changes its key (a hash of its source is part of it), so results of old code are not
-reused; changing only the analysis after it reuses every simulation.
+``simulate`` changes its key (a hash of its source is part of it), so its old results are not
+reused; changing only the analysis after it reuses every simulation. A change to another function
+that ``simulate`` calls is not detected: put a version of that code in the key, with ``extra`` (see
+`What goes in the key`_).
 
 Compared with memoization
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -265,7 +267,10 @@ Some results are files, or objects that cannot be pickled (a compiled library is
 For them, give ``output``, the name of the function's parameter that receives the folder to write
 into, and ``load``, which makes the result from that folder. The function then returns ``None``, or
 a dictionary of information to store in the pedigree (not part of the key). Every call returns
-``load(folder, parameters, entry)``, on a miss and on a hit alike:
+``load(folder, parameters, entry)``, on a miss and on a hit alike: ``folder`` holds the outputs,
+``parameters`` the arguments by name, with the defaults filled in, and ``entry`` is the
+:class:`~pedigrees.Entry`, or ``None`` when the call runs without a cache (see
+`Choosing the cache per call`_):
 
 .. code-block:: python
 
@@ -292,8 +297,8 @@ Choosing the cache per call
 
 ``folder`` and ``name`` can be functions of the parameters (the arguments by name, defaults
 filled in). A ``folder`` function that returns ``None`` runs the function without a cache: then,
-with ``load``, it writes into the argument ``output`` when the caller gives it, else into a new
-temporary folder. A library can expose its cache this way: an argument that turns it off, another
+with ``load``, it writes into the folder that the caller gives in the parameter named by ``output``
+(``folder`` in ``make_table``), else into a new temporary folder. A library can expose its cache this way: an argument that turns it off, another
 that names the entries.
 
 .. code-block:: python

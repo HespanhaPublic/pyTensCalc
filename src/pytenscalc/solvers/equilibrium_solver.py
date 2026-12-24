@@ -20,9 +20,7 @@ Example (a zero-sum matrix game in mixed policies)::
         outputs={"u": u, "d": d, "J": J},
     )
     solver = Solver()
-    solver.set_A(A0)
-    solver.set_u(np.full(5, 1 / 5))
-    solver.set_d(np.full(3, 1 / 3))
+    solver.set(A=A0, u=np.full(5, 1 / 5), d=np.full(3, 1 / 3))
     result = solver.solve()
 """
 

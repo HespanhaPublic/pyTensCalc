@@ -1,6 +1,7 @@
 """Symbolic tensor-valued expressions (port of TensCalc's ``@Tcalculus`` class).
 
-An :class:`Expression` is an immutable node of a directed acyclic graph of tensor operations: each
+An :class:`Expression` is an immutable node of a directed acyclic graph of tensor operations, the
+*expression graph*: each
 node holds direct references to its operands. Structurally identical nodes are recognized by a deterministic structural hash
 (:attr:`Expression.structural_hash`) and by :meth:`Expression.same_as`; dictionaries that need to
 identify identical subexpressions use :attr:`Expression.key`.
@@ -59,6 +60,7 @@ NODE_KINDS: dict[str, str] = {
     "componentwise": "a registered function applied to each entry (parameters: name, parameters)",
     "min2": "the entrywise minimum of two tensors",
     "max2": "the entrywise maximum of two tensors",
+    "where": "a tensor where a scalar condition is nonzero (or, with the parameter False, zero), else 0",
     # shaping
     "subsref": "a subtensor (parameters: the index of each axis)",
     "reshape": "the same entries in another shape",
@@ -216,6 +218,9 @@ class Expression:
         op_parameters (tuple[Any, ...]): per-operand parameters (labels of a tprod, signs of a
             plus).
         structural_hash (int): deterministic hash of the whole subgraph.
+        argument_nonneg (bool): whether the user declared the argument of a function nonnegative
+            (``log(x, nonneg=True)``). It changes no value, so it is not part of the identity of the
+            node.
         order_hash (int): hash of the whole subgraph without its sizes (kinds, numbers of
             dimensions, names, labels and signs). The operands of a product or a sum are sorted by
             it first, so that the same computation at two sizes has the same order, and hence the
@@ -227,6 +232,7 @@ class Expression:
         "_op_parameter_key",
         "_parameter_key",
         "_substitute_cache",
+        "argument_nonneg",
         "kind",
         "op_parameters",
         "operands",
@@ -242,6 +248,7 @@ class Expression:
     op_parameters: tuple[Any, ...]
     structural_hash: int
     order_hash: int
+    argument_nonneg: bool
     _parameter_key: Any
     _op_parameter_key: Any
     _gradient_cache: dict[ExpressionKey, Expression]
@@ -293,6 +300,7 @@ class Expression:
             tuple(operand.order_hash for operand in self.operands),
             self._op_parameter_key if kind in ("tprod", "plus") else "",
         )
+        self.argument_nonneg = False
         self._gradient_cache = {}
         self._substitute_cache = {}
 

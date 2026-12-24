@@ -276,7 +276,7 @@ _REDUCTIONS = frozenset({"min", "max", "min0", "max0", "max_abs", "all", "any", 
 
 # instructions the sparse format computes; the others (from the factorizations) make the node
 # use the dense reference
-_SPARSE_TYPES = _REDUCTIONS | {"sum", "sumprod", "plus_sqr", "div", "componentwise", "abs"}
+_SPARSE_TYPES = _REDUCTIONS | {"sum", "sumprod", "plus_sqr", "div", "componentwise", "abs", "where"}
 
 
 class SparseFormat(ValueFormat):
@@ -427,7 +427,7 @@ class SparseFormat(ValueFormat):
             parameter = None
             if type_ == "sumprod":
                 parameter = table.parameters[instruction][0]
-            elif type_ == "componentwise":
+            elif type_ in ("componentwise", "where"):
                 parameter = table.parameters[instruction]
             computed.setdefault((type_, parameter), []).append((j, instruction))
 
@@ -645,6 +645,8 @@ class ScipyFormat(ValueFormat):
             return "sparse"
         if kind == "componentwise":
             return "sparse" if _keeps_zero(node) else "dense"
+        if kind == "where":
+            return operands[1]
         if kind == "rdivide":
             return "sparse" if operands[0] == "sparse" and operands[1] != "sparse" else "dense"
         if kind == "tprod":
@@ -714,6 +716,8 @@ class ScipyFormat(ValueFormat):
             )
         if kind == "rdivide":
             return f"{target} = runtime.scipy_divide({joined}, {shape!r})"
+        if kind == "where" and storage == "sparse":
+            return f"{target} = runtime.scipy_where({node.parameters}, {joined})"
         if kind == "sum_squares":
             return f"{target} = runtime.scipy_norm2({args[0]})"
         description = self.constant(

@@ -419,6 +419,8 @@ WIDE_EXPRESSIONS = [
     tc.minimum(tc.diag(u), BAND),
     tc.maximum(BAND, BAND.T + tc.diag(u[:4], 1)),
     tc.maximum(BAND, c),
+    tc.where(tc.sum(u), BAND, tc.diag(u)),
+    tc.where(tc.sum(u) - tc.sum(u), tc.log(-u * u), u),
     tc.sum_squares(BAND @ u),
     tc.norminf(BAND),
     tc.norm1(BAND @ u),

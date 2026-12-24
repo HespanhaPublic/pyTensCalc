@@ -1,13 +1,20 @@
-"""The largest eigenvalue of a symmetric matrix as a semidefinite program::
+"""The largest eigenvalue of a symmetric matrix as a semidefinite program.
 
-    min t  subject to  t I - A positive definite
+The largest eigenvalue of ``A`` is the smallest ``t`` that solves::
 
-Its dual matrix ``Lambda`` (the output ``Lambda1_``) is the projection ``v v'`` on the unit
-eigenvector ``v`` of the largest eigenvalue. Both are checked against ``numpy.linalg.eigh``.
+    min t    subject to  t I - A positive definite
+
+At the solution, the dual matrix ``Lambda`` of the constraint (the output ``Lambda1_``) is the
+projection ``v v'`` on the unit eigenvector ``v`` of the largest eigenvalue.
+
+The script draws a random symmetric matrix and checks both against ``numpy.linalg.eigh``.
 
 Run from the repository root with (``n`` defaults to 20)::
 
     uv run python examples/semidefinite/largest_eigenvalue.py [n] [--backend c] [--seed 0]
+
+Reference: L. Vandenberghe and S. Boyd, "Semidefinite Programming", SIAM Review 38(1):49-95, 1996
+(DOI 10.1137/1038003).
 """
 
 from __future__ import annotations
@@ -24,6 +31,31 @@ from sdp_common import OPTIONS, run, solve
 import pytenscalc as tc
 
 
+def build_solver(n: int, backend: str) -> type:
+    """Generate the solver.
+
+    Args:
+        n (int): the size of the matrix.
+        backend (str): the code generator.
+
+    Returns:
+        type: the solver class.
+    """
+    A = tc.variable("A", n, n)
+    t = tc.variable("t")
+    Lambda1 = tc.variable("Lambda1_", n, n)  # the dual matrix of the matrix inequality
+    return tc.optimize(
+        objective=t,
+        variables=[t],
+        constraints=[tc.matrix_ge(t * tc.eye(n, n), A)],
+        parameters=[A],
+        outputs={"t": t, "Lambda": Lambda1},
+        options=OPTIONS,
+        backend=backend,
+        classname=f"sdp_largest_eigenvalue_{n}",
+    )
+
+
 def example(n: int = 20, backend: str = "c", seed: int = 0) -> dict[str, Any]:
     """Solve for a random symmetric ``n x n`` matrix and check the solution.
 
@@ -35,27 +67,15 @@ def example(n: int = 20, backend: str = "c", seed: int = 0) -> dict[str, Any]:
     Returns:
         dict[str, Any]: the summary: Newton steps, solve time, the eigenvalue and the errors.
     """
-    A = tc.variable("A", n, n)
-    t = tc.variable("t")
-    Lambda1 = tc.variable("Lambda1_", n, n)  # the dual matrix of the matrix inequality
-    Solver = tc.optimize(
-        objective=t,
-        variables=[t],
-        constraints=[tc.matrix_ge(t * tc.eye(n, n), A)],
-        parameters=[A],
-        outputs={"t": t, "Lambda": Lambda1},
-        options=OPTIONS,
-        backend=backend,
-        classname=f"sdp_largest_eigenvalue_{n}",
-    )
     rng = np.random.default_rng(seed)
-    A0 = rng.standard_normal((n, n))  # shape: (n, n)
-    A0 = (A0 + A0.T) / 2
+    A = rng.standard_normal((n, n))  # shape: (n, n)
+    A = (A + A.T) / 2
+    Solver = build_solver(n, backend)
     solver = Solver()
     # a strictly feasible start: t above every eigenvalue
-    solver.set(A=A0, t=np.abs(A0).sum() + 1)
+    solver.set(A=A, t=np.abs(A).sum() + 1)
     result, outputs, elapsed = solve(solver)
-    values, vectors = np.linalg.eigh(A0)
+    values, vectors = np.linalg.eigh(A)
     projection = np.outer(vectors[:, -1], vectors[:, -1])  # shape: (n, n)
     return {
         "Newton steps": result.iterations,

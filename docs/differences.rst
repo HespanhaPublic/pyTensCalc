@@ -113,17 +113,24 @@ These apply to minimization and equilibrium; the min-max solver has its own sect
   *(TensCalc)*
 - **Scaling.** The inequalities are scaled (``scale_inequalities``, on by default), and so may be
   the cost (``scale_cost``); [TC]_ leaves these out. *(TensCalc)* The outputs are returned
-  unscaled. *(pyTensCalc)*
+  unscaled, and with ``scale_cost`` the tolerance on the gradient is scaled as the cost, where TensCalc
+  scales only the one on the gap and can stop far from the optimum; a cost that is 0 at the start stops
+  the solver with the reason ``ZERO_COST``. *(pyTensCalc)*
 - **Step size.** The largest step allowed by the linearization of :math:`F`, times 0.99, then
   checked on the true :math:`F`, halving the step as needed, and set to 0 below ``min_step``;
-  [TC]_ computes the largest step from :math:`F` itself. *(TensCalc)*
+  [TC]_ computes the largest step from :math:`F` itself. *(TensCalc)* The first step tried can end on
+  the boundary of the inequalities, where rounding decides their sign: a negative value that is small
+  next to the one just before counts as inside, where TensCalc needs a positive one. *(pyTensCalc)*
 - **Update of the barrier parameter.** :math:`\mu` is multiplied by 0.2 (or raised to the power
   1.5, if smaller) after a long step close to the central path; otherwise it is raised by 1.1 (at most to
   :math:`\mu_0`), with the inequality multipliers reset, when the step is below 0.1, multiplied by
   ``mu_factor_slow`` (0.95) after a step above 0.99 with small equalities (after every
   other step, in equilibria), and left unchanged otherwise; it is divided by 0.95 when no variable
   moves; it never goes below the desired gap divided by twice the number of
-  inequalities. [TC]_ uses the factors 1/3 and 0.75. *(TensCalc)*
+  inequalities. [TC]_ uses the factors 1/3 and 0.75. *(TensCalc)* In ``tc.optimize``, "close" and
+  "small" are relative to :math:`\mu`: the gradient and the equalities may be as large as
+  :math:`10\mu`, where TensCalc (and ``tc.minmax`` and ``tc.equilibrium``) compares them with fixed
+  thresholds. *(pyTensCalc)*
 - **Regularization.** The multiples of the identity added to the Newton matrix are adjusted while
   solving. With ``regularization="curvature"``, the default in TensCalc but not here, they are
   multiplied by 0.75 or 10 (at most :math:`10^2`), from the curvature and the error of the Newton
@@ -135,13 +142,18 @@ These apply to minimization and equilibrium; the min-max solver has its own sect
   ``tc.minmax``). *(pyTensCalc)*
   ``regularization="inertia_refinement"``, the default of ``tc.optimize`` (also available in ``tc.minmax``), adjusts each multiple for
   its own purpose: the Hessian's :math:`\delta_u` from the inertia alone, 0 when it is that of a
-  minimum; the equalities' :math:`\delta_G = \max(10^{-6}\mu, 10^{-12})`, scaled by the sum
-  of the squares of each equality's row of the Jacobian, and raised only when the direction stays inaccurate after iterative refinement. *(pyTensCalc)*
+  minimum; the equalities' :math:`\delta_G = \max(10^{-9}\mu, 10^{-12})` (:math:`10^{-6}\mu` in ``tc.minmax``), scaled by the sum
+  of the squares of each equality's row of the Jacobian (taken as 1 for a row of nearly zero, so that
+  the solver can start where the gradient of an equality is zero), and raised only when the direction
+  stays inaccurate after iterative refinement. *(pyTensCalc)*
 - **Convex problems.** When the rules of disciplined convex programming prove a minimization convex
   (option ``convexity``), the inertia is neither counted nor checked, and the Hessian's multiple
   starts at :math:`10^{-10}` instead of 0. *(pyTensCalc)*
 - **Stopping.** When the multiple added to the Hessian is adjusted, the solver also waits for it to
-  fall below ``regularization_tolerance`` (:math:`10^{-6}`); TensCalc returns its status as a bit mask, where pyTensCalc returns one reason and the values of the
+  fall below ``regularization_tolerance`` (:math:`10^{-6}`). In ``tc.optimize`` with the default
+  ``regularization``, when only this test fails, the :term:`inertia` is computed again with that multiple and a
+  larger one for the equalities, since rounding can choose the sign of a pivot in a direction where the
+  cost is flat *(pyTensCalc)*; TensCalc returns its status as a bit mask, where pyTensCalc returns one reason and the values of the
   exit tests (:class:`~pytenscalc.solvers.result.SolveResult`), and
   ``max_iter`` is 200 by default. *(TensCalc)* A starting point on or outside the boundary of the
   inequalities stops with the reason ``VIOLATED_INEQUALITIES`` instead of producing NaN.
@@ -154,6 +166,9 @@ These apply to minimization and equilibrium; the min-max solver has its own sect
   NaN; ``tc.optimize`` then raises the multiples of the identity (by 10 with ``"curvature"`` and
   ``"inertia"``, as for a wrong inertia with the default rule) and factors again, until the direction is finite, where TensCalc takes the step and stops
   with status 4. *(pyTensCalc)*
+- **Filter line search.** With ``line_search="filter"``, ``tc.optimize`` chooses the step and
+  :math:`\mu` as Ipopt does, and has its restoration phase (:ref:`the explanation <optimization-filter>`).
+  *(pyTensCalc)*
 - **Affine step.** With ``affine_step=True``, each iteration first computes, without taking it, a step along the
   affine direction (the Newton direction with :math:`\mu = 0`), sets :math:`\mu` to
   :math:`\sigma \lambda'F / n_F` with :math:`\sigma` the gap the step would reach relative to the
@@ -234,7 +249,9 @@ Linear algebra
   default). *(pyTensCalc)* Every ordering eliminates a structurally zero diagonal entry only after
   it is filled: the scalar orderings postpone it until one of its neighbours is eliminated, the
   stage orderings that do not are rejected (the matrix is then factored entry by entry), and
-  ``python-sparse`` moves from QDLDL to that fixed ordering once QDLDL meets a zero pivot. [TC]_
+  ``python-sparse`` moves from QDLDL to that fixed ordering once QDLDL meets a zero pivot. When a
+  solution of QDLDL's factors has a large residual, ``python-sparse`` and ``python-scipy`` solve the
+  system again with pivoting. [TC]_
   does nothing of the kind: its SYMAMD ordering avoided these pivots on the paper's soft-margin SVM
   at N = 10, where SuperLU's minimum degree did not. *(pyTensCalc)* The factorization reads only
   the lower triangle. *(pyTensCalc)* The inertia is taken from the signs of ``ldl_d``, which [TC]_
@@ -242,7 +259,8 @@ Linear algebra
 - **LU.** The ordering is chosen with threshold pivoting 0.01 on random values in [1, 1.5]
   *(TensCalc)*, computed with SuperLU *(pyTensCalc)*; [TC]_ uses COLAMD on values in [0, 1]. On
   ``c-blocks``, a matrix with stages is factored by an LU on the stages instead. *(pyTensCalc)*
-- **LU in the C code of the equilibrium solver: perturbed pivots.** As in [TC]_, the pivots of the
+- **LU in the C code of the solvers: perturbed pivots.** This is the default factorization of the
+  equilibrium solver, and an option of the other two. As in [TC]_, the pivots of the
   LU factorization are fixed when the code is generated, chosen from random values of the Newton
   matrix. Near a solution, one of them can cancel to 0 at run time, and [TC]_ then stops with a
   singular Newton matrix (the matrix game of ``test_scaling_is_transparent``, solved to

@@ -101,17 +101,19 @@ through ``Opti`` or ``nlpsol``. The table translates the ``Opti`` stack; ``nlpso
      - ``tc.optimize(..., options=tc.OptimizeOptions(...), backend="c")``, which returns a class;
        ``solver = TheClass()``
    * - ``opti.set_value(p, value)``
-     - ``solver.set_p(value)``, or ``solver.set(p=value, ...)``
+     - ``solver.set(p=value)``
    * - ``opti.set_initial(x, value)``
-     - ``solver.set_x(value)`` (required: there is no default initial value)
+     - ``solver.set(x=value)`` (required: there is no default initial value)
    * - ``sol = opti.solve()``
      - ``result = solver.solve()``; ``result.success`` tells whether it succeeded (it raises no error)
    * - ``sol.value(x)``, ``sol.value(f)``
      - ``solver.get_outputs()["x"]``, for the expressions given as ``outputs={"x": x, ...}``
        when the class is built
    * - ``sol.value(opti.dual(constraint))``
-     - the outputs ``lambda1_``, ``nu1_``, ... (dual variables of the inequalities and equalities,
-       in the order of ``constraints``; see :doc:`guide/optimization`)
+     - an output: create ``lambda1_ = tc.variable("lambda1_", shape)``, with the shape of the first
+       inequality, and list it in ``outputs``; ``lambda2_``, ... are those of the next inequalities, and
+       ``nu1_``, ``nu2_``, ... those of the equalities, counted separately (see
+       :doc:`guide/optimization`, "Special variables in the outputs")
    * - ``ca.mtimes(A, x)``, ``A @ x``; ``A * x``
      - ``A @ x``; ``A * x`` (entry by entry, as in CasADi)
    * - ``ca.sumsqr(e)``, ``ca.dot(a, b)``
@@ -128,8 +130,12 @@ through ``Opti`` or ``nlpsol``. The table translates the ``Opti`` stack; ``nlpso
    * - ``ca.fmax``, ``ca.fmin``
      - ``tc.fmax``, ``tc.fmin`` (``tc.maximum``, ``tc.minimum``), but not smooth: better slack
        variables and inequalities
-   * - ``ca.fabs``, ``ca.norm_1``, ``ca.if_else``
-     - not smooth: slack variables and inequalities
+   * - ``ca.fabs``, ``ca.norm_1``
+     - not smooth: slack variables and inequalities, where the cost pushes the slack down
+       (:ref:`optimization-smoothness`)
+   * - ``ca.if_else(c > 0, a, b)``
+     - no direct counterpart; a smooth approximation is ``w * a + (1 - w) * b`` with
+       ``w = tc.sigmoid(k * c)`` and a large number ``k``
 
 What CasADi has and pyTensCalc does not: functions and integrators inside the graph (``Function``,
 ``integrator``), callbacks, quasi-Newton Hessians, and solvers other than its own (the Hessian is
@@ -203,7 +209,8 @@ The class takes ``backend="c"`` for compiled code, the choice for repeated solve
 **Warm starts.** The solver never changes the values it was given, so each ``solve`` starts from
 the values last set. A warm start sets them from the last solution, as ``opti.set_initial(x,
 sol.value(x))`` does, but must move the start strictly inside the inequalities: here the controls
-at the bounds :math:`\pm 1` are pulled back to :math:`\pm 0.9`.
+at the bounds :math:`\pm 1` are pulled back to :math:`\pm 0.9`. It also needs a small ``mu0``, or the solver
+first moves away from the start (see :ref:`optimization-repeated-solves`).
 
 .. code-block:: python
 
@@ -213,7 +220,7 @@ at the bounds :math:`\pm 1` are pulled back to :math:`\pm 0.9`.
        x=np.hstack([outputs["x"][:, 1:], outputs["x"][:, -1:]]),  # shifted
        u=np.clip(np.append(outputs["u"][1:], 0.0), -0.9, 0.9),  # shifted, inside the bounds
    )
-   result = solver.solve()
+   result = solver.solve(mu0=1e-2)
    print(result.success)  # True
 
 The examples ``examples/mpc_*.py`` compute such warm starts as outputs of the solver itself.
@@ -234,13 +241,16 @@ none of this rewriting: the problem is solved as written, with its derivatives.
    * - ``x = cp.Variable(n)``, ``cp.Variable((n, m))``
      - ``x = tc.variable("x", n)``, ``tc.variable("x", n, m)``, listed in ``variables=[...]``
    * - ``p = cp.Parameter(n)``; ``p.value = value``
-     - ``p = tc.variable("p", n)``, listed in ``parameters=[...]``; ``solver.set_p(value)``
+     - ``p = tc.variable("p", n)``, listed in ``parameters=[...]``; ``solver.set(p=value)``
    * - ``cp.Parameter(n, nonneg=True)``
      - ``tc.variable("p", n, nonneg=True)``
    * - ``cp.Minimize(f)``, ``cp.Maximize(f)``
      - ``objective=f``, ``objective=-f``
    * - ``constraints = [A @ x == b, x >= 0]``
      - the same list, as ``constraints=[...]``
+   * - ``X >> Y``, ``X << Y``
+     - ``tc.matrix_ge(X, Y)``, ``tc.matrix_le(X, Y)`` (:ref:`optimization-semidefinite`); ``X >= Y``
+       is entry by entry, as in CVXPY
    * - ``problem = cp.Problem(objective, constraints)``
      - ``TheClass = tc.optimize(...)``; ``solver = TheClass()``
    * - ``problem.solve(solver=cp.CLARABEL)``
@@ -252,7 +262,8 @@ none of this rewriting: the problem is solved as written, with its derivatives.
      - ``solver.get_outputs()["x"]``, ``solver.get_outputs()["J"]``, for ``outputs={"x": x, "J":
        J}``
    * - ``constraint.dual_value``
-     - the outputs ``lambda1_``, ``nu1_``, ... (see :doc:`guide/optimization`)
+     - an output made with ``tc.variable("lambda1_", shape)`` or ``"nu1_"``, ... (see
+       :doc:`guide/optimization`, "Special variables in the outputs")
    * - ``cp.sum_squares(e)``, ``cp.quad_form(x, P)``
      - ``tc.sum_squares(e)``, ``tc.quad_form(x, P)`` (``tc.sum_squares(x, P)``)
    * - ``cp.multiply(a, b)``, ``cp.square(e)``, ``a @ b``, ``cp.sum(e)``
@@ -300,29 +311,32 @@ In pyTensCalc the 1-norm becomes the sum of slack variables :math:`v` with :math
 
 .. code-block:: python
 
+   def build_solver(m, n):
+       A = tc.variable("A", m, n)
+       b = tc.variable("b", m)
+       gamma = tc.variable("gamma", nonneg=True)
+       x = tc.variable("x", n)
+       v = tc.variable("v", n)  # slack variables of the 1-norm
+       J = tc.sum_squares(A @ x - b) + gamma * tc.sum(v)
+
+       return tc.optimize(
+           objective=J,
+           variables=[x, v],
+           constraints=[x <= v, -v <= x, x <= 1],
+           parameters=[A, b, gamma],
+           outputs={"x": x, "J": J},
+           options=tc.OptimizeOptions(verbose_level=0),
+           classname="Lasso",
+       )
+
+
    m, n = 30, 10
    rng = np.random.default_rng(0)
-   A0, b0 = rng.standard_normal((m, n)), rng.standard_normal(m)
+   A, b = rng.standard_normal((m, n)), rng.standard_normal(m)
 
-   A = tc.variable("A", m, n)
-   b = tc.variable("b", m)
-   gamma = tc.variable("gamma", nonneg=True)
-   x = tc.variable("x", n)
-   v = tc.variable("v", n)  # slack variables of the 1-norm
-   J = tc.sum_squares(A @ x - b) + gamma * tc.sum(v)
-
-   Lasso = tc.optimize(
-       objective=J,
-       variables=[x, v],
-       constraints=[x <= v, -v <= x, x <= 1],
-       parameters=[A, b, gamma],
-       outputs={"x": x, "J": J},
-       options=tc.OptimizeOptions(verbose_level=0),
-       classname="Lasso",
-   )
-
+   Lasso = build_solver(m, n)
    solver = Lasso()
-   solver.set(A=A0, b=b0, gamma=np.array(2.0), x=np.zeros(n), v=np.ones(n))
+   solver.set(A=A, b=b, gamma=np.array(2.0), x=np.zeros(n), v=np.ones(n))
    result = solver.solve()
    print(result.success)  # True
    print(round(float(solver.get_outputs()["J"]), 4))  # 22.0343

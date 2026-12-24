@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import copy
 import functools
+import math
 import time
 from collections.abc import Callable
 from typing import Any
@@ -41,6 +42,7 @@ from .ipm_solver import (
     ADD_EYE_EQ_MAX,
     ADD_EYE_MIN,
     ADD_EYE_U_MAX,
+    DELTA_G_EXIT,
     DELTA_G_FLOOR,
     DELTA_G_GROWTH,
     DELTA_G_MU,
@@ -54,14 +56,17 @@ from .ipm_solver import (
     INERTIA_TRIES,
     MAX_DIRECTION_ERROR,
     MAX_REFINED_ERROR,
+    MINMAX_DELTA_FLOOR,
     MINMAX_INERTIA_TRIES,
     MINMAX_SEPARATE_TRIES,
+    MU_ERROR,
     REPEL_FRACTION,
     REPEL_FRACTION_MIN,
     REPEL_GROWTH,
     STEP_BACK,
     VARIANTS,
     WRONG_INERTIA_HINT,
+    ZERO_PIVOT_TRIES,
     _pivots_desired,
     add_eye_values,
     smallest_multiple,
@@ -286,6 +291,8 @@ def _solve_traced(
     set_add_eye = options.adds_multiples
     adjust_add_eye = options.adjusts_multiples
     use_inertia = options.regularization == "inertia"
+    # the direction is a variable, which the loop computes (_compute_direction)
+    stored_direction = equilibrium or options.factorization == "lu"
     inertia_refinement = options.inertia_refinement
     tolerance_d = getattr(options, "regularization_tolerance_max", np.inf)
     alpha_min = options.min_step
@@ -309,31 +316,37 @@ def _solve_traced(
     violated = jnp.asarray(False)
     if nF > 0:
         violated = ~(obj._get_min_inequality_unscaled() > 0)
-    desired_gap = _scalar(options.gap_tolerance)
+    scale = _scalar(1.0)
     if options.scale_cost:
         obj._scale_cost()
-        desired_gap = obj._get_scale_cost() * options.gap_tolerance
+        scale = obj._get_scale_cost()
+    zero_cost = jnp.isinf(scale)
+    refused = violated | zero_cost
+    desired_gap = scale * options.gap_tolerance
+    desired_gradient = scale * options.gradient_tolerance
     mu_min = _scalar(0.0)
     if nF > 0:
         if options.scale_inequalities:
-            traced.when(~violated, lambda o: o._scale_inequalities())
+            traced.when(~refused, lambda o: o._scale_inequalities())
         obj._set_mu(mu0)
         mu_min = desired_gap / nF / 2
-        traced.when(~violated, lambda o: o._init_dual_inequalities())
+        traced.when(~refused, lambda o: o._init_dual_inequalities())
     if nG > 0:
         if equilibrium or minmax:
-            traced.when(~violated, lambda o: o._init_dual_equalities())
+            traced.when(~refused, lambda o: o._init_dual_equalities())
         else:
-            traced.when(~violated, lambda o: o._init_dual_equalities_least_squares())
+            traced.when(~refused, lambda o: o._init_dual_equalities_least_squares())
 
     # the loop's scalars
     start = {
         # a start that violates the inequalities stops with 0 Newton steps
-        "iteration": jnp.where(violated, 1, 0),
+        "iteration": jnp.where(refused, 1, 0),
         "reason": jnp.where(
-            violated, int(ExitReason.VIOLATED_INEQUALITIES), int(ExitReason.SUCCESS)
+            violated,
+            int(ExitReason.VIOLATED_INEQUALITIES),
+            jnp.where(zero_cost, int(ExitReason.ZERO_COST), int(ExitReason.SUCCESS)),
         ),
-        "done": violated,
+        "done": refused,
         "mu": mu0,
         "add_eye_u": add_eye_u,
         "add_eye_d": add_eye_d,
@@ -342,6 +355,12 @@ def _solve_traced(
         "alpha_dual_eq": 0.0,
         "alpha_dual_ineq": 0.0,
     }
+
+    def get_curvature(o: Any) -> Any:
+        """The curvature along the direction for the multiples set now."""
+        if stored_direction:
+            compute_direction(o)
+        return o._get_curvature()
 
     def raise_while_nan(o: Any, add_eye_u: Any, add_eye_eq: Any) -> tuple[Any, Any]:
         """``ipm_solver._raise_while_nan``: the multiples raised while a zero pivot makes the
@@ -356,9 +375,9 @@ def _solve_traced(
             eq = jnp.minimum(10 * jnp.maximum(c["eq"], ADD_EYE_MIN), ADD_EYE_EQ_MAX)
             o._set_add_eye_u(u)
             o._set_add_eye_eq(eq)
-            return {"curvature": o._get_curvature(), "u": u, "eq": eq}
+            return {"curvature": get_curvature(o), "u": u, "eq": eq}
 
-        c = {"curvature": o._get_curvature(), "u": add_eye_u, "eq": add_eye_eq}
+        c = {"curvature": get_curvature(o), "u": add_eye_u, "eq": add_eye_eq}
         c = _Traced(o).while_loop(condition, body, c)
         return c["u"], c["eq"]
 
@@ -366,7 +385,7 @@ def _solve_traced(
         o._set_add_eye_u(s["add_eye_u"])
         o._set_add_eye_eq(s["add_eye_eq"])
         add_eye_u, add_eye_eq = s["add_eye_u"], s["add_eye_eq"]
-        curvature = o._get_curvature()
+        curvature = get_curvature(o)
         is_nan = jnp.isnan(curvature)  # a zero pivot
         positive = negative = _scalar(-1)
         if use_inertia:
@@ -424,7 +443,7 @@ def _solve_traced(
         return s, ~good & grow, u_grow, eq_grow
 
     refinement_steps, refinement_tolerance = 0, 0.0
-    if equilibrium and options.refines_direction:
+    if options.refines_direction:
         refinement_steps = options.lu_refinement_steps
         refinement_tolerance = options.lu_refinement_tolerance
     elif inertia_refinement:
@@ -432,9 +451,9 @@ def _solve_traced(
         refinement_tolerance = options.refinement_tolerance
 
     def compute_direction(o: Any) -> Any:
-        """The Newton direction (equilibrium, or ``regularization="inertia_refinement"``), refined only while
+        """The Newton direction (equilibrium, LU, or ``regularization="inertia_refinement"``), refined only while
         its residual is large; returns the relative residual (``None`` without refinement in an
-        equilibrium)."""
+        equilibrium or with LU)."""
         o._compute_direction()
         if refinement_steps == 0:
             return o._get_relative_direction_error() if inertia_refinement else None
@@ -455,7 +474,11 @@ def _solve_traced(
         last_u, last_d = s["add_eye_u"], s["add_eye_d"]
         tries = MINMAX_SEPARATE_TRIES if minmax else INERTIA_TRIES
         convex = options.skips_inertia
+        # as smallest_multiple with the scale of the cost, a traced value here
         floor = smallest_multiple(options, minmax)
+        if floor and options.scale_cost:
+            largest = smallest_multiple(options, minmax, math.inf)
+            floor = jnp.minimum(options.threshold(MINMAX_DELTA_FLOOR) * scale, largest)
         if minmax:
             assert inertia_desired is not None
             positive, negative, positive_d, negative_d = _pivots_desired(inertia_desired)
@@ -464,7 +487,7 @@ def _solve_traced(
 
         def first(last: Any) -> Any:
             smaller = last / DELTA_U_SHRINK
-            return jnp.where(smaller >= max(DELTA_U_MIN, floor), smaller, floor)
+            return jnp.where(smaller >= jnp.maximum(DELTA_U_MIN, floor), smaller, floor)
 
         def larger(delta: Any, last: Any, growths: Any) -> Any:
             first = (growths == 1) & (last <= floor)
@@ -511,14 +534,19 @@ def _solve_traced(
                 set_multiples(o, c)
                 return c
 
+            # a convex problem gets more tries, only for a zero pivot
+            attempts = ZERO_PIVOT_TRIES if convex else DELTA_G_TRIES
+
             def direction(o: Any, c: Any) -> Any:
                 error = compute_direction(o)
                 stop = (
                     (error <= MAX_REFINED_ERROR)
-                    | (c["retry"] == DELTA_G_TRIES)
+                    | (c["retry"] == attempts)
+                    | ((c["retry"] >= DELTA_G_TRIES) & ~jnp.isnan(error))
                     | (eq >= ADD_EYE_EQ_MAX)
                 )
-                eq_next = jnp.where(stop, eq, DELTA_G_GROWTH * eq)
+                kept = stop | (c["retry"] >= DELTA_G_TRIES)
+                eq_next = jnp.where(kept, eq, DELTA_G_GROWTH * eq)
                 o._set_add_eye_eq(eq_next)
                 if convex:  # a zero pivot, that the counts would have shown
                     singular = ~stop & jnp.isnan(error)
@@ -539,7 +567,10 @@ def _solve_traced(
             "growths_d": 0,
             "add_eye_u": first(last_u),
             "add_eye_d": first(last_d) if minmax else last_d,
-            "add_eye_eq": jnp.maximum(DELTA_G_MU * (s["mu"] if nF > 0 else 0.0), DELTA_G_FLOOR),
+            "add_eye_eq": jnp.maximum(
+                DELTA_G_MU["minmax" if minmax else "optimize"] * (s["mu"] if nF > 0 else 0.0),
+                DELTA_G_FLOOR,
+            ),
         }
         set_multiples(o, c)
         c = _Traced(o).while_loop(lambda c: ~c["stop"], body, c)
@@ -639,7 +670,7 @@ def _solve_traced(
             ineq = o._get_min_inequality()
             alpha = STEP_BACK * alpha
             o._set_alpha_primal(alpha)
-            ineq1 = jnp.where(ineq > 0, o._get_min_inequality(), jnp.nan)
+            ineq1 = o._get_min_inequality()
 
             def backtrack(o: Any, _: Any) -> Any:
                 o._set_alpha_primal(alpha_min / STEP_BACK)
@@ -670,7 +701,8 @@ def _solve_traced(
                 alpha = _Traced(o).cond(ineq > 0, halve, lambda o, _: 0.0)
                 return alpha, jnp.isnan(ineq)
 
-            inside = (ineq > 0) & (ineq1 > ineq / 10)
+            # rounding decides the sign on the boundary (ipm_solver.py)
+            inside = (ineq > -1e-6 * ineq1) & (ineq1 > jnp.maximum(ineq / 10, 0.0))
             return _Traced(o).cond(~inside, backtrack, lambda o, _: (alpha, False))
 
         alpha, is_nan = _Traced(o).cond(alpha_top >= alpha_min, search, lambda o, _: (0.0, False))
@@ -696,7 +728,7 @@ def _solve_traced(
                 return move(o, {**s, "add_eye_u": add_eye_u, "add_eye_eq": add_eye_eq})
 
             return _Traced(o).cond(grow_now, grow, move, s)
-        elif equilibrium:
+        elif stored_direction:
             compute_direction(o)
         return move(o, s)
 
@@ -723,10 +755,15 @@ def _solve_traced(
             o._set_alpha_dual_inequalities(alpha_dual_ineq_)
             o._update_primal_dual()
             mu = s["mu"]
-            small_grad = norminf_grad <= max(
-                1e-4 if variant == "optimize" else 1e-3, options.gradient_tolerance
+            mu_error = MU_ERROR[variant] * mu
+            small_grad = norminf_grad <= jnp.maximum(
+                jnp.maximum(1e-4 if variant == "optimize" else 1e-3, desired_gradient), mu_error
             )
-            small_eq = True if nG == 0 else norminf_eq <= max(1e-5, options.equalities_tolerance)
+            small_eq = (
+                True
+                if nG == 0
+                else norminf_eq <= jnp.maximum(max(1e-5, options.equalities_tolerance), mu_error)
+            )
             aggressive = (alpha_primal > alpha_max / 2) & small_grad & small_eq
             restart = ~aggressive & (alpha_primal < 0.1)
             conservative = ~aggressive & ~restart
@@ -763,6 +800,21 @@ def _solve_traced(
 
         return _Traced(o).cond(is_nan, stop_nan, update, s)
 
+    def right_inertia_at_exit(o: Any, multiple: Any) -> Any:
+        """``ipm_solver._right_inertia_at_exit``; ``multiple`` is one of ``DELTA_G_EXIT``."""
+        o._set_add_eye_u(options.regularization_tolerance)
+        right = jnp.asarray(False)
+        for delta_g in DELTA_G_EXIT:
+            delta_g = jnp.where(right, multiple, options.threshold(delta_g))
+            o._set_add_eye_eq(delta_g)
+            counts = [jnp.nan_to_num(v, nan=0.0) for v in o._get_hessian_inertia()]
+            right = right | (
+                (counts[0].astype(INT) == positive_desired)
+                & (counts[1].astype(INT) == negative_desired)
+            )
+            multiple = delta_g
+        return right
+
     def iteration(o: Any, s: dict[str, Any]) -> dict[str, Any]:
         s = {**s, "iteration": s["iteration"] + 1}
         norminf_grad = o._get_norminf_gradient()
@@ -770,7 +822,7 @@ def _solve_traced(
         gap = ineq = dual = _scalar(1.0)
         if nF > 0:
             gap, ineq, dual = o._get_gap_min_inequality_min_dual()
-        converged = norminf_grad <= options.gradient_tolerance
+        converged = norminf_grad <= desired_gradient
         if nF > 0:
             converged = converged & (gap <= desired_gap)
         if nG > 0:
@@ -779,6 +831,21 @@ def _solve_traced(
             small = s["add_eye_u"] <= options.regularization_tolerance
             if minmax:
                 small = small & (s["add_eye_d"] <= tolerance_d)
+            if inertia_refinement and not (minmax or options.skips_inertia):
+                small = _Traced(o).cond(
+                    converged & ~small,
+                    right_inertia_at_exit,
+                    lambda o, multiple: small,
+                    _scalar(options.threshold(DELTA_G_EXIT[0])),
+                )
+                s = {
+                    **s,
+                    "add_eye_u": jnp.where(
+                        small,
+                        jnp.minimum(s["add_eye_u"], options.regularization_tolerance),
+                        s["add_eye_u"],
+                    ),
+                }
             converged = converged & small
         conditions = [s["iteration"] > max_iter, jnp.isnan(norminf_grad)]
         reasons = [int(ExitReason.MAX_ITERATIONS), int(ExitReason.NAN)]
@@ -803,6 +870,7 @@ def _solve_traced(
 
     values = {name: nan for name in VALUES}
     values["gradient"] = obj._get_norminf_gradient()
+    values["gradient_tolerance"] = desired_gradient
     if nG > 0:
         values["equalities"] = obj._get_norminf_equalities()
     if nF > 0:
@@ -819,6 +887,14 @@ def _solve_traced(
         # a stationary point is a local solution only with its inertia (not in TensCalc)
         wrong = obj._get_wrong_inertia() > 0  # NaN: the factorization failed, not checked
         solved = reason == int(ExitReason.SUCCESS)
+        if inertia_refinement and not (minmax or options.skips_inertia):
+            # the rounding error of a flat direction
+            wrong = wrong & ~traced.cond(
+                solved & wrong,
+                right_inertia_at_exit,
+                lambda o, multiple: jnp.asarray(False),
+                _scalar(options.threshold(DELTA_G_EXIT[0])),
+            )
         reason = jnp.where(solved & wrong, int(ExitReason.WRONG_INERTIA), reason)
     # the loop stops at the start of an iteration, or inside it before the step
     return {"reason": reason, "iterations": iterations - 1, **values}

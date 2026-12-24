@@ -1,27 +1,29 @@
-"""Port of TensCalc's example ``examples/slseq.m``: least squares with equality and inequality
-constraints.
+"""Least squares with equality and inequality constraints.
 
-Finds the vector ``x`` (size ``n = 800``) that minimizes ``J(x) = |A x - b|^2``, with ``A`` of size
-``N x n`` (``N = 10000``):
+The variable is the vector ``x``, with ``n = 800`` entries; the data are ``A``, of size ``N x n``
+with ``N = 10000``, and ``b``::
 
-1. unconstrained, with numpy's least squares (MATLAB's ``\\``) and with a pytenscalc solver;
-2. subject to ``C x == d`` (``m = 40`` equalities), checked against the KKT system;
-3. subject to ``-0.02 <= x <= 0.02``;
-4. subject to ``C x == d`` and ``-0.02 <= x <= 0.02``;
+    minimize  J(x) = |A x - b|^2
 
-checked against SciPy's ``lsq_linear`` (3) and ``minimize`` (trust-constr) (4).
+The script solves four problems, each twice:
 
-The data are the same as in MATLAB: ``RandomState(5489)`` is MATLAB's ``mt19937ar`` stream with
-seed 0, and MATLAB fills matrices column by column. As in the MATLAB example, which uses
-``class2optimizeCS``, the solvers run on a Python backend, and each is called twice; here on
-``python-sparse``, 3 times faster per Newton step than the dense ``python``.
+1. without constraints, checked against numpy's least squares;
+2. subject to the ``m = 40`` equalities ``C x == d``, checked against the solution of the
+   optimality conditions, a linear system;
+3. subject to ``-0.02 <= x <= 0.02``, checked against SciPy's ``lsq_linear``;
+4. subject to both, checked against SciPy's ``minimize`` (trust-constr).
+
+This is a port of TensCalc's ``examples/slseq.m``. As there, the solvers are not compiled: they use
+a Python backend, here ``python-sparse``, 3 times faster per Newton step than the dense ``python``.
+The data are the same as MATLAB's: ``RandomState(5489)`` is MATLAB's ``mt19937ar`` stream with seed
+0, and the matrices are filled column by column.
 
 Run from the repository root with::
 
     uv run python examples/slseq.py [--plot [FOLDER]] [--show]
 
-With ``--plot``, the script also saves the MATLAB example's figure: the entries of the solution with
-equality constraints against those of the solutions with inequality constraints, and with both.
+With ``--plot``, the script also saves a figure: the entries of the solution with equality
+constraints against those of the solutions with inequality constraints, and with both.
 """
 
 from __future__ import annotations
@@ -58,6 +60,44 @@ def matlab_rand(stream: np.random.RandomState, *shape: int) -> np.ndarray:
         np.ndarray: the array, of the given shape.
     """
     return stream.random_sample(shape[::-1]).T
+
+
+def build_solver(N: int, n: int, m: int, equality: bool, inequality: bool) -> type:
+    """Generate the solver of one of the four problems.
+
+    Args:
+        N (int): number of rows of ``A``.
+        n (int): number of entries of ``x``.
+        m (int): number of equalities.
+        equality (bool): whether the problem has the constraint ``C x == d``.
+        inequality (bool): whether it has the constraints ``-0.02 <= x <= 0.02``.
+
+    Returns:
+        type: the solver class; parameters ``A`` (N x n), ``b`` (N) and, with constraints, ``C``
+        (m x n) and ``d`` (m); variable ``x`` (n); outputs ``J`` and ``x``.
+    """
+    A = tc.variable("A", N, n)
+    b = tc.variable("b", N)
+    C = tc.variable("C", m, n)
+    d = tc.variable("d", m)
+    x = tc.variable("x", n)
+    y = A @ x - b
+    J = tc.sum_squares(y)
+    constraints = []
+    if equality:
+        constraints += [C @ x - d == 0]
+    if inequality:
+        constraints += [x >= -0.02, x <= 0.02]
+    return tc.optimize(
+        objective=J,
+        variables=[x],
+        constraints=constraints,
+        parameters=[A, b, C, d] if constraints else [A, b],
+        outputs={"J": J, "x": x},
+        options=OPTIONS,
+        backend=BACKEND,
+        classname=f"tmp_minsls{'eq' if equality else ''}{'in' if inequality else ''}",
+    )
 
 
 def solve_twice(solver: OptimizerMixin, max_iter: int) -> tc.SolveResult:
@@ -122,54 +162,36 @@ def main() -> None:
     m = 40
     print(f"N = {N}, n = {n}, m = {m}")
 
-    # construction of the objective function
-    A = tc.variable("A", N, n)
-    b = tc.variable("b", N)
-    C = tc.variable("C", m, n)
-    d = tc.variable("d", m)
-    x = tc.variable("x", n)
-    eq = C @ x - d
-    y = A @ x - b
-    J = tc.sum_squares(y)
-
     stream = np.random.RandomState(5489)  # MATLAB's RandStream('mt19937ar','Seed',0)
-    this_A = matlab_rand(stream, N, n)  # shape: (N, n)
-    this_b = matlab_rand(stream, N)  # shape: (N,)
-    this_C = matlab_rand(stream, m, n)  # shape: (m, n)
-    this_d = matlab_rand(stream, m)  # shape: (m,)
+    A = matlab_rand(stream, N, n)  # shape: (N, n)
+    b = matlab_rand(stream, N)  # shape: (N,)
+    C = matlab_rand(stream, m, n)  # shape: (m, n)
+    d = matlab_rand(stream, m)  # shape: (m,)
     x0 = 0.01 * matlab_rand(stream, n)  # shape: (n,)
 
-    scale = np.linalg.norm(this_b)
-    this_b = this_b / scale
-    this_A = this_A / scale
-    scale = np.linalg.norm(this_d)
-    this_d = this_d / scale
-    this_C = this_C / scale
-    data = {"A": this_A, "b": this_b, "C": this_C, "d": this_d}
+    scale = np.linalg.norm(b)
+    b = b / scale
+    A = A / scale
+    scale = np.linalg.norm(d)
+    d = d / scale
+    C = C / scale
+    data = {"A": A, "b": b, "C": C, "d": d}
 
     def cost(z: np.ndarray) -> float:
-        return float(np.linalg.norm(this_A @ z - this_b) ** 2)
+        return float(np.linalg.norm(A @ z - b) ** 2)
 
     # unconstrained minimization with numpy (MATLAB's mldivide)
     print("Unconstrained minimization using numpy.linalg.lstsq (mldivide)")
     start = time.perf_counter()
-    xm, *_ = np.linalg.lstsq(this_A, this_b, rcond=None)
+    xm, *_ = np.linalg.lstsq(A, b, rcond=None)
     print(f"Elapsed time = {1000 * (time.perf_counter() - start):.3f}ms")
     print(f"\tcost = {cost(xm):g}")
 
     # unconstrained minimization
     print("\nUnconstrained minimization")
-    Solver = tc.optimize(
-        objective=J,
-        variables=[x],
-        parameters=[A, b],
-        outputs={"J": J, "x": x},
-        options=OPTIONS,
-        backend=BACKEND,
-        classname="tmp_minslsu",
-    )
+    Solver = build_solver(N, n, m, equality=False, inequality=False)
     solver = Solver()
-    solver.set(A=this_A, b=this_b, x=x0)
+    solver.set(A=A, b=b, x=x0)
     solve_twice(solver, max_iter=100)
     outputs = solver.get_outputs()
     xu_star = outputs["x"]
@@ -178,16 +200,7 @@ def main() -> None:
 
     # minimization with linear equality constraints
     print("\nMinimization with linear equality constraints")
-    Solver = tc.optimize(
-        objective=J,
-        variables=[x],
-        constraints=[eq == 0],
-        parameters=[A, b, C, d],
-        outputs={"J": J, "x": x},
-        options=OPTIONS,
-        backend=BACKEND,
-        classname="tmp_minslsceq",
-    )
+    Solver = build_solver(N, n, m, equality=True, inequality=False)
     solver = Solver()
     solver.set(**data, x=x0)
     solve_twice(solver, max_iter=100)
@@ -195,22 +208,13 @@ def main() -> None:
     xu_star = outputs["x"]
     print(f"cost = {outputs['J']:g}")
     # closed form: KKT system of min |A x - b|^2 subject to C x = d
-    kkt = np.block([[2 * this_A.T @ this_A, this_C.T], [this_C, np.zeros((m, m))]])
-    reference = np.linalg.solve(kkt, np.concatenate([2 * this_A.T @ this_b, this_d]))[:n]
+    kkt = np.block([[2 * A.T @ A, C.T], [C, np.zeros((m, m))]])
+    reference = np.linalg.solve(kkt, np.concatenate([2 * A.T @ b, d]))[:n]
     np.testing.assert_allclose(xu_star, reference, atol=1e-6)
 
     # minimization with inequality constraints
     print("\nConstrained minimization with inequality constraints")
-    Solver = tc.optimize(
-        objective=J,
-        variables=[x],
-        constraints=[x >= -0.02, x <= 0.02],
-        parameters=[A, b, C, d],
-        outputs={"J": J, "x": x},
-        options=OPTIONS,
-        backend=BACKEND,
-        classname="tmp_minslscin",
-    )
+    Solver = build_solver(N, n, m, equality=False, inequality=True)
     solver = Solver()
     solver.set(**data, x=x0)
     solve_twice(solver, max_iter=100)
@@ -220,23 +224,14 @@ def main() -> None:
     print(f"cost = {outputs['J']:g}")
     print(f"min(x) = {xc_star.min():.4f}")
     print(f"max(x) = {xc_star.max():.4f}")
-    print(f"|C x - d| = {np.linalg.norm(this_C @ xc_star - this_d):.4f}")
-    reference = scipy.optimize.lsq_linear(this_A, this_b, bounds=(-0.02, 0.02), tol=1e-12)
+    print(f"|C x - d| = {np.linalg.norm(C @ xc_star - d):.4f}")
+    reference = scipy.optimize.lsq_linear(A, b, bounds=(-0.02, 0.02), tol=1e-12)
     print(f"SciPy's lsq_linear: cost = {cost(reference.x):g}")
     assert abs(outputs["J"] - cost(reference.x)) < 1e-4
 
     # minimization with equality and inequality constraints
     print("\nConstrained minimization with equality & inequality constraints")
-    Solver = tc.optimize(
-        objective=J,
-        variables=[x],
-        constraints=[eq == 0, x >= -0.02, x <= 0.02],
-        parameters=[A, b, C, d],
-        outputs={"J": J, "x": x},
-        options=OPTIONS,
-        backend=BACKEND,
-        classname="tmp_minslsceqin",
-    )
+    Solver = build_solver(N, n, m, equality=True, inequality=True)
     solver = Solver()
     solver.set(**data, x=x0)
     solve_twice(solver, max_iter=30)
@@ -245,18 +240,18 @@ def main() -> None:
     print(f"cost = {outputs['J']:g}")
     print(f"min(x) = {xc_star.min():.4f}")
     print(f"max(x) = {xc_star.max():.4f}")
-    print(f"|C x - d| = {np.linalg.norm(this_C @ xc_star - this_d):.4g}")
+    print(f"|C x - d| = {np.linalg.norm(C @ xc_star - d):.4g}")
     # the same quadratic program with SciPy, from the Gram matrix
-    gram = this_A.T @ this_A  # shape: (n, n)
-    linear = this_A.T @ this_b  # shape: (n,)
+    gram = A.T @ A  # shape: (n, n)
+    linear = A.T @ b  # shape: (n,)
     # SciPy's documentation allows arrays for lb and ub, but its type hints say float
     equality = scipy.optimize.LinearConstraint(
-        this_C,
-        this_d,  # pyright: ignore[reportArgumentType]
-        this_d,  # pyright: ignore[reportArgumentType]
+        C,
+        d,  # pyright: ignore[reportArgumentType]
+        d,  # pyright: ignore[reportArgumentType]
     )
     reference = scipy.optimize.minimize(
-        lambda z: z @ gram @ z - 2 * linear @ z + this_b @ this_b,
+        lambda z: z @ gram @ z - 2 * linear @ z + b @ b,
         np.zeros(n),
         jac=lambda z: 2 * gram @ z - 2 * linear,
         hess=lambda z: 2 * gram,

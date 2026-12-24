@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import shutil
+import tracemalloc
 
 import numpy as np
 import pytest
@@ -146,7 +147,7 @@ def test_vanishing_pivot_is_postponed() -> None:
     from pytenscalc.codegen.core.orderings import postpone_vanishing_pivots
 
     rows = _rank_one_fill()
-    typical = factorizations._typical_sparse(rows)
+    typical = factorizations._typical_values(rows)
     order = np.array([0, 1, 2, 3])
     assert abs(_pivots(typical.toarray(), order)[2]) < 1e-12
     changed, moved = postpone_vanishing_pivots(typical, order)
@@ -164,3 +165,16 @@ def test_vanishing_pivot_warns() -> None:
     with pytest.warns(VanishingPivotWarning, match="1 pivot"):
         order = factorizations._without_vanishing_pivots(_rank_one_fill(), np.arange(4))
     assert order.tolist() == [0, 1, 3, 2]
+
+
+def test_orderings_store_no_dense_matrix() -> None:
+    """The orderings of an LDL and an LU take memory proportional to the nonzeros: far less than
+    one dense matrix (200 MB here; several of them took over 5 GB for a matrix of size 17000)."""
+    n = 5000
+    rows = [{j: 3 * i + j - i + 1 for j in range(max(i - 1, 0), min(i + 2, n))} for i in range(n)]
+    for ordering in (factorizations._symmetric_ordering, factorizations._lu_ordering):
+        tracemalloc.start()
+        ordering(rows)
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        assert peak < 20e6

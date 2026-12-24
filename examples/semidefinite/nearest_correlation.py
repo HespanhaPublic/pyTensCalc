@@ -1,17 +1,25 @@
-"""The nearest correlation matrix: for a symmetric matrix ``G`` (for example a correlation matrix
-estimated from incomplete data, which need not be positive semidefinite)::
+"""The correlation matrix nearest to a given symmetric matrix.
 
-    min |X - G|^2  subject to  diag(X) = 1,  X positive semidefinite
+A correlation matrix is positive semidefinite, with ones on the diagonal. One estimated from
+incomplete data may not be positive semidefinite, and this problem repairs it. For a symmetric
+matrix ``G``::
 
-``X`` is a symmetric matrix with a constant unit diagonal (``tc.symmetric_from``): its unknowns are
-the entries below the diagonal, and ``diag(X) = 1`` needs no constraint. Checked against Higham's
-alternating projections with Dykstra's correction (N. J. Higham, "Computing the nearest
-correlation matrix: a problem from finance", IMA J. Numer. Anal., 2002), run to a tight
-tolerance.
+    min |X - G|^2    subject to  diag(X) = 1,  X positive semidefinite
+
+where the norm is the square root of the sum of the squares of the entries.
+
+The matrix ``X`` is symmetric with a constant unit diagonal (``tc.symmetric_from``): the variables
+are the entries below the diagonal, and ``diag(X) = 1`` needs no constraint.
+
+The script draws a random ``G`` and checks ``X`` against Higham's alternating projections with
+Dykstra's correction, run to a tight tolerance.
 
 Run from the repository root with (``n`` defaults to 10)::
 
     uv run python examples/semidefinite/nearest_correlation.py [n] [--backend c] [--seed 0]
+
+Reference: N. J. Higham, "Computing the nearest correlation matrix: a problem from finance", IMA
+Journal of Numerical Analysis 22(3):329-343, 2002 (DOI 10.1093/imanum/22.3.329).
 """
 
 from __future__ import annotations
@@ -54,6 +62,31 @@ def higham(G: np.ndarray, tolerance: float = 1e-12, max_iter: int = 100_000) -> 
     return Y
 
 
+def build_solver(n: int, backend: str) -> type:
+    """Generate the solver.
+
+    Args:
+        n (int): the size of the matrix.
+        backend (str): the code generator.
+
+    Returns:
+        type: the solver class.
+    """
+    G = tc.variable("G", n, n)
+    x = tc.variable("x", n * (n - 1) // 2)  # the entries below the diagonal
+    X = tc.symmetric_from(tc.ones(n), x)  # the matrix, with unit diagonal
+    return tc.optimize(
+        objective=tc.sum_squares(X - G),
+        variables=[x],
+        constraints=[tc.matrix_ge(X, tc.zeros(n, n))],
+        parameters=[G],
+        outputs={"X": X},
+        options=OPTIONS,
+        backend=backend,
+        classname=f"sdp_nearest_correlation_{n}",
+    )
+
+
 def example(n: int = 10, backend: str = "c", seed: int = 0) -> dict[str, Any]:
     """Solve for a random symmetric matrix with unit diagonal and check the solution.
 
@@ -66,32 +99,20 @@ def example(n: int = 10, backend: str = "c", seed: int = 0) -> dict[str, Any]:
         dict[str, Any]: the summary: Newton steps, solve time, the smallest eigenvalue of ``G``,
         the distance and the error of ``X``.
     """
-    G = tc.variable("G", n, n)
-    x = tc.variable("x", n * (n - 1) // 2)  # the entries below the diagonal
-    X = tc.symmetric_from(tc.ones(n), x)  # the matrix, with unit diagonal
-    Solver = tc.optimize(
-        objective=tc.sum_squares(X - G),
-        variables=[x],
-        constraints=[tc.matrix_ge(X, tc.zeros(n, n))],
-        parameters=[G],
-        outputs={"X": X},
-        options=OPTIONS,
-        backend=backend,
-        classname=f"sdp_nearest_correlation_{n}",
-    )
     rng = np.random.default_rng(seed)
-    G0 = rng.uniform(-1, 1, (n, n))
-    G0 = (G0 + G0.T) / 2  # shape: (n, n), symmetric
-    np.fill_diagonal(G0, 1)
-    expected = higham(G0)
+    G = rng.uniform(-1, 1, (n, n))
+    G = (G + G.T) / 2  # shape: (n, n), symmetric
+    np.fill_diagonal(G, 1)
+    expected = higham(G)
+    Solver = build_solver(n, backend)
     solver = Solver()
-    solver.set(G=G0, x=np.zeros(n * (n - 1) // 2))  # X = I is strictly feasible
+    solver.set(G=G, x=np.zeros(n * (n - 1) // 2))  # X = I is strictly feasible
     result, outputs, elapsed = solve(solver)
     return {
         "Newton steps": result.iterations,
         "solve time (ms)": 1e3 * elapsed,
-        "smallest eigenvalue of G": float(np.linalg.eigvalsh(G0)[0]),
-        "distance |X - G|": float(np.linalg.norm(outputs["X"] - G0)),
+        "smallest eigenvalue of G": float(np.linalg.eigvalsh(G)[0]),
+        "distance |X - G|": float(np.linalg.norm(outputs["X"] - G)),
         "error of X": float(np.abs(outputs["X"] - expected).max()),
     }
 

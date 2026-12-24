@@ -2,7 +2,7 @@ Numerical computations
 ======================
 
 A *computation* is a set of expressions that are evaluated many times, for different values of
-the variables they use. pyTensCalc organizes it as a dependency graph: its roots are the input
+the variables they use. pyTensCalc organizes it as a graph: its roots are the input
 variables, whose values the user sets, and its leaves are the output expressions, whose values the
 user gets. From this graph, pyTensCalc generates a class, in Python or in C, with one method per
 input and one per group of outputs. The class recomputes a value only when an input it depends on
@@ -12,7 +12,8 @@ The :term:`interior-point <interior-point method>` solvers of the next chapter, 
 each solver is a generated computation, with the solver's iteration added on top. This chapter is
 for computations other than those solvers (and for optimization methods other than interior-point
 ones); a reader whose main goal is constrained optimization can skip it and go to
-:doc:`optimization`. :doc:`../tenscalc-users` lists how computations differ from TensCalc's.
+:doc:`optimization`. The lessons of :doc:`/examples/code-generator` teach the same steps on three
+problems. :doc:`../tenscalc-users` lists how computations differ from TensCalc's.
 
 Defining a computation
 ----------------------
@@ -28,9 +29,13 @@ from :mod:`pytenscalc.codegen`, collects three kinds of declarations:
   the values of expressions to variables, for example to take one step of an iteration.
 
 Each declaration becomes a method of the generated class, with the name given in the declaration.
-The following computation evaluates the cost :math:`J(x) = \|Ax - b\|^2` of a least-squares
-problem, its :term:`gradient` :math:`g` and :term:`Hessian` :math:`H` with respect to :math:`x` (see
-:ref:`operations-derivatives`), and takes a :term:`Newton step` :math:`x \leftarrow x - H^{-1} g`:
+As an example, take a least-squares problem: given :math:`A` and :math:`b`, find the :math:`x` that
+minimizes :math:`J(x) = \|Ax - b\|^2`. The following computation evaluates the cost :math:`J`, its
+:term:`gradient` :math:`g` and its :term:`Hessian` :math:`H` with respect to :math:`x` (see
+:ref:`operations-derivatives`). It also replaces :math:`x` by :math:`x - H^{-1} g`, a
+:term:`Newton step`: since :math:`J` is quadratic, this one step reaches the minimum from any
+:math:`x`. The step is computed by factoring :math:`H` and solving a linear system
+(:ref:`operations-linear-systems`), not by inverting :math:`H`:
 
 .. code-block:: python
 
@@ -71,11 +76,12 @@ otherwise code generation raises a :class:`ValueError`.
 Dependency groups and lazy recomputation
 ----------------------------------------
 
-Before generating code, pyTensCalc builds the graph of the computation, with
-:meth:`~pytenscalc.codegen.core.computation.Computation.graph`: the table of the unique nodes the gets
-and copies need (a subexpression used twice is computed once), divided into *dependency groups*.
-Nodes that depend on the same inputs and are needed by the same gets and copies form a group, and
-the generated code computes a group as a whole, as TensCalc does.
+Often only some of the inputs change between two evaluations, and the values that do not depend on
+them need not be computed again. To know which, pyTensCalc builds the *tensor graph* of the
+computation, with :meth:`~pytenscalc.codegen.core.computation.Computation.graph`: each of its nodes is
+one operation on whole tensors, and an operation that appears twice in the formulas is one node,
+computed once. Nodes that depend on the same inputs and are needed by the same gets and copies form a
+*dependency group*, which the generated code computes as a whole.
 
 Each group has a flag that says whether its values are up to date:
 
@@ -85,7 +91,50 @@ Each group has a flag that says whether its values are up to date:
   groups that depend on the variables it assigned.
 
 So a value is computed only when a get or a copy asks for it, and recomputed only after one of
-the inputs it depends on has changed. The groups that the get ``get_gH`` needs show this:
+the inputs it depends on has changed. The computation above has eight groups, numbered from 0:
+
+.. list-table:: Dependency groups of the least-squares computation
+   :header-rows: 1
+   :widths: 1 4 2 4
+
+   * - Group
+     - What it computes
+     - Inputs
+     - Needed by
+   * - 0
+     - :math:`Ax`
+     - ``A``, ``x``
+     - ``get_J``, ``get_gH``, ``newton_step``
+   * - 1
+     - :math:`Ax - b`
+     - ``A``, ``b``, ``x``
+     - ``get_J``, ``get_gH``, ``newton_step``
+   * - 2
+     - the cost :math:`J`
+     - ``A``, ``b``, ``x``
+     - ``get_J``
+   * - 3
+     - the constant 2 of the derivatives
+     - none
+     - ``get_gH``, ``newton_step``
+   * - 4
+     - the gradient :math:`g = 2A^\top(Ax - b)`
+     - ``A``, ``b``, ``x``
+     - ``get_gH``, ``newton_step``
+   * - 5
+     - the Hessian :math:`H = 2A^\top A`
+     - ``A``
+     - ``get_gH``, ``newton_step``
+   * - 6
+     - the factorization of :math:`H`
+     - ``A``
+     - ``newton_step``
+   * - 7
+     - the new :math:`x`
+     - ``A``, ``b``, ``x``
+     - ``newton_step``
+
+The graph gives the groups that each method needs, and the inputs of each group:
 
 .. code-block:: python
 
@@ -98,8 +147,7 @@ the inputs it depends on has changed. The groups that the get ``get_gH`` needs s
    # 4 ['A', 'b', 'x']
    # 5 ['A']
 
-The :term:`Hessian` :math:`H = 2A^\top A` is in group 5, which depends only on ``A``, and group 3 holds the
-constant 2, which depends on nothing. After a call to ``set_x`` or ``newton_step``, the next
+The :term:`Hessian`, in group 5, depends only on ``A``. After a call to ``set_x`` or ``newton_step``, the next
 ``get_gH`` recomputes the :term:`gradient` but not the Hessian, and the next ``newton_step`` reuses the
 :term:`factorization` of :math:`H`, which also depends only on ``A``.
 
@@ -130,7 +178,7 @@ by side:
    # [[4. 2.]
    #  [2. 4.]]
 
-   problem.newton_step()  # x is now the least-squares solution
+   problem.newton_step()  # J is quadratic, so x is now the least-squares solution
    print(problem.get_J().round(6))
    # 0.333333
    gradient, hessian = problem.get_gH()
@@ -195,9 +243,8 @@ Three other functions cover the other cases:
 
 The generated source is plain Python, one method per declaration and one method ``_group<g>`` per
 dependency group, which makes it a good place to see what a computation does. For example, the
-method of ``set_x`` marks as invalid the groups 0, 1, 2, 4 and 7, but not 5 and 6, which hold the
-:term:`Hessian` and its :term:`factorization` (groups 2, 6 and 7 are not among those ``get_gH`` needs, so the
-listing above does not show them):
+method of ``set_x`` marks as invalid the groups 0, 1, 2, 4 and 7, but not 3, 5 and 6
+(the constant, the :term:`Hessian` and its :term:`factorization`), which do not depend on ``x``:
 
 .. code-block:: python
 
@@ -283,7 +330,12 @@ size of the code. The arguments ``compiler``, ``flags`` and ``extra_flags`` of
 computations with more than 3 million operands compile with ``-O0`` rather than ``-O1``, since
 ``-O1`` is slow to compile them.
 
-The options of the generated code (the size of its functions, its loops, the ordering of the LDL
+A get of the C backend cannot return a :term:`factorization` (such as ``tc.ldl(H)`` itself), only values
+computed from it, such as solutions of linear systems; the Python backend returns a
+:class:`~pytenscalc.symbolic.evaluate.Factorization` object.
+
+The rest of this section is for experts, and can be skipped on a first read. The options of the
+generated code (the size of its functions, its loops, the ordering of the LDL
 factorizations, that is, the order in which they eliminate the unknowns, the reuse of memory) are the fields of
 :class:`~pytenscalc.codegen.backends.c.c_backend.COptions`, which
 :func:`~pytenscalc.codegen.backends.c.c_backend.compile_c` takes whole (``options=``) or field by
@@ -294,14 +346,11 @@ loops. The solvers build theirs from their ``c_*`` options
 The class attribute ``code_statistics`` says what the code generation did: the graph, the
 instructions by type and the :term:`sparsity patterns <sparsity pattern>` (or the block program, with ``blocks=True``), the
 memory of the state, the sizes of the files and the times to generate and compile
-(:mod:`pytenscalc.codegen.core.statistics`), and what the rewrite rules did, round by round. These
-rules (option ``rewrite_rules`` of the solvers) add equivalent forms of the expressions, held with
-their common parts shared in an :term:`e-graph`, from which the cheapest is chosen; the statistics say
-why the rounds stopped (the e-graph saturated, grew too large or ran its rounds), which round found
-the chosen forms and how many operations they save; the classes of
+(:mod:`pytenscalc.codegen.core.statistics`), and what the rewrite rules did. These rules
+(option ``rewrite_rules`` of the solvers) look for cheaper ways to compute the same values: they are
+applied in rounds, each adding equivalent forms of the expressions to an :term:`e-graph`, from which
+the cheapest is chosen. The statistics say why the rounds stopped (no new form was found, the e-graph
+grew too large, or the limit of rounds was reached), which round found the chosen forms and how many
+operations they save. The classes of
 :func:`~pytenscalc.codegen.backends.python.python_backend.compile_python` have it too, with the
 graph only.
-
-A get of the C backend cannot return a :term:`factorization` (such as ``tc.ldl(H)`` itself), only values
-computed from it, such as solutions of linear systems; the Python backend returns a
-:class:`~pytenscalc.symbolic.evaluate.Factorization` object.

@@ -108,6 +108,9 @@ class JaxFormat(ValueFormat):
             return f"jnp.broadcast_to(jnp.minimum({args[0]}, {args[1]}), {shape!r})"
         if kind == "max2":
             return f"jnp.broadcast_to(jnp.maximum({args[0]}, {args[1]}), {shape!r})"
+        if kind == "where":
+            test = "!=" if node.parameters else "=="
+            return f"jnp.where({args[0]} {test} 0, {args[1]}, 0.0)"
         if kind == "largest_step":
             return f"jax_runtime.largest_step({args[0]}, {args[1]})"
         if kind == "rdivide":

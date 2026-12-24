@@ -184,7 +184,7 @@ def test_weighted_correction_starts_afresh(backend, tmp_path):
         solver.solve(max_iter=1)
         outputs.append(solver.get_outputs())
     np.testing.assert_array_equal(outputs[0]["y"], outputs[1]["y"])
-    assert outputs[0]["delta_g"] == pytest.approx(1e-6)  # 1e-6 mu0
+    assert outputs[0]["delta_g"] == pytest.approx(1e-9)  # 1e-9 mu0
     solver.set(y=np.full(3, 0.3))
     assert solver.solve().success
 

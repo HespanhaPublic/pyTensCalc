@@ -111,6 +111,8 @@ def _run(
         value = np.minimum(0.0, np.min(x))  # NaN stays NaN
     elif type_ == "max0":
         value = np.maximum(0.0, np.max(x))
+    elif type_ == "where":
+        value = x[1] if (x[0] != 0) == parameters else 0.0
     elif type_ == "abs":
         value = abs(x[0])
     elif type_ == "max_abs":

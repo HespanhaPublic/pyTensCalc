@@ -36,6 +36,8 @@ from __future__ import annotations
 
 import itertools
 import math
+from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -612,14 +614,21 @@ def _shifted(stages: Stages, key: Key, shift: int) -> Key:
     raise NoStages("a short row shifted")
 
 
-def eliminate_by_stages(stages: Stages, lookahead: int = 1, sweeps: bool = True) -> StageFactor:
+def eliminate_by_stages(
+    stages: Stages, lookahead: int = 1, sweeps: bool = True, postpone: bool = False
+) -> StageFactor:
     """Eliminate stage by stage: at stage t, minimum degree among the rows of stages t to
     t + ``lookahead`` not yet eliminated, until stage t's are all gone; then the border.
 
     With ``sweeps``, first eliminate whole chains, one after the other, while the chain of least
     degree (at a stage far from the irregular ones) has no two rows coupled, as minimum degree
     does with such rows; their fill is not stored: a row's neighbours are then those it reaches
-    through swept rows."""
+    through swept rows.
+
+    With ``postpone``, a row whose diagonal entry is structurally zero waits until its neighbours
+    in the matrix that have one are eliminated (all its neighbours, if none has one): the
+    multipliers of the equality constraints of a stage then come after the variables in them, and
+    their block is not singular (:func:`vanishing_pivot`)."""
     rows = stages.rows
     border = set(stages.border)
     fill: dict[Key, set[Key]] = {}  # fill edges among rows still to eliminate (both ends)
@@ -660,6 +669,17 @@ def eliminate_by_stages(stages: Stages, lookahead: int = 1, sweeps: bool = True)
     def relative(key: Key, t: int) -> tuple:
         return _relative(stages, key, t)
 
+    with_diagonal = _rows_with_diagonal(rows) if postpone else set()
+    eliminated: set[Key] = set()  # rows of the current stage already eliminated
+
+    def waits(key: Key) -> bool:
+        """Whether the row must wait for one of its neighbours (``postpone``)."""
+        if not postpone or rows.row(*key) in with_diagonal:
+            return False
+        neighbours = rows.neighbours(*key)
+        first = {other for other in neighbours if rows.row(*other) in with_diagonal}
+        return any(alive(other) and other not in eliminated for other in first or neighbours)
+
     segments: list[tuple] = []
     if sweeps:
         gaps = [-1, *stages.irregular, stages.count]
@@ -670,7 +690,7 @@ def eliminate_by_stages(stages: Stages, lookahead: int = 1, sweeps: bool = True)
             degrees = []
             for a in chains:
                 i = middle - stages.chain_offset[a]
-                if 0 <= i < rows.atoms[a].count:
+                if 0 <= i < rows.atoms[a].count and not waits((a, i)):
                     neighbours = adjacency((a, i))
                     independent = all(b != a for b, _ in neighbours)
                     degrees.append((len(neighbours), not independent, a))
@@ -719,15 +739,20 @@ def eliminate_by_stages(stages: Stages, lookahead: int = 1, sweeps: bool = True)
             }
         adjacency_of = {key: adjacency(key) for key in candidates}
         pivots: list[tuple[Key, list[Key]]] = []
+        eliminated.clear()
         while local:
+            ready = [key for key in candidates if not waits(key)] if postpone else candidates
+            if not ready:
+                raise NoStages("zero diagonal entries that wait for later stages")
             key = min(
-                candidates,
+                ready,
                 key=lambda k: (len(adjacency_of[k]), (stages.stage(*k) or 0) - t, k),
             )
             others = adjacency_of.pop(key)
             pivots.append((key, sorted(others)))
             candidates.discard(key)
             local.discard(key)
+            eliminated.add(key)
             if (stages.stage(*key) or 0) > t:
                 done.add(key)
             for u in others:
@@ -768,9 +793,11 @@ def eliminate_by_stages(stages: Stages, lookahead: int = 1, sweeps: bool = True)
         )
         if period is None:
             continue
-        # jump to the next irregular stage, less a margin: stages t .. target-1 repeat t-1
+        # jump to the next irregular stage, less a margin: stages t .. target-1 repeat t-1 (not
+        # when t-1 is irregular: a chain that ends there without a coupling to t leaves no sign
+        # of its end in the states)
         margin = 2 * stages.width + 2 + lookahead
-        upcoming = [s for s in stages.irregular if s >= t]
+        upcoming = [s for s in stages.irregular if s >= t - 1]
         target = min(
             (upcoming[0] - margin) if upcoming else stages.count, stages.count - lookahead - 1
         )
@@ -945,8 +972,9 @@ def stage_factor(
     these the one of fewest operations. With ``folds``, the eliminations of the folded matrix
     (:class:`Fold`, from both ends) are candidates too. With ``ldl`` (the ordering of an LDL, whose
     diagonal may have structural zeros, where the LU's rows are matched to put a nonzero on every
-    diagonal entry), an elimination that pivots a structurally zero diagonal entry before it is
-    filled (:func:`zero_pivot_before_fill`) is no candidate."""
+    diagonal entry), an elimination with a pivot that vanishes whatever the values
+    (:func:`vanishing_pivot`) is no candidate, and the one that postpones the rows of these zeros
+    replaces it."""
     stages = find_stages(Rows(n, blocks))
     variants: list[tuple[Stages, Fold | None]] = [(stages, None)]
     fold = fold_of(stages) if folds else None
@@ -962,12 +990,17 @@ def stage_factor(
     candidates: list[tuple[int, int, int, StageFactor]] = []  # (time, operations, index, factor)
     for variant_stages, variant_fold in variants:
         for lookahead, sweeps in options:
-            try:
-                factor = eliminate_by_stages(variant_stages, lookahead, sweeps)
-            except NoStages:
+            for postpone in (False, True) if ldl else (False,):
+                try:
+                    factor = eliminate_by_stages(variant_stages, lookahead, sweeps, postpone)
+                except NoStages:
+                    factor = None
+                    continue
+                if not ldl or vanishing_pivot(factor) is None:
+                    break
+                factor = None  # the LDL, with no pivoting, would divide by 0
+            if factor is None:
                 continue
-            if ldl and zero_pivot_before_fill(factor) is not None:
-                continue  # the LDL, with no pivoting, would divide by 0
             factor.options = (lookahead, sweeps)
             factor.fold = variant_fold
             operations_count = factor_operations(factor)
@@ -1139,12 +1172,25 @@ def pivot_items(factor: StageFactor) -> list[tuple]:
     return items
 
 
-def zero_pivot_before_fill(factor: StageFactor) -> int | None:
-    """The first pivot of an elimination whose diagonal entry is structurally zero and not yet
-    filled, or None.
+def _rows_with_diagonal(rows: Rows) -> set[int]:
+    """The rows with a structural nonzero on the diagonal."""
+    result: set[int] = set()
+    for run in rows.diagonal:
+        result.update(range(run.start, run.start + run.step * run.count, run.step))
+    return result
 
-    A pivot's diagonal entry is filled once an earlier pivot's column of ``L`` holds its row. The
-    loops are followed iteration by iteration, as the numeric factorization runs them.
+
+def vanishing_pivot(factor: StageFactor) -> int | None:
+    """The first pivot of an elimination that is zero whatever the values of the matrix's entries,
+    or None.
+
+    A pivot is the ratio of two leading minors of the matrix in the elimination order. For typical
+    values, a leading minor is not zero exactly when its rows can be paired with its columns
+    through structural nonzeros. A diagonal entry that is structurally zero and filled is not
+    enough: two rows eliminated fill the block of four others, but with a matrix of rank 2, and
+    its third pivot vanishes. The pairing is extended pivot by pivot: a row with a diagonal entry
+    pairs with its own column, and another one looks for an augmenting path, which is short on
+    stages.
 
     Args:
         factor (StageFactor): the elimination.
@@ -1154,37 +1200,53 @@ def zero_pivot_before_fill(factor: StageFactor) -> int | None:
     """
     stages = factor.stages
     rows = stages.rows
-    with_diagonal: set[int] = set()
-    for run in rows.diagonal:
-        with_diagonal.update(range(run.start, run.start + run.step * run.count, run.step))
+    with_diagonal = _rows_with_diagonal(rows)
     if len(with_diagonal) == sum(atom.count for atom in rows.atoms):
         return None  # no zero diagonal entry
+    row_of: dict[int, int] = {}  # column -> the row paired with it
+    column_of: dict[int, int] = {}  # row -> the column paired with it
 
-    def moved(row: int, shift: int) -> int:
-        return rows.row(*_shifted(stages, rows.locate(row), shift))
+    def pivots_in_order() -> Iterator[int]:
+        """The pivots, the loops followed iteration by iteration."""
+        for item in pivot_items(factor):
+            if item[0] == "pivots":
+                yield from (pivot for pivot, _ in item[1])
+                continue
+            _, count, template, shift = item
+            for k in range(1, count + 1):
+                for pivot, _ in template:
+                    yield rows.row(*_shifted(stages, rows.locate(pivot), k * shift))
 
-    filled: set[int] = set()
+    def paired(pivot: int) -> bool:
+        """Pair the rows of the pivots up to ``pivot`` with their columns."""
+        came_from: dict[int, int] = {}  # column -> row it was reached from
+        queue = deque([pivot])
+        while queue:
+            row = queue.popleft()
+            columns = [rows.row(*key) for key in rows.neighbours(*rows.locate(row))]
+            if row in with_diagonal:
+                columns.append(row)
+            for column in columns:
+                if column in came_from or (column != pivot and column not in row_of):
+                    continue  # seen, or of a later pivot
+                came_from[column] = row
+                if column != pivot:
+                    queue.append(row_of[column])
+                    continue
+                while True:  # shift the pairs along the path
+                    row = came_from[column]
+                    before = column_of.get(row, pivot)
+                    row_of[column], column_of[row] = row, column
+                    if row == pivot:
+                        return True
+                    column = before
+        return False
 
-    def first_unfilled(pivots: Pivots) -> int | None:
-        for pivot, column in pivots:
-            if pivot not in filled and pivot not in with_diagonal:
-                return pivot
-            filled.update(column)
-        return None
-
-    for item in pivot_items(factor):
-        if item[0] == "pivots":
-            found = first_unfilled(item[1])
-            if found is not None:
-                return found
-            continue
-        _, count, template, shift = item
-        for k in range(1, count + 1):
-            found = first_unfilled(
-                [(moved(p, k * shift), [moved(r, k * shift) for r in c]) for p, c in template]
-            )
-            if found is not None:
-                return found
+    for pivot in pivots_in_order():
+        if pivot in with_diagonal:
+            row_of[pivot] = column_of[pivot] = pivot
+        elif not paired(pivot):
+            return pivot
     return None
 
 

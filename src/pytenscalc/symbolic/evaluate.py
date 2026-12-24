@@ -236,6 +236,9 @@ def _evaluate_node(node: Expression, args: list[Any], values: dict[str, np.ndarr
         return np.minimum(args[0], args[1])
     if kind == "max2":
         return np.maximum(args[0], args[1])
+    if kind == "where":
+        chosen = bool(args[0] != 0) == node.parameters
+        return args[1] if chosen else np.zeros_like(args[1])
     if kind == "largest_step":
         x, dx = args
         negative = dx < 0

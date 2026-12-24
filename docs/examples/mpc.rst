@@ -43,13 +43,15 @@ one to start from.
 
    \text{subject to} \quad
    x_{i+1} = x_i + T_s \begin{bmatrix} x_{2,i} \\ p\, x_{2,i} + k\, u_i \end{bmatrix},
-   \quad x_1 = x_\text{init},
+   \quad x(0) = x_\text{init},
    \quad x_\text{min} \le x_i \le x_\text{max}\ (i \ge 2),
    \quad u_\text{min} \le u_i \le u_\text{max}
 
 The state :math:`x = (x_1, x_2)` holds the shaft's angle and angular velocity at the :math:`T = 30`
 samples of the horizon, :math:`u` the input voltages at the first :math:`T - 1`, and :math:`r` the
-reference angle :math:`-0.35\,\mathrm{sign}(\sin(0.5 t))`. The motor has the pole :math:`p = -2`
+reference angle :math:`-0.35\,\mathrm{sign}(\sin(0.5 t))`. The index :math:`i` counts the samples:
+:math:`x_i` is the whole state at sample :math:`i`, :math:`x_{2,i}` its second entry, and
+:math:`x(0)` the state at the first sample, at time 0. The motor has the pole :math:`p = -2`
 and the gain :math:`k = 1`; the dynamics are discretized by forward Euler with
 :math:`T_s = 0.1`, and :math:`\lambda_u = 1/50`. The bounds are :math:`\pm 0.4` on the angle,
 :math:`\pm 0.3` on the velocity and :math:`\pm 1` on the voltage, and the loop starts at
@@ -93,7 +95,7 @@ a small initial :term:`barrier parameter`, ``mu0=1e-3``, as suits a warm start
    uv run python examples/mpc_dcmotor.py [mpc_dcmotor_tenscalc.mat] [--plot [FOLDER]] [--show]
 
 **Results.** The closed loop runs 150 steps, and stops with an error if a solve fails. The first
-solve, from a random start, takes 14 Newton steps (see `Timings`_). The summary ends with the cost at
+solve, from a random start, takes 13 Newton steps (see `Timings`_). The summary ends with the cost at
 the last step and the range of the angle.
 
 .. figure:: figures/mpc_dcmotor_closed_loop.png
@@ -125,7 +127,7 @@ written with positions only, whose velocities and accelerations follow by differ
 
    \text{subject to} \quad
    a_i = -b_\text{drag}\, v_i + g + u_i,
-   \quad p_1 = p_\text{init}, \quad v_1 = v_\text{init},
+   \quad p(0) = p_\text{init}, \quad v(0) = v_\text{init},
    \quad \|u_i\| \ge m_\text{min},
    \quad m_\text{max} - \|u_i\| = s_i, \quad s_i > 0,
    \quad p_{3,i} < -h_\text{min}
@@ -184,7 +186,7 @@ it.
        [--show]
 
 **Results.** The closed loop runs 150 steps. A failed solve is reported and the loop goes on. The
-first solve takes 29 :term:`Newton steps <Newton step>` (see `Timings`_). The summary gives the number
+first solve takes 27 :term:`Newton steps <Newton step>` (see `Timings`_). The summary gives the number
 of failures, the cost at the last step and the final position.
 
 .. figure:: figures/mpc_quadcopter_closed_loop_3d.png
@@ -200,9 +202,9 @@ of failures, the cost at the last step and the final position.
    :width: 100%
    :alt: Closed loop of the MPC of the quadcopter
 
-   The closed loop of the MPC of the quadcopter, from rest to the desired position: the trajectory,
-   the thrusts, the positions, the velocities and the third column of the rotation matrix,
-   against time.
+   The closed loop of the MPC of the quadcopter, from rest to the desired position: the path seen
+   from above (top left) and, against time, the thrusts and their magnitude, the positions, the
+   velocities and, in the last column (R_ib), the direction of the thrust, a vector of length 1.
 
 **Notes.** The script ports ``examples/mpcmhe/mpc_quadcopter.m``, with as many steps and the same
 starts; the functions ``ts.derivative`` and ``ts.derivative2`` are TensCalc's ``tsDerivative`` and
@@ -228,7 +230,7 @@ a solver can stop at a point that is not a minimum.
        v\, (\sin x_{3,i} + \sin x_{3,i+1})/2 \\
        u_i \\ d
    \end{bmatrix},
-   \quad x_1 = x_\text{init},
+   \quad x(0) = x_\text{init},
    \quad -u_\text{max} \le u_i \le u_\text{max}
 
 The state holds the pursuer's position :math:`(x_1, x_2)` and heading :math:`x_3`, and the
@@ -280,7 +282,7 @@ which steers the solver to a minimum. With ``"inertia"``, the closed loop stops 
    uv run python examples/mpc_unicycle.py [mpc_unicycle_tenscalc.mat] [--plot [FOLDER]] [--show]
 
 **Results.** The closed loop runs 100 steps, from a random start, and stops with an error if a solve
-fails. The first solve takes 26 :term:`Newton steps <Newton step>`, with either value of
+fails. The first solve takes 22 :term:`Newton steps <Newton step>`, with either value of
 ``regularization`` (see `Timings`_). The summary ends with the cost at the last step and the final
 distance to the target.
 
@@ -316,6 +318,11 @@ plausible.
    |u_i| \le u_\text{max}, \quad |d_i| \le d_\text{max},
    \quad x_{i+1} = x_i + T_s \begin{bmatrix} x_{2,i} \\ p\, x_{2,i} + k\, (u_i + d_i) \end{bmatrix},
    \quad n_i = x_{1,i} - y_i
+
+The last two terms bring in the measurements. The adversary maximizes, and they are subtracted, so it
+pays for large disturbances :math:`d` and for a large difference :math:`n` between the angle and its
+measurements. The states that it chooses therefore nearly explain the measurements, and the one at
+time 0 is the estimate of the current state.
 
 The controller chooses the future inputs :math:`u_0, \dots, u_{T-1}`; the adversary chooses the
 initial state :math:`x_{-L}` and the input disturbances :math:`d`. The past inputs
@@ -516,8 +523,9 @@ Disturbance attenuation for linear systems
 ------------------------------------------
 
 How should a controller act when the disturbance, of bounded size, is the worst possible one? For a
-linear system, the usual answer is a linear control (the H-infinity gain); the example computes the
-optimal control, which is nonlinear, and compares the two. It reproduces the numerical examples of
+linear system, the usual answer is a linear control :math:`u = K x`, with the H-infinity gain: the :math:`K` that
+makes the worst ratio of the cost to the energy of the disturbance (the sum of its squares) as small
+as possible. The example computes the optimal control, which is nonlinear, and compares the two. It reproduces the numerical examples of
 section VII of D. Mannini, J. P. Hespanha and J. B. Rawlings, "Disturbance Attenuation for Linear
 Systems: Optimal Solutions and Nonlinear Control", IEEE Transactions on Automatic Control, 2025 (DOI
 10.1109/TAC.2025.3584708), with the min-max solver.
@@ -535,7 +543,8 @@ Systems: Optimal Solutions and Nonlinear Control", IEEE Transactions on Automati
 The paper's two systems, (13) and (14), are scalar: :math:`x_i` is the state and :math:`u_i` the
 control. The gain :math:`K` is the H-infinity gain (fixed), :math:`v = (v_0, \dots, v_{N-1})` is the
 controller's correction to :math:`K x`, chosen first, and :math:`w = (w_0, \dots, w_{N-1})` the
-disturbance, chosen next, with :math:`\alpha = 1`. System (13) has :math:`A = B = Q = R = 1`,
+disturbance, chosen next, whose energy
+:math:`\|w\|^2` is :math:`\alpha` (1 unless stated). System (13) has :math:`A = B = Q = R = 1`,
 :math:`P_f = 2` and the horizon :math:`N = 2`; system (14) has :math:`A = 0.5`, :math:`B = R = 1`,
 :math:`Q = 0.4`, :math:`P_f = 0.65` and :math:`N = 10`.
 
@@ -607,7 +616,8 @@ With the defaults, it takes about 10 minutes. The arguments are:
 - for ``alpha``, the control at :math:`x_0 = 4` as a function of :math:`\alpha` (Fig. 4);
 - for ``gap``, the min-max gap (:math:`\min_v \max_w` minus :math:`\max_w \min_v`) and the cost of
   :math:`u = K x_0` minus the optimal cost (Figs. 3 and 6);
-- for ``gain``, the gain :math:`u / x_0` for a horizon of 1500 (Fig. 5);
+- for ``gain``, the gain :math:`u / x_0` (Fig. 5), for a third system: :math:`A = 0.5`,
+  :math:`Q = 0.2`, :math:`P_f = 0.4` and the horizon :math:`N = 1500`;
 - for ``closed-loop``, the decrease of the time-averaged :term:`stage` cost of the receding-horizon
   closed loops against :math:`u = K x` (Figs. 8 and 9).
 
@@ -622,8 +632,8 @@ costs without the factor 1/2.
    :alt: Min-max control and gain against the initial state
 
    The paper's Fig. 5: the first control of the min-max solution (top) and its gain -u(0)/x0
-   (bottom) against the initial state, for a horizon of 1500, with the linear gains K_inf and
-   K_LQR. Near 0, the min-max control follows the linear gain K_inf; farther away, its gain
+   (bottom) against the initial state, for a horizon of 1500, with the linear gains K_inf
+   (H-infinity) and K_LQR (the best one without disturbances). Near 0, the min-max control follows the linear gain K_inf; farther away, its gain
    decreases.
 
 **Notes.** The script is not a port of a TensCalc example. The tests check both regions of system
@@ -654,39 +664,39 @@ per :term:`Newton step`.
      - ``"python-sparse"``
    * - :ref:`MPC of a DC motor <example-mpc-dcmotor>`
      - 30
-     - 14
-     - 0.16
-     - 0.011
+     - 13
      - 0.15
-     - 20.0
+     - 0.011
+     - 0.16
+     - 19.0
    * - :ref:`MPC of a quadcopter <example-mpc-quadcopter>`
      - 100
-     - 29
-     - 2.40
-     - 0.083
-     - 2.29
-     - 168
+     - 27
+     - 2.22
+     - 0.082
+     - 2.19
+     - 84.6
    * - :ref:`MPC of a unicycle <example-mpc-unicycle>`
      - 200
-     - 26
-     - 2.33
-     - 0.090
-     - 2.37
-     - 143
+     - 22
+     - 1.86
+     - 0.085
+     - 2.09
+     - 122
    * - :ref:`MPC-MHE of a DC motor <example-mpcmhe-dcmotor>`
      - 60 future, 40 past
      - 9
-     - 0.33
-     - 0.037
-     - 0.42
-     - 45.0
+     - 0.35
+     - 0.039
+     - 0.43
+     - 44.7
    * - :ref:`MPC-MHE of a unicycle <example-mpcmhe-unicycle>`
      - 80 future, 30 past
      - 40
-     - 29.2
-     - 0.73
-     - 5.83
-     - 272
+     - 28.7
+     - 0.72
+     - 5.87
+     - 306
 
 TensCalc's solvers were not timed on these first solves. On the closed loop of the MPC-MHE of the DC
 motor, the median time per solve is 0.155 ms on ``"c"`` against TensCalc's 0.35 ms, with the same

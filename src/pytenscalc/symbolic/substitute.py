@@ -126,10 +126,12 @@ def _rebuild(expression: Expression, operands: tuple[Expression, ...]) -> Expres
         )
     if expression.kind == "plus":
         return _plus(list(zip(operands, expression.op_parameters)), expression.shape)
-    return Expression(
+    rebuilt = Expression(
         expression.kind,
         expression.shape,
         expression.parameters,
         operands,
         expression.op_parameters,
     )
+    rebuilt.argument_nonneg = expression.argument_nonneg
+    return rebuilt

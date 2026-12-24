@@ -4,7 +4,7 @@ Find an example
 This table goes from the kind of problem you have to an example that solves one like it. To learn step by
 step, read in this order: :ref:`example-sls`, then :ref:`example-smoothing`, whose trick (a slack variable) serves
 in many problems, then the examples of your own kind. They use what :doc:`/guide/optimization` explains; the
-lessons without a solver need only :doc:`/guide/operations`.
+lessons without a solver need only :doc:`/guide/basics` and :doc:`/guide/operations`.
 
 .. list-table::
    :header-rows: 1
@@ -38,8 +38,7 @@ lessons without a solver need only :doc:`/guide/operations`.
    * -
      - :ref:`example-convex-hull`
      - ``tc.optimize``
-     - the weighted average nearest to a target: weights that are positive and add up to 1, as in a
-       portfolio or a budget
+     - the weighted average nearest to a target: weights that are positive and add up to 1
    * -
      - :ref:`example-lasso`
      - ``tc.optimize``
@@ -56,6 +55,10 @@ lessons without a solver need only :doc:`/guide/operations`.
      - :ref:`example-localization`
      - ``tc.optimize``
      - positions from distances (nonconvex)
+   * - **Share a total under limits**
+     - :ref:`example-portfolio`
+     - ``tc.optimize``
+     - money among investments, a return against a risk; one solver for many values of a parameter
    * - **Control or estimate a system over time**
      - :ref:`example-mpc-dcmotor`
      - ``tc.optimize``
@@ -93,6 +96,10 @@ lessons without a solver need only :doc:`/guide/operations`.
      - ``tc.optimize``
      - when to keep the states as variables
    * - **Two players**
+     - :ref:`example-cournot`
+     - ``tc.equilibrium``
+     - each player with a cost and limits of its own: two competing firms
+   * -
      - :ref:`example-zero-sum`
      - ``tc.equilibrium``
      - matrix games; a variable that both players share
@@ -139,15 +146,15 @@ lessons without a solver need only :doc:`/guide/operations`.
    * - **Evaluate formulas many times, without a solver**
      - :ref:`example-newton-step`
      - none (``Computation``)
-     - a computation with set, get and copy methods
+     - the best controls of a linear system, in one step; how to turn formulas into a class
    * -
      - :ref:`example-fisher`
      - none (``Computation``)
-     - a sum over many measurements
+     - how well many pictures determine a motion; computing again only what changed
    * -
      - :ref:`example-network`
      - none (``Computation``)
-     - an iteration that keeps its state (gradient descent)
+     - training a small neural network; an iteration that runs inside the generated code
 
 Four of the examples with matrices also analyze or control linear systems: :ref:`example-lyapunov`,
 :ref:`example-hinf`, :ref:`example-state-feedback` and :ref:`example-covariance-steering`.
@@ -160,7 +167,9 @@ How the entries are written
 
 Each entry gives the problem in words and in mathematics, the essential lines of the script, the
 options that differ from the defaults (**Options**; when absent, all are the defaults), how to run it,
-its results, and notes on its origin and its tests. The lessons of :doc:`code-generator` are instead
+its results, and notes on its origin and its tests. An option explained
+only by "the original example" is kept to match the TensCalc example that the script ports: start your
+own problem from the defaults instead. The lessons of :doc:`code-generator` are instead
 read in order. The scripts run from the repository's root folder, in its environment (``uv run``,
 see :doc:`/guide/install`), and print what they check. The figures that some save (``--plot``) or display
 (``--show``) need matplotlib, from the dependency group ``examples``: run those with

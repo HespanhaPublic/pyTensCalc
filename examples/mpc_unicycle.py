@@ -1,30 +1,36 @@
-"""Port of TensCalc's example ``examples/mpcmhe/mpc_unicycle.m``: MPC state feedback for a unicycle
-that pursues a target moving at a known constant velocity.
+"""MPC state feedback for a unicycle that pursues a target moving at a known constant velocity.
 
-Pursuer (unicycle) and target, in continuous time::
+The pursuer is a unicycle and the target is a point; in continuous time::
 
     dot x1 = v cos x3,  dot x2 = v sin x3,  dot x3 = u,  |u| <= max_u
     dot x4 = d1,        dot x5 = d2
 
 where ``(x1, x2)`` is the pursuer's position, ``x3`` its orientation, ``v`` its constant speed,
-``u`` its turning rate, ``(x4, x5)`` the target's position and ``d`` its velocity. At each step the
-MPC minimizes, over a horizon of ``T`` samples, the integral of the squared distance between them
-(trapezoidal rule), with the dynamics discretized by the trapezoidal rule (zero-order hold for
-``u`` and ``d``) as equality constraints. The optimization variables are the states ``x`` (5 by
-``T``) and the controls ``u`` (1 by ``T - 1``), so the Newton matrix is block banded: the structure
-of MPC and MHE problems.
+``u`` its turning rate, ``(x4, x5)`` the target's position and ``d`` its velocity.
 
-As in the MATLAB example, the solver is generated in C (``cmex2optimizeCS``), cold-started close to
-the initial state, then warm-started at each step from the shifted solution; the applied control
-drives the continuous-time model for one sampling time (``scipy.integrate.solve_ivp`` with
-``RK23``, MATLAB's ``ode23``). The MATLAB example runs 1000 steps; this script runs ``N_STEPS``
-steps and prints a summary. With ``--plot``, it also saves the MATLAB example's figures, after the
-last step: the last MPC solution, the closed loop's trajectories and the solver's statistics
-(``examples/plotting.py``).
+At each step, the MPC chooses the controls that minimize, over a horizon of ``T`` samples, the
+integral of the squared distance between them::
 
-The cold start uses the same random numbers as MATLAB (``RandomState(5489)`` is MATLAB's
-``mt19937ar`` stream with seed 0, read column by column). When the reference file written by
-``benchmarks/mpc_unicycle_tenscalc.m`` is given, the results are compared with TensCalc's.
+    J = int (x1 - x4)^2 + (x2 - x5)^2 dt
+
+The integral and the dynamics are discretized by the trapezoidal rule (with a zero-order hold for
+``u`` and ``d``). The optimization variables are the states ``x`` (5 by ``T``) and the controls
+``u`` (1 by ``T - 1``), and the dynamics are equality constraints, so the Newton matrix is block
+banded: the structure of MPC and MHE problems.
+
+The solver is generated in C. The first solve starts close to the initial state, and the others
+from the shifted solution of the previous one (a warm start, which the solver computes as outputs).
+The control applied drives the continuous-time model for one sampling time
+(``scipy.integrate.solve_ivp``). The script runs ``N_STEPS`` steps and prints a summary.
+
+With ``--plot``, it also saves figures, after the last step: the last MPC solution, the closed
+loop's trajectories and the solver's statistics (``examples/plotting.py``).
+
+This is a port of TensCalc's ``examples/mpcmhe/mpc_unicycle.m``, which runs 1000 steps and
+integrates the model with ``ode23`` (``RK23`` here). The start uses the same random numbers as
+MATLAB (``RandomState(5489)`` is MATLAB's ``mt19937ar`` stream with seed 0, read column by column).
+When the reference file written by ``benchmarks/mpc_unicycle_tenscalc.m`` is given, the results are
+compared with TensCalc's.
 
 Run from the repository root with::
 
@@ -38,6 +44,7 @@ import io
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import plotting
@@ -146,6 +153,15 @@ def matlab_rand(stream: np.random.RandomState, *shape: int) -> np.ndarray:
     return stream.random_sample(shape[::-1]).T
 
 
+def set_data(solver: Any) -> None:
+    """Set the parameters that do not change along the closed loop.
+
+    Args:
+        solver (Any): the solver.
+    """
+    solver.set(Ts=SAMPLING_TIME, d=TARGET_VELOCITY, v=SPEED, max_u=MAX_U)
+
+
 def cold_start(horizon: int) -> tuple[np.ndarray, np.ndarray]:
     """Random initial values close to the initial condition, as in the MATLAB example.
 
@@ -195,19 +211,19 @@ def main(reference: Path | None, plots: plotting.Plots | None = None) -> None:
     with tempfile.TemporaryDirectory() as folder:
         solver_class = build_solver(folder)
         solver = solver_class()
-        solver.set(Ts=SAMPLING_TIME, d=TARGET_VELOCITY, v=SPEED, max_u=MAX_U)
+        set_data(solver)
 
         xinit = X_INIT.copy()
         x_warm, u_warm = cold_start(T)
 
         history = {name: [] for name in ("xinit", "u", "J", "reason", "iterations", "time")}
-        first = None
-        latest = None
+        first: dict[str, np.ndarray] = {}  # the outputs of the first solve
+        latest: dict[str, np.ndarray] = {}  # and of the last one
         for step in range(N_STEPS):
             solver.set(xinit=xinit, u=u_warm, x=x_warm)
             result = solver.solve(mu0=MU0, max_iter=MAX_ITER)
             outputs = solver.get_outputs()
-            if first is None:
+            if not first:
                 first = outputs
             latest = outputs
             history["xinit"].append(xinit)
@@ -240,12 +256,12 @@ def main(reference: Path | None, plots: plotting.Plots | None = None) -> None:
         plots.finish()
 
 
-def plot_trajectories(axes: object, x: np.ndarray) -> None:
+def plot_trajectories(axes: Any, x: np.ndarray) -> None:
     """Pursuer's and evader's paths, with their starting points (``plotData`` in the MATLAB
     example).
 
     Args:
-        axes (object): the matplotlib axes.
+        axes (Any): the matplotlib axes.
         x (np.ndarray): the states, shape (NX, number of times).
     """
     axes.plot(x[0], x[1], "k.-", label="pursuer")
@@ -276,19 +292,7 @@ def plot(plots: plotting.Plots, latest: dict[str, np.ndarray], history: dict[str
     plots.save(figure, "closed_loop")
 
     t = SAMPLING_TIME * np.arange(len(history["J"]))  # shape: (number of steps,)
-    figure, (top, bottom) = plots.subplots(2, 1, sharex=True)
-    top.plot(t, history["J"], ".-")
-    top.set_ylabel("J")
-    top.grid(True)
-    top.set_title("Solver statistics")
-    bottom.plot(t, history["iterations"], ".-", color="C0")
-    bottom.set_ylabel("# solver iter", color="C0")
-    bottom.grid(True)
-    bottom.set_xlabel("t")
-    right = bottom.twinx()
-    right.plot(t, 1e3 * np.array(history["time"]), ".-", color="C1")
-    right.set_ylabel("solver time [ms]", color="C1")
-    plots.save(figure, "solver_statistics")
+    plots.solver_statistics(t, {"J": history["J"]}, history["iterations"], history["time"])
 
 
 def compare(reference: Path, first: dict[str, np.ndarray], history: dict[str, list]) -> None:

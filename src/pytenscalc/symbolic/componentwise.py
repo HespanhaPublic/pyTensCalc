@@ -295,6 +295,13 @@ _REGISTRY["power"] = ComponentwiseFunction(
 )
 
 
+def _with_domain(x: Any, name: str, nonneg: bool) -> Expression:
+    """A function defined only for nonnegative numbers, with what the user says of its argument."""
+    result = componentwise(x, name)
+    result.argument_nonneg = nonneg
+    return result
+
+
 def _make_function(name: str) -> Callable[[Any], Expression]:
     def apply(x: Any) -> Expression:
         return componentwise(x, name)
@@ -305,14 +312,43 @@ def _make_function(name: str) -> Callable[[Any], Expression]:
 
 
 exp = _make_function("exp")
-log = _make_function("log")
+
+
+def log(x: Any, *, nonneg: bool = False) -> Expression:
+    """Apply ``log`` to each entry of a tensor.
+
+    Args:
+        x (Any): the tensor.
+        nonneg (bool): declare that ``x`` is nonnegative at every point that the solver visits, for
+            a reason that the build cannot find. It only prevents the warning
+            :class:`~pytenscalc.solvers.structure.DomainWarning`: it changes no value, and nothing
+            checks it.
+
+    Returns:
+        Expression: tensor with the shape of ``x``.
+    """
+    return _with_domain(x, "log", nonneg)
+
+
+def sqrt(x: Any, *, nonneg: bool = False) -> Expression:
+    """Apply ``sqrt`` to each entry of a tensor.
+
+    Args:
+        x (Any): the tensor.
+        nonneg (bool): declare that ``x`` is nonnegative, as in :func:`log`.
+
+    Returns:
+        Expression: tensor with the shape of ``x``.
+    """
+    return _with_domain(x, "sqrt", nonneg)
+
+
 sin = _make_function("sin")
 cos = _make_function("cos")
 tan = _make_function("tan")
 atan = _make_function("atan")
 square = _make_function("square")
 cube = _make_function("cube")
-sqrt = _make_function("sqrt")
 round = _make_function("round")
 ceil = _make_function("ceil")
 floor = _make_function("floor")

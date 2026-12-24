@@ -1,12 +1,14 @@
-"""The two formulations of the constrained LQR of the TensCalc paper side by side: the counterpart
-of its figure "sparsity_full_vs_sparse" (Section 5.1, "Promoting sparsity").
+"""The two formulations of the constrained LQR of the TensCalc paper, side by side.
 
-The full formulation (:mod:`lqr_sparsity`, ``"full"``) eliminates the states: its Newton matrix is
-3 times smaller but dense, with O(N^2) nonzero entries; the sparse one keeps the states as
-variables, with O(N) nonzero entries. For each formulation and each size (default the paper's,
-``N = 10, 17, 30, 53, 92, 160``), it measures what ``scaling.py`` measures (:func:`scaling.measure`:
-the Newton matrix and its factor, the code, the solves) and, with ``--paper FOLDER``, reads the
-paper's measurements (``sparsity_full_...`` and ``sparsity_sparse_...``).
+This is the counterpart of the paper's figure "sparsity_full_vs_sparse" (Section 5.1, "Promoting
+sparsity"). The full formulation (:mod:`lqr_sparsity`, ``"full"``) eliminates the states: its
+Newton matrix is 3 times smaller but dense, with O(N^2) nonzero entries. The sparse one keeps the
+states as variables, with O(N) nonzero entries.
+
+For each formulation and each size (default the paper's, ``N = 10, 17, 30, 53, 92, 160``), the
+script measures what ``scaling.py`` measures (:func:`scaling.measure`): the Newton matrix and its
+factor, the code and the solves. With ``--paper FOLDER``, it also reads the paper's measurements
+(``sparsity_full_...`` and ``sparsity_sparse_...``).
 
 Run from the repository root with (the plot needs the dependency group ``examples``)::
 

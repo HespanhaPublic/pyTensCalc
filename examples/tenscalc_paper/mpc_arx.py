@@ -1,26 +1,27 @@
-"""MPC for a linear system with constraints, from Section 8 of the TensCalc paper (MATLAB script
-``mpc_T.m``).
+"""MPC for a linear system with constraints, from Section 8 of the TensCalc paper.
 
-Controls a system given by the ARX model of order ``n = 5``
+The system is an ARX model of order ``n = 5``, which gives the next output from the past outputs
+and inputs::
 
     y(k+1) = alpha_0 y(k) + ... + alpha_{n-1} y(k-n+1) + beta_0 u(k) + ... + beta_{n-1} u(k-n+1)
 
-Given the past outputs ``y(k-n+1), ..., y(k)`` and inputs ``u(k-n+1), ..., u(k-1)``, it computes the
-inputs ``u(k), ..., u(k+T-1)`` that solve
+From the past outputs ``y(k-n+1), ..., y(k)`` and inputs ``u(k-n+1), ..., u(k-1)``, the MPC
+computes the inputs ``u(k), ..., u(k+T-1)`` that solve::
 
     minimize    sum_{l=k}^{k+T-1} y(l+1)^2 + lambda_u u(l)^2
     subject to  |u(l)| <= u_max
 
-with the future outputs ``y(k+1), ..., y(k+T)`` as optimization variables, tied to the inputs by
+The future outputs ``y(k+1), ..., y(k+T)`` are optimization variables too, tied to the inputs by
 the model as equality constraints, which keeps the Newton matrix sparse (Section 5.1 of the paper).
 
-The paper times it against the horizon ``N = T``. As in the MATLAB script, ``lambda_u = 0.1`` (the
-paper's formula has no weight), ``u_max = 1``; each instance draws a stable model (the poles and
-zeros uniform in ``[0, 0.5]``) and standard normal past inputs and outputs, and starts from
-``u = 0`` and the outputs that the model gives for those inputs.
+The paper times it against the horizon ``N = T``. As in its MATLAB script ``mpc_T.m``:
 
-The solver options are the MATLAB script's: ``1e-7`` times the identity added to the Hessian and
-to the equality block, not adjusted. As the script, the solver takes an affine step (``affine_step=True``).
+- ``lambda_u = 0.1`` (the paper's formula has no weight) and ``u_max = 1``;
+- each instance draws a stable model (the poles and zeros uniform in ``[0, 0.5]``) and standard
+  normal past inputs and outputs;
+- the solver starts from ``u = 0`` and the outputs that the model gives for those inputs;
+- it adds ``1e-7`` times the identity to the Hessian and to the equality block, not adjusted, and
+  takes an affine step (``affine_step=True``).
 
 Run from the repository root with (``N`` defaults to 100)::
 
@@ -182,8 +183,7 @@ def set_fixed(solver: Any) -> None:
     Args:
         solver (Any): an instance of the solver class.
     """
-    solver.set_lambda_u(LAMBDA_U)
-    solver.set_umax(U_MAX)
+    solver.set(lambda_u=LAMBDA_U, umax=U_MAX)
 
 
 def set_instance(solver: Any, rng: np.random.Generator, N: int) -> dict[str, np.ndarray]:
@@ -202,15 +202,11 @@ def set_instance(solver: Any, rng: np.random.Generator, N: int) -> dict[str, np.
     alpha, beta = random_model(rng, n)
     u_past = rng.standard_normal(n - 1)  # shape: (n - 1,)
     y0 = rng.standard_normal(n)  # shape: (n,)
-    solver.set_alpha(alpha)
-    solver.set_beta(beta)
-    solver.set_u_past(u_past)
-    solver.set_y0(y0)
+    solver.set(alpha=alpha, beta=beta, u_past=u_past, y0=y0)
     # initial values: u = 0 and the outputs of the model
     u_future0 = np.zeros(T)
     y = arx_outputs(alpha, beta, y0, np.concatenate([u_past, u_future0]), T)  # shape: (n + T,)
-    solver.set_u_future(u_future0)
-    solver.set_y1(y[n:])
+    solver.set(u_future=u_future0, y1=y[n:])
     return {"alpha": alpha, "beta": beta, "u_past": u_past, "y0": y0}
 
 

@@ -186,12 +186,17 @@ side of an operator; they become constants.
        norm; with a square matrix ``W`` and a vector ``x``, the quadratic form ``x @ W @ x``. It
        has the value of ``tc.norm(x)**2`` but simpler derivatives, and no square root.
    * - ``tc.norm1(x)``
-     - Sum of the absolute values of the entries.
+     - Sum of the absolute values of the entries; not smooth where an entry is 0 (see
+       :ref:`optimization-smoothness`).
    * - ``tc.norminf(x)``
      - Largest absolute value of the entries; it has no derivative.
    * - ``tc.maximum(X, Y)``, ``tc.minimum(X, Y)``
      - Entry-by-entry largest and smallest of two tensors (MATLAB's ``max(X,Y)`` and
        ``min(X,Y)``).
+   * - ``tc.where(c, X, Y)``
+     - ``X`` when the scalar ``c`` is not zero, else ``Y`` (0 when omitted): turns a term on or off
+       with a parameter. The one not chosen is computed but has no effect, even when it is NaN or
+       infinite; ``c`` counts as a constant in the derivatives.
    * - ``tc.largest_step(x, dx)``
      - Largest step :math:`\alpha > 0` with ``x + alpha * dx >= 0``, for ``x >= 0`` (the step of an
        :term:`interior-point <interior-point method>` method).
@@ -237,8 +242,7 @@ To combine tensors of different shapes, repeat the smaller one explicitly with :
 The matrix product
 ~~~~~~~~~~~~~~~~~~
 
-The operator ``@`` follows TensCalc's ``mtimes``, which depends on the number of dimensions of the
-operands:
+What the operator ``@`` computes depends on the number of dimensions of the operands:
 
 - matrix ``@`` matrix: the matrix product, ``X.shape[1] == Y.shape[0]``;
 - matrix ``@`` vector: the product of a matrix and a column vector, ``X.shape[1] == Y.shape[0]``;
@@ -262,11 +266,12 @@ Other combinations, such as a tensor with 3 dimensions, raise a ``ValueError``; 
 Tensor product
 --------------
 
-The function :func:`tc.tprod <pytenscalc.symbolic.tprod.tprod>` is a general product of tensors,
-which includes as special cases the matrix product ``@``, the sums ``tc.sum``, the transpose, the
-trace and the main diagonal of a matrix, the squared Euclidean norm of a vector, and their
-generalizations to tensors with any number of dimensions. It is called with operands, each followed
-by its labels:
+Some products cannot be written with ``*`` and ``@``: those of tensors with 3 or more dimensions, or
+an outer product. The function :func:`tc.tprod <pytenscalc.symbolic.tprod.tprod>` writes them all;
+readers who know numpy's ``einsum`` can use ``tc.einsum``, at the end of this section, instead. It
+includes as special cases the matrix product ``@``, the sums ``tc.sum``, the transpose, the trace and
+the main diagonal of a matrix, and the squared Euclidean norm of a vector. It is called with operands,
+each followed by its labels:
 
 .. code-block:: python
    :class: no-test
@@ -292,7 +297,13 @@ where the subscripts of the operands are matched to :math:`y_1, y_2, \dots` and
 
 The positive labels used must be ``1, 2, ..., n`` with none missing, and the result has ``n``
 dimensions (a scalar when there is no positive label); the negative labels used must likewise be
-``-1, -2, ..., -m``. The examples below compare products with their numpy forms:
+``-1, -2, ..., -m``. 
+
+For example, ``tc.tprod(A, (1, -1), x, -1)`` is the product of the matrix ``A`` and the vector ``x``:
+the rows of ``A`` have the label 1, so they are the only dimension of the result, and the columns of
+``A`` and the entries of ``x`` share the label -1, so they are multiplied together and summed,
+:math:`Y[y_1] = \sum_{s_1} A[y_1, s_1] \, x[s_1]`. The examples below compare this product and others
+with their numpy forms:
 
 .. code-block:: python
 
@@ -332,9 +343,9 @@ simplified, so the form displayed for an expression may differ from the one writ
 Comparisons and constraints
 ---------------------------
 
-In TensCalc the comparison operators are used mostly to write the constraints of optimizations, and
-in pyTensCalc that is all they do: ``X == Y``, ``X >= Y`` and ``X <= Y`` build constraints, which
-are passed to the solvers (see :doc:`optimization`). They are not logical-valued expressions.
+The constraints of an optimization are written with Python's comparison operators: ``X == Y``,
+``X >= Y`` and ``X <= Y`` build constraints, which are passed to the solvers (see
+:doc:`optimization`). They do not compare values: the result is not true or false.
 
 .. list-table:: Constraints
    :header-rows: 1
@@ -357,8 +368,9 @@ are passed to the solvers (see :doc:`optimization`). They are not logical-valued
 The operands follow the rules of the entry-by-entry operations: the same shape, or a scalar with a
 tensor. The operator ``!=`` raises a ``TypeError``, and so does the truth value of an expression,
 so ``if x >= 0:`` cannot test the value of ``x``. Python's chained form ``0 <= x <= 1`` raises this error
-too: write two constraints, ``x >= 0`` and ``x <= 1``. Evaluated with ``tc.evaluate``, a constraint gives
-the difference of its two sides.
+too: write two constraints, ``x >= 0`` and ``x <= 1``. Evaluated with ``tc.evaluate``, a constraint gives the difference in the table above (``X - Y`` for
+``X >= Y``, ``Y - X`` for ``X <= Y``), not true or false. This checks a starting point: an inequality
+holds where its value is nonnegative, and an equality where its value is zero.
 
 The functions :func:`tc.all <pytenscalc.symbolic.arithmetic.tensor_all>` and :func:`tc.any
 <pytenscalc.symbolic.arithmetic.tensor_any>` (also ``tc.tensor_all`` and ``tc.tensor_any``) reduce
@@ -414,6 +426,12 @@ The functions below apply to each entry of a tensor and return a tensor of the s
    * - ``tc.lngamma(X)``
      - Natural logarithm of the gamma function; it has no derivative.
 
+In the cost or the constraints of a solver, avoid the functions with corners or jumps. ``tc.abs`` and
+``tc.relu`` have a corner at 0, where the solver may fail to converge (:ref:`optimization-smoothness`
+gives the remedy for absolute values), and the derivative of ``tc.round``, ``tc.ceil``, ``tc.floor``,
+``tc.sign`` and ``tc.heaviside`` is zero, so the solver does not see that they change. ``tc.softplus``
+and ``tc.sigmoid`` are smooth versions of ``tc.relu`` and ``tc.heaviside``.
+
 Each of these functions is a shorthand for :func:`tc.componentwise
 <pytenscalc.symbolic.componentwise.componentwise>` with the function's name, so ``tc.exp(X)`` is
 ``tc.componentwise(X, "exp")``.
@@ -426,8 +444,7 @@ Each of these functions is a shorthand for :func:`tc.componentwise
 New entry-wise functions
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-TensCalc stores a MATLAB function handle in the expression. In pyTensCalc an entry-wise function is
-registered once under a name, with :func:`tc.register <pytenscalc.symbolic.componentwise.register>`,
+A function that is not in the table can be added. It is registered once under a name, with :func:`tc.register <pytenscalc.symbolic.componentwise.register>`,
 and expressions refer to it by that name. The registration gives:
 
 - the name;
@@ -465,8 +482,7 @@ Linear systems, inverses and determinants
 
 The functions of this section solve linear systems :math:`S Z = B` and compute the inverse, the
 determinant, the logarithm of the determinant and the trace of the inverse of a square matrix
-:math:`S`. Internally, they all start by factoring :math:`S`, the costliest step, and the user
-chooses the :term:`factorization`, as in TensCalc: factor the matrix with :func:`tc.ldl
+:math:`S`. Internally, they all start by factoring :math:`S`, the costliest step, and you choose the :term:`factorization`: factor the matrix with :func:`tc.ldl
 <pytenscalc.symbolic.linalg.ldl>` (symmetric matrices) or :func:`tc.lu
 <pytenscalc.symbolic.linalg.lu>` (any square matrix) and pass the factorization to the function
 (`Which factorization to use`_ helps choose):
@@ -477,7 +493,7 @@ chooses the :term:`factorization`, as in TensCalc: factor the matrix with :func:
    tc.logdet(tc.lu(S))      tc.logdet(tc.ldl(S))
    tc.inv(tc.lu(S))         tc.inv(tc.ldl(S))
    tc.traceinv(tc.lu(S))    tc.traceinv(tc.ldl(S))
-   tc.solve(tc.lu(S), b) tc.solve(tc.ldl(S), b)
+   tc.solve(tc.lu(S), b)    tc.solve(tc.ldl(S), b)
 
 The functions ``tc.ldl`` and ``tc.lu`` return the whole factorization as a single expression, which
 only the functions that take a factorization accept; passing a plain matrix to ``tc.det``,
@@ -566,14 +582,17 @@ diagonal entry of the matrix being reduced, and a zero pivot makes the eliminati
 - The LDL factorization is faster and needs less memory, but:
 
   - it is only for symmetric matrices: the entries above the main diagonal are ignored;
-  - it does not exchange rows to avoid a small pivot (it does not *pivot*). A diagonal entry that
-    is structurally zero (known to be zero from the sparsity of the matrix) is eliminated only after
-    an earlier step has filled it, which needs a nonzero in its row; when none can, code generation
-    fails with an error that suggests ``tc.lu``. A pivot that becomes zero only at run time gives a
-    division by zero.
+  - it does not exchange rows to avoid a small pivot (it does not *pivot*), so a pivot that becomes
+    zero for some values gives a division by zero. A zero on the diagonal of the matrix is not always
+    a problem, since the earlier steps of the elimination can turn it into a nonzero; when the zeros
+    known in advance show that no step can, code generation fails with an error that suggests
+    ``tc.lu``.
 
 - The LU factorization is a little slower and stores both factors, but it applies to nonsymmetric
-  matrices and to any matrix whose diagonal entries cannot all be filled.
+  matrices, and to the symmetric ones that LDL rejects because of such zeros.
+
+In short, use ``tc.ldl`` for a symmetric positive definite matrix, such as ``A.T @ A`` plus a positive
+multiple of the identity, and ``tc.lu`` when in doubt.
 
 The rest of this section can be skipped on a first read. Both factorizations use "psychologically
 triangular" factors: triangular up to a permutation (an order of elimination of the unknowns). On
@@ -690,8 +709,9 @@ and ``tc.heaviside``, which ignore the point where they are not differentiable.
 Substitution
 ------------
 
-The function :func:`tc.substitute <pytenscalc.symbolic.substitute.substitute>` replaces every
-occurrence of a variable in an expression by another expression of the same shape (also as the
+Substitution changes a formula that is already written, for example to eliminate a variable that
+another expression determines, or to collect several variables in one vector. The function
+:func:`tc.substitute <pytenscalc.symbolic.substitute.substitute>` replaces every occurrence of a variable in an expression by another expression of the same shape (also as the
 method ``f.substitute(x, value)``). The products and sums of the result are simplified again, so a
 variable replaced by zeros disappears. The expression may also be a list, tuple or dict of
 expressions, and the variable a list of variables; the value is then a vector, cut into pieces in
@@ -719,8 +739,10 @@ Structured matrices
 This section matters for problems whose variables or parameters are structured matrices (symmetric,
 diagonal, Toeplitz, ...), and can be skipped on a first read.
 
-A structured matrix (symmetric, diagonal, Toeplitz, Hankel, ...) is built from a vector variable
-that holds its free entries. :func:`tc.symmetric <pytenscalc.symbolic.structured.symmetric>`
+A plain matrix variable has one unknown per entry, although the entries of a structured matrix
+(symmetric, diagonal, Toeplitz, Hankel, ...) repeat or are zero: a symmetric ``n``-by-``n`` matrix has
+only :math:`n(n+1)/2` different entries, and a diagonal one ``n``. To give the solver only these,
+called the *free entries*, a structured matrix is built from a vector variable that holds them. :func:`tc.symmetric <pytenscalc.symbolic.structured.symmetric>`
 returns both: the variable, of the :math:`n(n+1)/2` entries of the lower triangle in row-major
 order, and the symmetric matrix, an expression of it, in which entry ``(i, j)`` above the diagonal
 is entry ``(j, i)``. The matrix is the one to use in the cost and the constraints; the variable is

@@ -1,40 +1,66 @@
-"""Port of TensCalc's example ``examples/mpcmhe/mpcmhe_unicycle.m``: MPC-MHE output feedback for a
-unicycle pursuer trying to catch a velocity-controlled evader.
+"""MPC-MHE output feedback for a unicycle that tries to catch an evader whose velocity it does not
+know.
 
-The pursuer, a unicycle with a constant speed ``v`` and turning rate ``u``, and the evader, with
-velocity ``d``::
+The pursuer is a unicycle with a constant speed ``v`` and turning rate ``u``, and the evader
+chooses its velocity ``d``; in continuous time::
 
     dot x1 = v cos x3,  dot x2 = v sin x3,  dot x3 = u,  dot x4 = d1,  dot x5 = d2
 
 where ``(x1, x2)`` is the pursuer's position, ``x3`` its heading and ``(x4, x5)`` the evader's
-position. Only the positions are measured, with noise: the pursuer estimates the state over a
-backward horizon of ``L`` samples (moving-horizon estimation) while it plans its turning rate over
-a forward horizon of ``T`` samples (MPC), as one saddle-point problem::
+position.
+
+**The problem.** Only the positions are measured, with noise. The pursuer estimates the state over
+a backward horizon of ``L`` samples (moving-horizon estimation, MHE) while it plans its turning
+rate over a forward horizon of ``T`` samples (MPC), as one saddle-point problem::
 
     min_uFuture max_{x(-L), d}  int_0^T |(x1, x2) - (x4, x5)|^2 dt + lambda_u int_0^T uFuture^2 dt
                                 - lambda_d int_{-L}^T |d|^2 dt - lambda_n int_{-L}^0 |n|^2 dt
 
-(trapezoidal rule), subject to ``uFuture^2 <= max_u^2`` (the minimizer's constraints) and
-``|d|^2 <= max_d^2`` (the maximizer's); the past turning rates ``uPast`` and measurements ``yPast``
-are parameters, the noise is ``n = (x1, x2, x4, x5) - yPast`` over the past, and the states
-``x(-L+1), ..., x(T)`` are latent variables defined by the dynamics discretized by forward Euler.
-The cosine and sine of the heading make the problem nonlinear.
+    subject to  uFuture^2 <= max_u^2  (the minimizer's constraints)
+                |d|^2 <= max_d^2      (the maximizer's)
 
-As in the MATLAB example, the solver is generated in C (``cmex2equilibriumLatentCS``), but it
-factors the normal equations of the Newton system with LDL (``factorization="normal_equations"``) instead of the Newton
-matrix with LU: TensCalc's C code, whose LU pivots are fixed when it is generated, fails at the
-first iteration, and the example asks to recreate the solver with pivots chosen from the Newton
-matrix it saved; pytenscalc's C code picks its LU pivots from random values, and its directions
-are then too inaccurate to converge. The first
-``L`` steps apply a zero turning rate while the evader moves at ``(max_d, 0)``; at each of them, a
-random starting point near the evader is drawn, and the last one starts the first solve. Each solve
-is then warm-started from the shifted solution, moved away from the bounds. The evader moves with
-the disturbance the maximizer chose for time 0. When a solve fails, the last solution, shifted by
-one sample, is used. The controls drive the continuous-time model for one sampling time
-(``scipy.integrate.solve_ivp`` with ``RK23``, MATLAB's ``ode23``); the measurement is the positions
-at the start of that interval plus a random noise. The script prints a summary; with ``--plot``,
-it also saves the MATLAB example's figures, after the last step: the last MPC-MHE solution, the
-closed loop's trajectories and inputs, and the solver's statistics (``examples/plotting.py``).
+The past turning rates ``uPast`` and measurements ``yPast`` are parameters, and the noise over the
+past is ``n = (x1, x2, x4, x5) - yPast``. The integrals are discretized by the trapezoidal rule and
+the dynamics by forward Euler. The cosine and sine of the heading make the problem nonlinear.
+
+**Two solvers.** By default, the min-max solver (``tc.minmax``) finds the saddle point. The states
+``x(-L+1), ..., x(T)`` are the maximizer's variables, and the dynamics its equality constraints,
+which may depend on the minimizer's variables. The Newton matrix is symmetric and factored by LDL.
+
+With ``--equilibrium``, or with the reference file, the equilibrium solver finds it, and the states
+are latent variables defined by the dynamics. With the same weights the two must reach the same
+point, a check of each other.
+
+**The weight of the disturbance.** With the min-max solver, the closed loop uses ``LAMBDA_D_MINMAX
+= 50`` instead of ``LAMBDA_D = 1``. With the forward horizon of ``T * SAMPLING_TIME = 8`` s, the
+evader's problem (``u`` fixed) is concave only for ``lambda_d`` above about ``(2 * 8 / pi)^2 =
+26``.
+
+Below that, a steady evader velocity that decreases to 0 at the end of the horizon (``cos(pi t /
+16)``) raises the future distance faster than the penalty on ``d``. Only the speed bound ``|d| <=
+max_d`` then keeps the evader's problem bounded, and the solutions are stationary points but not
+local saddles. The equilibrium solver, which has no second-order condition, converges there; the
+min-max solver cycles in 6 of the 370 solves.
+
+**The closed loop.** The first ``L`` steps apply a zero turning rate while the evader moves at
+``(max_d, 0)``. At each of them, a random starting point near the evader is drawn, and the last one
+starts the first solve. Every other solve starts from the shifted solution of the previous one,
+moved away from the bounds. The evader moves with the disturbance that the maximizer chose for time
+0. When a solve fails, the last solution, shifted by one sample, is used.
+
+The controls drive the continuous-time model for one sampling time (``scipy.integrate.solve_ivp``);
+the measurement is the positions at the start of that interval plus a random noise. The script
+prints a summary. With ``--plot``, it also saves figures, after the last step: the last MPC-MHE
+solution, the closed loop's trajectories and inputs, and the solver's statistics
+(``examples/plotting.py``).
+
+**Differences from TensCalc.** This is a port of TensCalc's ``examples/mpcmhe/mpcmhe_unicycle.m``,
+which uses the equilibrium solver, and ``ode23`` to integrate the model (``RK23`` here). Its Newton
+matrix is factored by LU; here ``--equilibrium`` factors the normal equations with LDL
+(``factorization="normal_equations"``). The LU pivots are fixed when the C code is generated: with
+pytenscalc's, chosen from random values, the directions are too inaccurate to converge, and
+TensCalc's code fails at the first iteration (the example then asks to recreate the solver with
+pivots chosen from the Newton matrix that it saved).
 
 The random starting points and noises come from ``numpy`` (MATLAB's ``randn`` cannot be
 reproduced). When the reference file written by ``benchmarks/mpcmhe_unicycle_tenscalc.m`` is given,
@@ -44,24 +70,8 @@ TensCalc's.
 
 Run from the repository root with::
 
-    uv run python examples/mpcmhe_unicycle.py [--equilibrium] [mpcmhe_unicycle_tenscalc.mat] \
+    uv run python examples/mpcmhe_unicycle.py [--equilibrium] [mpcmhe_unicycle_tenscalc.mat]
         [--plot [FOLDER]] [--show]
-
-By default, the min-max solver (``tc.minmax``) solves the problem as one saddle point: the states
-``x(-L+1), ..., x(T)`` are then the maximizer's variables and the dynamics its equality constraints,
-which may depend on the minimizer's variables. Its Newton matrix is symmetric and factored by LDL,
-without the LU or the normal equations of the equilibrium solver. With ``--equilibrium``, or with
-the reference file, it is solved as in the MATLAB example, by the equilibrium solver. Both formulations
-are kept: with the same weights they must reach the same point, a check of each other.
-
-With the min-max solver, the closed loop weighs the disturbance with ``LAMBDA_D_MINMAX = 50``
-instead of ``LAMBDA_D = 1``. With the forward horizon of ``T * SAMPLING_TIME = 8`` s, the evader's problem
-(``u`` fixed) is concave only for ``lambda_d`` above about ``(2 * 8 / pi)^2 = 26``: below, a steady
-evader velocity, decreasing to 0 at the end of the horizon (``cos(pi t / 16)``), raises the future
-distance faster than the penalty on ``d``, only the speed bound ``|d| <= max_d`` keeps the evader's
-problem bounded, and the solutions are stationary points but not local saddles. The equilibrium
-solver, which has no second-order condition, converges there; the min-max solver cycles in 6 of the
-370 solves.
 """
 
 from __future__ import annotations
@@ -71,6 +81,7 @@ import io
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import plotting
@@ -247,11 +258,11 @@ def build_solver(
     )
 
 
-def set_data(solver: object) -> None:
+def set_data(solver: Any) -> None:
     """Set the parameters that do not change along the closed loop.
 
     Args:
-        solver (object): the solver.
+        solver (Any): the solver.
     """
     solver.set(
         Ts=SAMPLING_TIME,
@@ -290,16 +301,16 @@ def cold_start(
 
 
 def solve(
-    solver: object,
+    solver: Any,
     start: dict[str, np.ndarray],
     u_past: np.ndarray,
     y_past: np.ndarray,
     mu0: float = MU0,
-) -> tuple[object, dict[str, np.ndarray]]:
+) -> tuple[tc.SolveResult, dict[str, np.ndarray]]:
     """One solve of the MPC-MHE problem.
 
     Args:
-        solver (object): the solver, with :func:`set_data` done.
+        solver (Any): the solver, with :func:`set_data` done.
         start (dict[str, np.ndarray]): the starting point, as returned by :func:`cold_start`.
         u_past (np.ndarray): the past controls, shape (NU, L).
         y_past (np.ndarray): the past measurements, shape (NY, L).
@@ -307,7 +318,7 @@ def solve(
             cold start).
 
     Returns:
-        tuple[object, dict[str, np.ndarray]]: the solver's result and its outputs.
+        tuple[tc.SolveResult, dict[str, np.ndarray]]: the solver's result and its outputs.
     """
     solver.set(uPast=u_past, yPast=y_past, **start)
     result = solver.solve(mu0=mu0, max_iter=MAX_ITER)
@@ -361,9 +372,10 @@ def main(
         set_data(solver)
         if formulation == "minmax":
             solver.set(lambda_d=LAMBDA_D_MINMAX)
-        first_matlab = None
-        matlab_start = None
-        if matlab is not None:  # the first problem with TensCalc's starting point and data
+        # the first problem with TensCalc's starting point and data
+        first_matlab: dict[str, Any] = {}
+        matlab_start: dict[str, np.ndarray] = {}
+        if matlab is not None:
             matlab_start = {
                 "x0": matlab["x0Start1"],
                 "x1": matlab["x1Start1"],
@@ -385,13 +397,13 @@ def main(
         }
         u_past = np.zeros((NU, 0))
         y_past = np.zeros((NY, 0))
-        start = None
+        start: dict[str, np.ndarray] = {}
         cold = False  # whether start comes from cold_start (min-max only: see MU0_COLD)
         outputs = {"uFuture": np.zeros((NU, T)), "d": np.zeros((ND, L + T))}
         for step in range(N_STEPS):
             if y_past.shape[1] < L:  # not enough measurements: zero turning rate
-                start = matlab_start if matlab_start is not None else cold_start(rng, xinit)
-                cold = matlab_start is None and formulation == "minmax"
+                start = matlab_start or cold_start(rng, xinit)
+                cold = not matlab_start and formulation == "minmax"
             else:
                 result, new_outputs = solve(
                     solver, start, u_past, y_past, MU0_COLD if cold else MU0
@@ -443,7 +455,7 @@ def main(
         f"  pursuer-evader distance: {distance[L]:.4f} at the first solve, min {distance.min():.4f}"
     )
 
-    if matlab is not None:
+    if reference is not None and matlab is not None:
         compare(reference, matlab, first_matlab, history)
     if plots is not None and plots.enabled:
         plot(plots, outputs, history)
@@ -459,7 +471,7 @@ def plot_data(
     u: np.ndarray,
     u_start: int,
     d: np.ndarray,
-) -> object:
+) -> Any:
     """One figure of the MATLAB example's ``plotData``: the pursuer's and evader's paths, with
     their positions at time ``now`` marked, over the turning rate and the evader's speed.
 
@@ -475,7 +487,7 @@ def plot_data(
         d (np.ndarray): the evader's velocities, shape (ND, n), at the times ``t[:n]``.
 
     Returns:
-        object: the matplotlib figure.
+        Any: the matplotlib figure.
     """
     figure = plots.figure(figsize=(6.4, 7.2))
     grid = figure.add_gridspec(3, 1)
@@ -533,26 +545,14 @@ def plot(plots: plotting.Plots, latest: dict[str, np.ndarray], history: dict[str
     plots.save(figure, "closed_loop")
 
     t = SAMPLING_TIME * np.arange(steps - len(history["J"]), steps)  # times of the solves
-    figure, (top, bottom) = plots.subplots(2, 1, sharex=True)
-    for name in ("J", "Jerr2", "Ju2", "Jd2", "Jn2"):
-        top.plot(t, history[name], ".-", label=name)
-    top.legend()
-    top.grid(True)
-    top.set_title("Solver statistics")
-    bottom.plot(t, history["iterations"], ".-", color="C0")
-    bottom.set_ylabel("# solver iter", color="C0")
-    bottom.grid(True)
-    bottom.set_xlabel("t")
-    right = bottom.twinx()
-    right.plot(t, 1e3 * np.array(history["time"]), ".-", color="C1")
-    right.set_ylabel("solver time [ms]", color="C1")
-    plots.save(figure, "solver_statistics")
+    costs = {name: history[name] for name in ("J", "Jerr2", "Ju2", "Jd2", "Jn2")}
+    plots.solver_statistics(t, costs, history["iterations"], history["time"])
 
 
 def compare(
     reference: Path,
-    matlab: dict[str, object],
-    first: dict[str, object],
+    matlab: dict[str, Any],
+    first: dict[str, Any],
     history: dict[str, list],
 ) -> None:
     """Compare with TensCalc's results (``benchmarks/mpcmhe_unicycle_tenscalc.m``).
@@ -561,8 +561,8 @@ def compare(
 
     Args:
         reference (Path): the ``.mat`` file written by ``mpcmhe_unicycle_tenscalc.m``.
-        matlab (dict[str, object]): its contents.
-        first (dict[str, object]): the outputs, exit reason and Newton steps of the first problem,
+        matlab (dict[str, Any]): its contents.
+        first (dict[str, Any]): the outputs, exit reason and Newton steps of the first problem,
             solved from TensCalc's starting point with its past controls and measurements.
         history (dict[str, list]): the closed loop's history.
     """

@@ -6,10 +6,11 @@ from .minmax_solver import MinmaxMixin, minmax
 from .optimize_solver import OptimizerMixin, optimize
 from .options import EquilibriumOptions, MinmaxOptions, OptimizeOptions
 from .result import ExitReason, SolveResult
-from .structure import DecoupledWarning, StructureWarning
+from .structure import DecoupledWarning, DomainWarning, StructureWarning
 
 __all__ = [
     "DecoupledWarning",
+    "DomainWarning",
     "EquilibriumMixin",
     "EquilibriumOptions",
     "ExitReason",

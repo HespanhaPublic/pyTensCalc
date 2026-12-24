@@ -9,16 +9,20 @@ looks wrong, the cause is one of three kinds, and each needs a different fix:
   violates a constraint, or options unsuited to the problem;
 - **the linear algebra of the generated code**: the way the generated code solves the linear
   equations of each iteration can fail for some data although the problem is fine; the same solve
-  succeeding on ``backend="python"`` points to this. In detail, the C :term:`backends <backend>` decide, when the code is generated,
-  the order in which the linear system of each :term:`Newton step` eliminates its unknowns, and
-  ``python-sparse``'s LDL does not :term:`pivot` numerically; for some data, that order divides by a number
-  that is zero or nearly zero (a zero or tiny *pivot*); a structure can also hide zeros from the
-  order (a dense constant with zeros on ``c-blocks``);
+  succeeding on ``backend="python"`` points to this;
 - **a bug in pyTensCalc**.
 
 Start with the table of reasons and the checklist of :ref:`optimization-when-a-solve-fails`. When
-they do not settle it, pyTensCalc installs a guide that finds which, written for an AI coding agent
-but readable by anyone, and commands for its experiments.
+they do not settle it, use the guide that pyTensCalc installs, which tells how to find which of the
+three is the cause (it is written for an AI coding agent, but anyone can read it), and the commands
+that run its experiments.
+
+For experts, more on the second cause: solving linear equations by elimination divides by one number
+per unknown, the :term:`pivot`, and fails when a pivot is zero or nearly zero. The C
+:term:`backends <backend>` choose the order of the elimination when the code is generated, and the LDL
+of ``python-sparse`` does not change its order to avoid a small pivot, so some data can lead to one.
+On ``c-blocks``, a dense constant that contains zeros can also hide them from the choice of the
+order.
 
 The guide
 ---------
@@ -114,11 +118,15 @@ of the start change the result, the problem has several nearby solutions. Otherw
 is the suspect, and ``trace`` and ``factors``, for experts, locate the cause. The commands are:
 
 - ``backends``: one solve per :term:`backend` from the same values; the exit reason, the :term:`Newton steps <Newton step>` and how
-  far the outputs of the backends are from each other.
-- ``starts``: solves from values perturbed by about :math:`10^{-14}`; different solutions mean that
-  rounding alone decides the Newton path (a :term:`nonconvex <convex>` problem with nearby local solutions), not a
-  bug.
-- ``trace``: two backends after 1, 2, ... Newton steps, and the step where they part.
+  far the outputs of each backend are from those of the first. It runs ``python``, ``c`` and
+  ``c-blocks``; without a C compiler, add ``--backends python,python-sparse,python-scipy``.
+- ``starts``: solves on one backend, from values perturbed by about :math:`10^{-14}`; different solutions mean that
+  rounding alone decides the path of the solver (a :term:`nonconvex <convex>` problem with nearby
+  local solutions), not a bug. It runs on ``c``: name the backend that fails with ``--backend``, for
+  example ``--backend c-blocks``.
+- ``trace``: two backends after 1, 2, ... Newton steps, with the difference of their outputs after
+  each, which shows the step where they part. It compares ``python`` and ``c``;
+  ``--backends python,c-blocks`` compares others.
 - ``factors``: for each :term:`factorization` of the solver, the structure of the matrix, the :term:`stage` LDL of
   ``c-blocks`` against a dense LDL on random values (with the first wrong :term:`pivot` when it is wrong),
   and the zero and small pivots of its fixed pivot order.
@@ -154,8 +162,14 @@ the same results, as text:
    )
    print(sum(Saddle.sizes))  # 2
    solver = Saddle()
-   solver.set_x(np.array([0.5, 0.0]))
+   solver.set(x=np.array([0.5, 0.0]))
    print(solver.solve(max_iter=50).unmet)  # ('regularization',): held at a saddle
    print(describe_second_order(solver))
    # minimizer: 1 of 2 curvatures not positive
    #   curvature -2.0000e+00: x[1] +1.000, x[0] +0.000
+
+The output says that the cost curves downward (the curvature is negative) when ``x[1]`` moves and
+``x[0]`` does not, so the point is not a minimum. The usual next step is to start again from a point
+moved a little in that direction, here with ``x[1]`` different from 0. In this example the cost then
+decreases forever, since :math:`-x_1^2` has no lower bound: the problem itself needs a bound on
+``x[1]`` or another cost.

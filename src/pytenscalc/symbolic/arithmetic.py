@@ -234,6 +234,39 @@ def maximum(x: Any, y: Any) -> Expression:
     return Expression("max2", x.shape, None, (x, y))
 
 
+def where(condition: Any, x: Any, y: Any = 0.0) -> Expression:
+    """``x`` when a scalar condition is nonzero, else ``y`` (as ``numpy.where``).
+
+    The one not chosen counts as 0 whatever its value, also when it is NaN or infinite, where
+    ``condition * x + (1 - condition) * y`` would be NaN; it is still computed. The gradient is that
+    of the one chosen: the condition is taken as constant.
+
+    Args:
+        condition (Any): a scalar.
+        x (Any): a tensor.
+        y (Any): a tensor of the same shape, or a scalar.
+
+    Returns:
+        Expression: the tensor chosen.
+
+    Raises:
+        ValueError: if the condition is not a scalar, or the shapes differ.
+    """
+    condition = as_expression(condition)
+    if condition.shape != ():
+        raise ValueError(f"the condition must be a scalar (not shape {condition.shape})")
+    x, y = _match_scalars(as_expression(x), as_expression(y))
+    chosen = [
+        (
+            zeros(x.shape)
+            if e.kind == "zeros"
+            else Expression("where", x.shape, nonzero, (condition, e))
+        )
+        for nonzero, e in ((True, x), (False, y))
+    ]
+    return _plus([(e, 1) for e in chosen], x.shape)
+
+
 def sum_squares(x: Any, weight: Any = None) -> Expression:
     """Sum of the squares of all entries, or the quadratic form ``x' S x``.
 

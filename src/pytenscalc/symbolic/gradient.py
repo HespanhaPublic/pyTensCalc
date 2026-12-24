@@ -10,7 +10,7 @@ structurally identical subexpressions are differentiated once.
 
 from __future__ import annotations
 
-from .arithmetic import as_dense
+from .arithmetic import as_dense, where
 from .componentwise import function
 from .constructors import as_expression, eye, zeros
 from .linalg import det, inv, solve
@@ -179,6 +179,9 @@ def _gradient_rule(
             result = term if result is None else result + term
         assert result is not None
         return result
+    if kind == "where":
+        g = grad(operands[1])
+        return where(operands[0], g) if f.parameters else where(operands[0], zeros(g.shape), g)
     if kind == "ctranspose":
         return _gradient(tprod(operands[0], (2, 1)), x, memo)
     if kind == "sum_squares":

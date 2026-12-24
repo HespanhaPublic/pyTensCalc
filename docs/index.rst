@@ -10,7 +10,9 @@ formulas in Python, much as in numpy; pyTensCalc finds the derivatives and write
 New here? Read :doc:`guide/intro`. Have a problem to solve? Find one like it in
 :doc:`examples/index`.
 
-The code below builds a formula and its derivatives; the first solver is in
+For example, fitting a linear model means finding the ``x`` that makes ``A @ x`` as close as possible
+to the measurements ``b``. The code below writes the cost ``J`` of this problem and its first and
+second derivatives (its :term:`gradient` and :term:`Hessian`); the first solver is in
 :doc:`guide/optimization`.
 
 .. code-block:: python
@@ -47,6 +49,7 @@ for nonlinear constrained optimization over tensors, solved by a primal-dual int
 
    examples/index
    examples/least-squares
+   examples/allocation
    examples/games
    examples/mpc
    examples/semidefinite

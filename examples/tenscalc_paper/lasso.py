@@ -1,18 +1,24 @@
-"""Lasso, from Section 8 of the TensCalc paper (MATLAB script ``lasso_ex.m``).
+"""Lasso regression, from Section 8 of the TensCalc paper.
 
-Given ``N`` training pairs ``(x_i, y_i)`` in ``R^K x R``, solves
+The data are ``N`` training pairs ``(x_i, y_i)``, with ``K = 20`` features ``x_i``. The
+coefficients ``beta`` minimize the squared errors, with a bound on the sum of their absolute
+values::
 
     minimize    sum_i (y_i - beta . x_i)^2
     w.r.t.      beta in R^K
-    subject to  sum_j |beta_j| <= lambda
+    subject to  sum_j |beta_j| <= bound
 
-writing ``|beta_j|`` with the slack variables ``abs_beta >= beta`` and ``abs_beta >= -beta``,
-for ``K = 20`` features. The paper times it against ``N``; each instance draws the rows ``x_i`` and
-the ``y_i`` from standard normal distributions, with ``lambda = 1``, and starts from ``beta = 0``,
-``abs_beta = lambda / (2 K)``.
+The absolute values are written with the slack variables ``abs_beta``::
 
-The solver options are the MATLAB script's: no multiple of the identity added to the Hessian, the
-cost not scaled. As the script, the solver takes an affine step (``affine_step=True``).
+    sum_j abs_beta_j <= bound,    abs_beta >= beta,    abs_beta >= -beta
+
+The paper times it against ``N``. As in its MATLAB script ``lasso_ex.m``:
+
+- each instance draws the ``x_i`` and the ``y_i`` from standard normal distributions, with ``bound
+  = 1`` (the paper's ``lambda``);
+- the solver starts from ``beta = 0``, ``abs_beta = bound / (2 K)``;
+- it adds no multiple of the identity to the Hessian, does not scale the cost, and takes an affine
+  step (``affine_step=True``).
 
 Run from the repository root with (``N`` defaults to 100)::
 
@@ -30,7 +36,7 @@ import numpy as np
 import pytenscalc as tc
 
 FEATURES = 20  # K
-LAMBDA = 1.0
+LAMBDA = 1.0  # the bound on the sum of the absolute values
 OPTIONS = tc.OptimizeOptions(
     affine_step=True,
     weight_correction=False,  # as TensCalc
@@ -57,26 +63,26 @@ def build(
         classname (str | None): name of the class (default ``lasso_<N>``).
 
     Returns:
-        type: the solver class; parameters ``X`` (N x K), ``y`` (N), ``lambda``; variables
+        type: the solver class; parameters ``X`` (N x K), ``y`` (N), ``bound``; variables
         ``beta`` and ``abs_beta`` (K); outputs ``J``, ``beta`` and ``abs_beta``.
     """
     K = FEATURES
     # parameters
     X = tc.variable("X", N, K)
     y = tc.variable("y", N)
-    lambda_ = tc.variable("lambda")
+    bound = tc.variable("bound")
     # optimization variables
     beta = tc.variable("beta", K)
     abs_beta = tc.variable("abs_beta", K)
     # criteria
     J = tc.sum_squares(y - X @ beta)
     # constraints
-    constraints = [beta >= -abs_beta, beta <= abs_beta, tc.sum(abs_beta) <= lambda_]
+    constraints = [beta >= -abs_beta, beta <= abs_beta, tc.sum(abs_beta) <= bound]
     return tc.optimize(
         objective=J,
         variables=[beta, abs_beta],
         constraints=constraints,
-        parameters=[X, y, lambda_],
+        parameters=[X, y, bound],
         outputs={"J": J, "beta": beta, "abs_beta": abs_beta},
         options=options,
         backend=backend,
@@ -91,7 +97,7 @@ def set_fixed(solver: Any) -> None:
     Args:
         solver (Any): an instance of the solver class.
     """
-    solver.set_lambda(LAMBDA)
+    solver.set(bound=LAMBDA)
 
 
 def set_instance(solver: Any, rng: np.random.Generator, N: int) -> dict[str, np.ndarray]:
@@ -108,10 +114,8 @@ def set_instance(solver: Any, rng: np.random.Generator, N: int) -> dict[str, np.
     K = FEATURES
     X = rng.standard_normal((N, K))  # shape: (N, K)
     y = rng.standard_normal(N)  # shape: (N,)
-    solver.set_X(X)
-    solver.set_y(y)
-    solver.set_beta(np.zeros(K))
-    solver.set_abs_beta(LAMBDA / 2 / K * np.ones(K))
+    solver.set(X=X, y=y)
+    solver.set(beta=np.zeros(K), abs_beta=LAMBDA / 2 / K * np.ones(K))
     return {"X": X, "y": y}
 
 

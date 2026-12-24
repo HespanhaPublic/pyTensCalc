@@ -1,17 +1,26 @@
-"""Port of TensCalc's examples/csparse/tutorialFIM.m: Fisher information matrix of camera images.
+"""The Fisher information matrix of 100,000 camera images, computed by generated code.
 
-A point moves with constant velocity, ``q = theta[0:3] + theta[3:6] t``, and a camera with matrix
-``M`` at position ``p`` sees it at ``mu = M[0:2] (p - q) / (M[2] (p - q))``, with an error of
-covariance ``S``. The Fisher information matrix of ``theta`` for one image is
-``FIM = g' S^{-1} g``, with ``g`` the gradient of ``mu`` with respect to ``theta``. The script sums
-it over 100,000 images taken at random times and positions. The computation is generated in C
-(TensCalc's ``cmex2compute``), in a temporary folder.
+A point moves with constant velocity, and a camera with matrix ``M``, at the position ``p``, sees
+it at ``mu``, with an error of covariance ``S``::
 
-The data are drawn as MATLAB's ``rand`` after ``RandStream('mt19937ar', 'Seed', 0)``: numpy's
-``RandomState(5489)`` is the same Mersenne twister, and MATLAB fills arrays column by column, so the
-numbers match TensCalc's run.
+    q  = theta[0:3] + theta[3:6] t
+    mu = M[0:2] (p - q) / (M[2] (p - q))
 
-Run from the repository root with ``uv run python examples/csparse/tutorialFIM.py``.
+The Fisher information matrix of ``theta`` for one image tells how much the image says about the
+motion::
+
+    FIM = g' S^{-1} g,    g the gradient of mu with respect to theta
+
+The script sums it over 100,000 images taken at random times and positions. The computation is
+generated in C, in a temporary folder.
+
+This is a port of TensCalc's ``examples/csparse/tutorialFIM.m``. The data are the same as MATLAB's
+``rand`` after ``RandStream('mt19937ar', 'Seed', 0)``: numpy's ``RandomState(5489)`` is the same
+Mersenne twister, and MATLAB fills arrays column by column.
+
+Run from the repository root with::
+
+    uv run python examples/csparse/tutorialFIM.py
 """
 
 import tempfile

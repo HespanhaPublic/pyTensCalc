@@ -15,9 +15,8 @@ Example::
         outputs={"J": tc.sum_squares(A @ x - b), "x": x},
     )
     solver = Solver()
-    solver.set_A(A0)
-    solver.set_b(b0)
-    solver.set_x(x0)  # initial value
+    solver.set(A=A0, b=b0)
+    solver.set(x=x0)  # initial value
     result = solver.solve(mu0=1.0, max_iter=30)
     outputs = solver.get_outputs()  # {"J": ..., "x": ...}
 """
@@ -62,6 +61,7 @@ from .problem import (
     variables_in,
 )
 from .progress import current_build, end_build, start_build
+from .restoration import declare_restoration
 from .result import SolveResult
 from .structure import Player, check_structure
 
@@ -174,7 +174,7 @@ class OptimizerMixin:
     ) -> SolveResult:
         """Solve the optimization from the values set for the parameters and variables.
 
-        The primal variables start at the values given to their ``set_<name>`` methods, which
+        The primal variables start at the values given to :meth:`set`, which
         the solver does not change: calling ``solve`` again restarts from them.
 
         Args:
@@ -206,12 +206,16 @@ class OptimizerMixin:
         has_c_loop = hasattr(self, "_solve_c")
         if loop is None:
             loop = "c" if has_c_loop else "jax" if self.backend == "jax" else "python"
+            if self.options.line_search == "filter":
+                loop = "python"
         if loop not in LOOPS:
             raise ValueError(f"loop must be one of {LOOPS} (not {loop!r})")
         if loop == "c" and not has_c_loop:
             raise ValueError('loop="c" needs the C backend')
         if loop == "jax" and self.backend != "jax":
             raise ValueError('loop="jax" needs the JAX backend')
+        if self.options.line_search == "filter" and loop != "python":
+            raise ValueError('line_search="filter" needs loop="python"')
         self._check_all_set()
         if initial_regularization is None:
             initial_regularization = self._add_eye_default()
@@ -566,6 +570,7 @@ def optimize(
     compiler: str | None = None,
     folder: str | Path | None = None,
     cache: bool | str | Path = True,
+    typical_instance: Mapping[str, Any] | None = None,
 ) -> None:
     """Generate a solver class for ``min objective(variables, parameters)`` subject to the
     constraints (``class2optimizeCS``), or load it from the cache when it was generated before
@@ -582,7 +587,7 @@ def optimize(
     ``Lambda2_``, ... (dual matrices of the matrix inequalities), ``u_`` (all primal
     variables, packed), ``F_``, ``G_``, ``lambda_``, ``nu_`` (all inequalities, equalities and
     their duals, packed), ``mu_`` (barrier parameter), ``Hess_`` (Newton matrix), ``dHess_`` and
-    ``lHess_`` (its LDL factors), ``Lf_u_`` and ``Lf_uu_`` (gradient and Hessian of the Lagrangian),
+    ``lHess_`` (its LDL factors, not with ``factorization="lu"``), ``Lf_u_`` and ``Lf_uu_`` (gradient and Hessian of the Lagrangian),
     ``b_`` and ``dx_`` (right-hand side and solution of the Newton system), ``addEye2HessianU_``
     and ``addEye2HessianEq_``.
 
@@ -609,6 +614,10 @@ def optimize(
             (``PYTENSCALC_CACHE``, else ``.pytenscalc-cache`` next to the virtual environment;
             outside one, a folder of the user), a path for another, ``False``
             for no cache (the files go to a temporary folder).
+        typical_instance (Mapping[str, Any] | None): on the backend ``"c"`` with
+            ``factorization="lu"``, the values of the parameters and of the variables (a start), by
+            name, of a typical instance, from which the order of the pivots is chosen, as in
+            :func:`~pytenscalc.solvers.equilibrium_solver.equilibrium`; ignored otherwise.
 
     Returns:
         type: the class (this function's body writes its code into ``folder``; its decorator
@@ -658,6 +667,8 @@ def optimize(
     )
 
     special = declare_ipm(code, u, objective, G, F, nu, lambda_, options, matrix_inequalities)
+    if options.line_search == "filter" and G.size > 0:
+        declare_restoration(code, special.pop("restoration"))
     output_expressions = unscale_duals(
         output_expressions, [nu, lambda_], special["duals"], ["nu", "lambda"]
     )
@@ -685,7 +696,12 @@ def optimize(
         # the inertia of the Newton matrix, which does not count the matrix inequalities
         info["inertia_desired"] = [nU, nF + nG]
         info["matrix_inequalities"] = nM
-    write_solver(code, backend, classname, Path(folder), "optimize", options, info, compiler)
+    typical = None
+    if typical_instance is not None and backend == "c" and options.factorization == "lu":
+        typical = typical_inputs(code, typical_instance, options)
+    write_solver(
+        code, backend, classname, Path(folder), "optimize", options, info, compiler, typical
+    )
 
 
 def _version() -> str:

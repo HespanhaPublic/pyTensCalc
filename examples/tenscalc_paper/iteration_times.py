@@ -1,20 +1,24 @@
-"""The time of each Newton step of consecutive solves: the counterpart of the paper's figure of
-the computation time of each iteration (``plotIterations.m``, Section "Exploiting sparsity"), on
-the sparse formulation of its constrained LQR (:mod:`lqr_sparsity`) with ``N = 100``.
+"""The time of each Newton step of consecutive solves.
 
-The generated code keeps every value it computed and recomputes only what depends on the values
+This is the counterpart of the paper's figure of the computation time of each iteration
+(``plotIterations.m``, Section "Exploiting sparsity"), on the sparse formulation of its constrained
+LQR (:mod:`lqr_sparsity`) with ``N = 100``.
+
+The generated code keeps every value it computed, and recomputes only what depends on the values
 that changed. The first iteration of the first solve computes everything, including what depends
-only on the parameters that do not change between instances; later solves reuse it. The paper saw
-about 150 us for the first iteration of the first solve, 35 us for the first iteration of the next
-ones and 25 us for the others.
+only on the parameters that do not change between instances, and later solves reuse it. The paper
+saw about 150 us for the first iteration of the first solve, 35 us for the first iteration of the
+next ones and 25 us for the others.
 
 The solver is built on the ``c`` backend with ``-D<CLASSNAME>_ITERATION_TIMES`` (option
-``c_flags``), which makes the C loop record the time of the start of each iteration
-(:func:`pytenscalc.solvers.ipm_solver_c.iteration_times`). Each solve is a new random instance,
-as in the paper. The sequence of solves is repeated ``--repeats`` times, each time from a fresh
-instance of the class (nothing computed yet), and the median of each interval is reported, so that
-other programs running at the same time disturb the times less. The very first solve of the
-process, whose code and data are not yet in the processor's caches, is reported apart.
+``c_flags``), which makes the C loop record when each iteration starts
+(:func:`pytenscalc.solvers.ipm_solver_c.iteration_times`). Each solve is a new random instance, as
+in the paper.
+
+The sequence of solves is repeated ``--repeats`` times, each time from a fresh instance of the
+class (nothing computed yet), and the median of each interval is reported, so that other programs
+running at the same time disturb the times less. The very first solve of the process, whose code
+and data are not yet in the processor's caches, is reported apart.
 
 Run from the repository root with::
 

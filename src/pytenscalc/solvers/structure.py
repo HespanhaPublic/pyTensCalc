@@ -10,7 +10,7 @@ Jacobian of the equalities at random values. Each entry of a variable belongs to
 Newton matrix is the gradient of its players' Lagrangians, so only their costs and constraints
 count for it.
 
-Two kinds of warnings:
+Three kinds of warnings:
 
 - :class:`StructureWarning`, the solve may fail:
 
@@ -28,6 +28,10 @@ Two kinds of warnings:
   too long, a missing coupling): an entry whose every cost term and constraint involves no other
   entry (the removable ones left out), so its value is set by its own terms and affects nothing
   else. Not raised when every entry is decoupled (a separable problem).
+
+- :class:`DomainWarning`, a step may leave the domain of a function: the argument of a logarithm, a
+  square root or a power that is not an integer, which no inequality keeps positive
+  (:mod:`~pytenscalc.solvers.domain`).
 """
 
 from __future__ import annotations
@@ -51,6 +55,7 @@ from ..symbolic.gradient import gradient
 from ..symbolic.node import Expression
 from ..symbolic.shaping import concatenate, reshape
 from ..symbolic.structured import entry_position
+from .domain import describe, unsafe_arguments
 from .problem import pack_variables, variables_in
 
 # entries listed in one message before "and N more"
@@ -59,6 +64,8 @@ MAX_LISTED = 8
 MAX_RANK_ENTRIES = 4_000_000
 # singular values below this times the largest count as zero
 RANK_TOLERANCE = 1e-9
+# the functions of :class:`DomainWarning`, in words
+_FUNCTIONS = {"log": "logarithm", "sqrt": "square root", "power": "power"}
 
 
 class StructureWarning(UserWarning):
@@ -69,6 +76,12 @@ class StructureWarning(UserWarning):
 class DecoupledWarning(UserWarning):
     """Some entries of the variables are decoupled from the rest of the problem: harmless to the
     solver, but often a modelling slip (:func:`check_structure`)."""
+
+
+class DomainWarning(UserWarning):
+    """No inequality keeps the argument of a logarithm, a square root or a power that is not an
+    integer positive: a step of the solver may make it negative, and the solve then stops with the
+    exit reason ``NAN`` (:func:`check_structure`)."""
 
 
 @dataclass
@@ -181,8 +194,9 @@ def check_structure(
     players: list[Player],
 ) -> list[str]:
     """Warn about the structures of a problem that make its Newton matrix singular or hard to
-    order (:class:`StructureWarning`), and about decoupled entries (:class:`DecoupledWarning`);
-    see the module's docstring.
+    order (:class:`StructureWarning`), about decoupled entries (:class:`DecoupledWarning`), and
+    about functions whose arguments may leave their domain (:class:`DomainWarning`); see the
+    module's docstring.
 
     Args:
         variables (dict[str, Sequence[Expression]]): the variables, by group (``"variables"``,
@@ -225,6 +239,33 @@ def check_structure(
             parsed.append(_Constraint(f"{group}[{k}]", kind, c.operands[0]))
     names = _Names(all_variables, parsed)
     group_of = {id(c): c.label.split("[")[0] for c in parsed}
+
+    messages: list[tuple[str, type]] = []
+
+    def add(category: type, *parts: str) -> None:
+        messages.append(("".join(parts), category))
+
+    unsafe = unsafe_arguments(
+        [*(p.objective for p in players), *(c.expression for c in parsed)],
+        all_variables,
+        [c.expression for c in parsed if c.kind == "inequality"],
+        [c.expression for c in parsed if c.kind == "matrix"],
+    )
+    if unsafe:
+        listed = []
+        for u in unsafe:
+            some = len(u.entries) < u.argument.size
+            entries = f" (entries {_listing([_index_text(i) for i in u.entries])})" if some else ""
+            listed.append(f"{describe(u.argument)}{entries}, of a {_FUNCTIONS[u.function]}")
+        add(
+            DomainWarning,
+            f"no inequality is found that keeps these arguments positive: "
+            f"{_listing(list(dict.fromkeys(listed)))}. The solver keeps the inequalities at every "
+            "step, but the equalities only at the solution, so a step may make such an argument "
+            "negative, where the function has no value: the solve can then stop with the exit "
+            "reason NAN. Add the constraint argument >= 0; or, if the argument is positive for "
+            "another reason, say so with nonneg=True: tc.log(argument, nonneg=True)",
+        )
 
     # the problem on one vector z
     expressions: list = [[p.objective for p in players], [c.expression for c in parsed]]
@@ -284,6 +325,7 @@ def check_structure(
     matrix_jacobians = [gradient(c.expression, z) for c in matrices]
 
     code = Computation()
+    code.rewrite_rules = ()  # only the patterns matter here, and the rewrites can take minutes
     gets = [newton, *objective_gradients, *objective_hessians, *jacobians, *matrix_jacobians]
     for v in variables_in(gets).values():
         code.declare_set(v)
@@ -346,11 +388,6 @@ def check_structure(
         removed[e] = r
         active_rows.discard(r)
         pending += [o for o in row_entries[r] if o not in removed]
-
-    messages: list[tuple[str, type]] = []
-
-    def add(category: type, *parts: str) -> None:
-        messages.append(("".join(parts), category))
 
     unused = [
         e

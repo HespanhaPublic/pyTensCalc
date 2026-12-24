@@ -1,8 +1,9 @@
-"""How the options of the C code generation change the code size and the solve time of the examples
-of the TensCalc paper: the counterpart of the paper's studies of the compiler's optimization flags,
-of ``maxInstructionsPerFunction`` and of ``minInstructions4loop`` (its ``makeAllFigures.m``).
+"""How the options of the C code generation change the code size and the solve time.
 
-The paper's options map to pytenscalc's as follows (:class:`tc.OptimizeOptions`):
+This is the counterpart, on the examples of the TensCalc paper, of the paper's studies of the
+compiler's optimization flags, of ``maxInstructionsPerFunction`` and of ``minInstructions4loop``
+(its ``makeAllFigures.m``). The paper's options map to pytenscalc's as follows
+(:class:`tc.OptimizeOptions`):
 
 - the compiler's optimization (``compilerOptimization``: ``-O0`` to ``-Ofast``, default
   ``-Ofast`` in the paper's figures): ``c_flags``, default ``-O1``;
@@ -11,12 +12,14 @@ The paper's options map to pytenscalc's as follows (:class:`tc.OptimizeOptions`)
 - ``minInstructions4loop`` (10, 50, 100; default 50), with ``-Ofast`` and ``-Os``:
   ``c_min_instructions_for_loop`` (default 8; 0 writes no loops).
 
-For each problem, size and variant, it builds the solver in a fresh folder (``c`` backend) and
-measures, as ``scaling.py``: the build time, the sizes of the C source and of the library, and the
-solves of random instances (until ``--repeats`` solves or ``--seconds`` have passed, the first 3
-left out): the median solve time, the median time per Newton step, the mean Newton steps and the
-failures. With ``--paper FOLDER``, the paper's measurements of the same variants are read from its
-``.mat`` files (``<script>_<flag>_LDL1_sm0_umf0_lp<loop>_in<function>.mat``).
+For each problem, size and variant, the script builds the solver in a fresh folder (``c`` backend)
+and measures, as ``scaling.py``: the build time, the sizes of the C source and of the library, and
+the solves of random instances (until ``--repeats`` solves or ``--seconds`` have passed, the first
+3 left out). For the solves, it reports the median time, the median time per Newton step, the mean
+Newton steps and the failures.
+
+With ``--paper FOLDER``, the paper's measurements of the same variants are read from its ``.mat``
+files (``<script>_<flag>_LDL1_sm0_umf0_lp<loop>_in<function>.mat``).
 
 Run from the repository root with::
 

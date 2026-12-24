@@ -1,11 +1,12 @@
 # pyTensCalc
 
-Write an optimization problem as formulas in Python, and get a fast solver made for that problem.
+Write formulas on arrays in Python, and get fast code that evaluates them, or a fast solver made for
+your problem.
 
-pyTensCalc is for problems that must be solved many times, with new data each time, such as choosing
-the next move of a robot or a vehicle from its latest measurements. You write what to minimize and
-the limits to respect; pyTensCalc works out the derivatives and generates the code of the solver, in
-C or in Python.
+pyTensCalc is for computations that run many times, with new data each time: fitting a model to
+measurements, choosing the next move of a robot or a vehicle, finding the best decision under limits
+or against an opponent, or evaluating a long formula and its derivatives. You write the formulas;
+pyTensCalc works out the derivatives and generates the code, in C or in Python.
 
 Documentation: [pytenscalc.readthedocs.io](https://pytenscalc.readthedocs.io) (user guide, API
 reference, guide for TensCalc users), with a
@@ -20,16 +21,19 @@ constraints are written with numpy-like operators. pyTensCalc then:
 
 - computes the first and second derivatives (the gradient and the Hessian) from the formulas, and
   finds which of their entries are always zero, to skip them;
-- generates a solver for that problem alone (a primal-dual interior-point method, which approaches
-  the solution from inside the constraints): in C, with the sparse factorizations of the Newton
-  system unrolled at generation time, or in Python (numpy, SciPy);
+- generates a solver for that problem alone, in C or in Python (numpy, SciPy). The solver improves a
+  starting point step by step, always strictly inside the inequality constraints (a primal-dual
+  interior-point method); in C, the linear equations of each step are solved by code written for
+  their pattern of zeros;
 - compiles it (for C) and caches it, so the same problem is never generated twice.
 
-The generated solver is then called many times with new parameter values, which is what model
-predictive control, moving-horizon estimation and other repeated optimizations need: on the
-benchmark problems, the C solver takes from 0.02 ms per solve (200 variables, no constraints) to 124
-ms (a quadcopter MPC over 500 steps) on the minimizations, 19 ms with the backend `"c-blocks"`
-(below).
+The generated solver is then called many times with new parameter values, which is what repeated
+optimizations need, such as model predictive control (MPC: choosing the next control of a system by
+optimizing its predicted behavior, again at every time step) and moving-horizon estimation
+(estimating the state of a system from its last measurements). On the minimizations of the
+benchmarks, the C solver takes from 0.04 ms per solve (200 variables, no constraints) to 41 ms (MPC
+of a quadcopter over 500 time steps); a second kind of C code, `"c-blocks"` (see
+[Backends](#backends)), takes 19 ms on the latter.
 
 Three kinds of problems are supported:
 
@@ -39,6 +43,13 @@ Three kinds of problems are supported:
 - **min-max problems** (`minmax`): minimize a cost against an opponent that maximizes it, such as a
   worst-case disturbance; the cost need not be bowl-shaped in either player's variables
   (nonconvex-nonconcave problems).
+
+The constraints of all three can also require a matrix to be positive definite (semidefinite
+constraints). Without a solver, the class `Computation` turns any set of formulas into a class that
+evaluates them, and computes again only what depends on the inputs that changed.
+
+For example, take a least-squares problem: given a matrix `A` and a vector `b`, find the `x` that
+makes `A @ x` as close as possible to `b`. Its cost `J` and the derivatives of `J` are written as:
 
 ```python
 import pytenscalc as tc
@@ -52,7 +63,8 @@ g = tc.gradient(J, x)  # shape (3,)
 H = tc.hessian(J, x)  # shape (3, 3)
 ```
 
-A solver for a constrained least-squares problem, with the parameters `A` and `b` given at run time:
+The code below generates a solver that finds the best `x` with every entry between 0 and 0.05, and
+runs it on one `A` and `b`, which can change at each solve:
 
 ```python
 import numpy as np
@@ -121,12 +133,13 @@ Codex, GitHub Copilot, Cursor, Gemini CLI and other agents that read skills, fol
 
 ## Comparison with other tools
 
-On the benchmark problems, the C solver solves 20 to 71 times faster than CasADi with IPOPT (on all
-problems but one, where it is 1.8 to 2.1 times faster) and 5 to 56 times faster than CVXPY with
-Clarabel on the convex ones; CVXPYgen's generated QOCO solver, the closest to it, is 1.5 to 3.8
-times slower where it builds (it did not build in 15 minutes on two of the six); its builds take
-longer than CVXPY's and than CasADi's interpreted solver's (details in
-[benchmarks/README.md](benchmarks/README.md)).
+On the benchmark problems, the C solver solves 20 to 71 times faster than CasADi (a package for
+writing formulas and their derivatives) with the general-purpose solver IPOPT, on all problems but
+one, where it is 1.8 to 2.1 times faster. It is 5 to 56 times faster than CVXPY (a package for
+writing convex problems) with the solver Clarabel, on the convex ones; CVXPYgen's generated QOCO
+solver, the closest to it, is 1.5 to 3.8 times slower where it builds (it did not build in 15
+minutes on two of the six); its builds take longer than CVXPY's and than CasADi's interpreted
+solver's (details in [benchmarks/README.md](benchmarks/README.md)).
 
 ## Relation to TensCalc
 
@@ -144,8 +157,8 @@ What differs:
 - **New backends.** `python-sparse`, `python-scipy` and `c-blocks` have no counterpart in TensCalc,
   whose code generators write MATLAB code (`class2optimizeCS`) or scalarized C (`cmex2optimizeCS`).
 - **The C solver.** The whole solver loop is generated in C and called through ctypes, with no MEX
-  gateway; it solves 1.5 to 2.7 times faster than TensCalc's C solver on three benchmark problems,
-  about as fast on the dense one, and builds 4.8 to 39 times faster.
+  gateway; it solves 1.2 to 3.2 times faster than TensCalc's C solver on three benchmark problems,
+  about as fast on the dense one, and builds 4.2 to 41 times faster.
 - **A cache of solvers by default**, keyed by the problem's structure (package
   `packages/pedigrees`), instead of FunParTools' pedigrees, which TensCalc uses only on request.
 - **Matrix inequalities.** `tc.optimize`, `tc.equilibrium` and `tc.minmax` accept `matrix_ge` and

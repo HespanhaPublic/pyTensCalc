@@ -5,6 +5,8 @@ sizes), checked against SciPy and closed forms on both backends.
 from __future__ import annotations
 
 import importlib.util
+import inspect
+import re
 import shutil
 
 import numpy as np
@@ -43,6 +45,14 @@ A = tc.variable("A", N, n)
 b = tc.variable("b", N)
 x = tc.variable("x", n)
 J = tc.sum_squares(A @ x - b) / N
+
+
+def available_backends() -> list[str]:
+    """The backends that this computer can run."""
+    names = [*VALUE_FORMATS]
+    if importlib.util.find_spec("jax") is not None:
+        names.append("jax")
+    return names + (["c", "c-blocks"] if shutil.which("cc") else [])
 
 
 def _solver(backend: str, tmp_path, name: str, **kwargs) -> object:
@@ -319,8 +329,6 @@ def test_optimize_errors():
         tc.optimize(J, [x], parameters=[A, b], outputs={"z": tc.variable("zz_", 2)})
     with pytest.raises(ValueError, match="shape"):
         tc.optimize(J, [x], parameters=[A, b], outputs={"H": tc.variable("Hess_", 2, 2)})
-    with pytest.raises(NotImplementedError):
-        tc.OptimizeOptions(factorization="lu")
     with pytest.raises(ValueError, match="factorization must be one of"):
         tc.MinmaxOptions(factorization="normal_equations")
 
@@ -483,3 +491,138 @@ def test_values_never_set_are_named() -> None:
     other = type(solver)()  # another instance has values of its own
     with pytest.raises(ValueError, match="no value was set for x, a, b"):
         other.solve()
+
+
+@pytest.mark.parametrize("scale", [1.0, 1e-3])
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_start_where_the_gradient_of_an_equality_is_zero(backend, scale, tmp_path) -> None:
+    """The row of the equality in the Newton matrix is 0 at the start, and its multiple, scaled by
+    that row, must not be 0 too, for the estimate of the multipliers and the Newton direction."""
+    z = tc.variable("z", 2)
+    solver = _solver(
+        backend, tmp_path, "zero_gradient", objective=z[0] + 2 * z[1], variables=[z],
+        constraints=[scale * tc.sum_squares(z) == scale], outputs={"z": z},
+    )  # fmt: skip
+    for start in (0.0, 1e-5, 1e-3):
+        solver.set(z=np.full(2, start))
+        assert solver.solve(max_iter=100).success
+        np.testing.assert_allclose(
+            solver.get_outputs()["z"], -np.array([1, 2]) / np.sqrt(5), atol=1e-4
+        )
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_scaled_cost_stops_at_the_optimum(backend, tmp_path) -> None:
+    """With ``scale_cost``, the tolerance on the gradient is that of the problem as written. The cost
+    starts far above its optimum and Newton's method converges to it only linearly, so a tolerance
+    on the scaled gradient would stop the solver far from it."""
+    size = 3
+    w = tc.variable("w", size)
+    solver = _solver(
+        backend, tmp_path, "scaled_cost", objective=tc.tensor_sum((w - 1) ** 4) + 1, variables=[w],
+        constraints=[], outputs={"w": w},
+        options=tc.OptimizeOptions(verbose_level=0, scale_cost=1),
+    )  # fmt: skip
+    solver.set(w=np.full(size, 100.0))
+    result = solver.solve(max_iter=200)
+    assert result.success
+    # the gradient of the problem as written is within its tolerance, 1e-4
+    values = solver.get_outputs()["w"]
+    assert np.max(np.abs(4 * (values - 1) ** 3)) <= 1.01e-4
+    assert result.gradient <= result.gradient_tolerance < 1e-9
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_scaled_cost_that_is_zero_at_the_start(backend, tmp_path) -> None:
+    """No constant scales a cost of 0: the solver stops at once and says so."""
+    solver = _solver(
+        backend, tmp_path, "zero_cost", objective=tc.sum_squares(x), variables=[x],
+        constraints=[x >= -1, tc.sum(x) == 0], outputs={"x": x},
+        options=tc.OptimizeOptions(verbose_level=0, scale_cost=1),
+    )  # fmt: skip
+    solver.set(x=np.zeros(n))
+    result = solver.solve()
+    assert result.reason == tc.ExitReason.ZERO_COST and result.iterations == 0
+    assert "the cost is 0 at the start" in result.message
+    solver.set(x=np.r_[0.5, -0.5, np.zeros(n - 2)])  # another start works
+    assert solver.solve().success
+
+
+def test_repeated_solve_reuses_what_depends_on_the_parameters(tmp_path) -> None:
+    """A second solve starts from the start last set and does not compute ``a**2`` again; setting
+    ``a`` does, even to the same value."""
+    a, x = tc.variable("a"), tc.variable("x")
+    solver_class = tc.optimize(
+        a**2 * x**2 - x,
+        [x],
+        [x >= 0.1],
+        parameters=[a],
+        outputs={"x": x},
+        options=QUIET,
+        backend="python",
+        folder=tmp_path,
+    )
+    solver = solver_class()
+    groups = [name for name in dir(solver_class) if re.fullmatch(r"_group\d+", name)]
+    # the groups that read a and no other value: only they compute a**2
+    parameter_groups = set()
+    for name in groups:
+        source = inspect.getsource(getattr(solver_class, name))
+        read = set(re.findall(r"self\.(_input_\w+|_v\d+)(?!\w| =)", source))
+        if read == {"_input_a"}:
+            parameter_groups.add(name)
+    assert parameter_groups
+    computed: set[str] = set()
+
+    def record(name: str) -> None:
+        method = getattr(solver, name)
+
+        def run() -> None:
+            computed.add(name)
+            method()
+
+        setattr(solver, name, run)
+
+    for name in groups:
+        record(name)
+    iterations = []
+    solver.set(a=2.0, x=1.0)
+    for reuses in (False, True, False):
+        if len(iterations) == 2:
+            solver.set(a=2.0)
+        computed.clear()
+        result = solver.solve()
+        assert result.success
+        iterations.append(result.iterations)
+        assert parameter_groups.isdisjoint(computed) == reuses
+        np.testing.assert_allclose(solver.get_outputs()["x"], 0.125, rtol=1e-3)
+    assert iterations[0] == iterations[1] == iterations[2]
+
+
+@pytest.mark.parametrize("affine_step", [False, True])
+def test_barrier_parameter_of_a_problem_that_starts_infeasible(affine_step, tmp_path) -> None:
+    """The problem ``HS21`` of Maros and Meszaros, with a slack that starts away from its equality,
+    from a large ``mu0``: with a multiple of the equalities of ``1e-6 mu`` and fixed thresholds for the
+    decrease of ``mu``, it reached the iteration limit. The loops in Python, C and JAX take the same
+    steps."""
+    z = tc.variable("z", 2)
+    slack = tc.variable("slack")
+    steps = {}
+    for backend in available_backends():
+        if backend == "jax" and affine_step:
+            continue  # the JAX loop has no affine step
+        solver = _solver(
+            backend, tmp_path / backend, "hs21", objective=0.01 * z[0] ** 2 + z[1] ** 2 - 100,
+            variables=[z, slack],
+            constraints=[
+                10 * z[0] - z[1] - slack == 0, slack >= 10, z[0] >= 2, z[0] <= 50, z >= -50, z[1] <= 50,
+            ],
+            outputs={"z": z},
+            options=tc.OptimizeOptions(verbose_level=0, affine_step=affine_step),
+        )  # fmt: skip
+        solver.set(z=np.array([10.0, 0.0]), slack=1000.0)
+        result = solver.solve(mu0=1e6, max_iter=100)
+        assert result.success, backend
+        np.testing.assert_allclose(solver.get_outputs()["z"], [2, 0], atol=1e-3)
+        steps[backend] = result.iterations
+    assert max(steps.values()) - min(steps.values()) <= 1, steps  # but for rounding

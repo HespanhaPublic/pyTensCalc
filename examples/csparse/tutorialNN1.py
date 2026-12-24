@@ -1,21 +1,26 @@
-"""Port of TensCalc's examples/csparse/tutorialNN1.m: train a neural network by gradient descent.
+"""A small neural network trained by gradient descent, in generated code.
 
-A network with layers of 1, 30, 5, 10 and 1 neurons (ReLU activations, linear output) learns
-``y = sin(u)`` on ``[-2 pi, 2 pi]`` by stochastic gradient descent on the loss
-``J = |x_out - y|^2 + 1e-3 (sum of |W|^2 + |b|^2)``, with batches of 5 samples. The gradient is
-accumulated and the parameters updated by copies inside the generated code (TensCalc's
-``declareCopy``), so each sample costs a few calls to C. The computation is generated in C
-(TensCalc's ``cmex2compute``, with ``-O0``), in a temporary folder.
+A network with layers of 1, 30, 5, 10 and 1 neurons (ReLU activations, linear output) learns ``y =
+sin(u)`` on ``[-2 pi, 2 pi]``. Its weights ``W`` and offsets ``b`` minimize, by stochastic gradient
+descent with batches of 5 samples, the loss::
 
-The tutorial plots the low-pass filtered mean costs during training and the network's output on a
-test set; this script prints them, and with ``--plot`` also saves the two figures (the costs at the
-end of the training). The data are drawn as MATLAB's ``rand`` after
-``RandStream('mt19937ar', 'Seed', 0)``: numpy's ``RandomState(5489)`` is the same Mersenne
-twister, so the samples match TensCalc's run.
+    J = |x_out - y|^2 + 1e-3 (sum of |W|^2 + |b|^2)
 
-Run from the repository root with
-``uv run python examples/csparse/tutorialNN1.py [samples] [--plot [FOLDER]] [--show]``
-(``samples``: number of training samples, default 1,000,000 as in the tutorial).
+The generated code also accumulates the gradient and updates the parameters, by copies between its
+variables, so each sample costs a few calls to C. The computation is generated in C (compiled with
+``-O0``), in a temporary folder.
+
+The script prints the filtered mean costs during the training and the network's output on a test
+set. With ``--plot``, it also saves the two as figures (the costs at the end of the training).
+
+This is a port of TensCalc's ``examples/csparse/tutorialNN1.m``. The data are the same as MATLAB's
+``rand`` after ``RandStream('mt19937ar', 'Seed', 0)``: numpy's ``RandomState(5489)`` is the same
+Mersenne twister.
+
+Run from the repository root with (``samples``: the number of training samples, default
+1,000,000)::
+
+    uv run python examples/csparse/tutorialNN1.py [samples] [--plot [FOLDER]] [--show]
 """
 
 import argparse

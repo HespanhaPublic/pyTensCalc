@@ -58,7 +58,7 @@ from ..symbolic.arithmetic import largest_step, maximum, norminf, tensor_sum
 from ..symbolic.componentwise import abs as tc_abs
 from ..symbolic.constructors import constant, eye, ones, variable, zeros
 from ..symbolic.gradient import gradient
-from ..symbolic.linalg import ldl, lu, solve
+from ..symbolic.linalg import ldl, solve
 from ..symbolic.node import Expression
 from ..symbolic.shaping import concatenate, diag, repmat, reshape
 from ..symbolic.substitute import substitute_all
@@ -68,7 +68,7 @@ from .ipm_build import (
     direction_error,
     hkm_dual_step,
     hkm_newton_terms,
-    newton_operand,
+    newton_factor,
     newton_solve,
     smallest_inequality,
 )
@@ -366,13 +366,7 @@ def declare_equilibrium(
 
     if options.factorization == "normal_equations":
         newton_matrix = jacobian.T @ jacobian
-        factor = ldl(newton_operand(newton_matrix, options))
-    else:
-        factor = lu(
-            newton_operand(newton_matrix, options),
-            options.threshold(options.lu_pivot_threshold),
-            options.threshold(options.stage_lu_pivot_threshold),
-        )
+    factor = newton_factor(newton_matrix, options)
     corrections: list[Expression] = []  # Mehrotra's corrections of the dual matrices' steps
     if nF + nM > 0 and options.affine_step:
         # affine direction: the Newton direction with mu = 0 (ipmPDeqlat_CS.m; for the matrix

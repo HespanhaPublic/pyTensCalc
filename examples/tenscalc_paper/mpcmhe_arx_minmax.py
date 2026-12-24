@@ -1,20 +1,21 @@
-"""The min-max MPC-MHE of :mod:`mpcmhe_arx`, solved with the min-max solver instead of the
-equilibrium solver.
+"""The min-max MPC-MHE of :mod:`mpcmhe_arx`, solved with the min-max solver.
 
-The game is the same zero-sum game: the inputs ``u(k), ..., u(k+T-1)`` minimize, and the initial
-outputs and the disturbances maximize, the cost ``J`` of :mod:`mpcmhe_arx`, under the same bounds
-and with the same data. The paper (``mpc_mhe_TL.m``) uses the equilibrium solver for the costs
-``J`` and ``-J``, with the outputs ``y1`` as latent variables. :func:`tc.minmax` has no latent
-variables; instead, ``y1`` joins the maximizer's variables, and the model
+The game, its bounds and its data are those of :mod:`mpcmhe_arx`: the inputs ``u(k), ...,
+u(k+T-1)`` minimize the cost ``J``, and the initial outputs ``y0`` and the disturbances ``d``
+maximize it.
+
+There, as in the paper, the equilibrium solver has the other outputs ``y1`` as latent variables.
+The min-max solver, :func:`tc.minmax`, has none. Instead, ``y1`` joins the maximizer's variables,
+and the model becomes an equality constraint of the maximizer::
 
     y1 == d + ARX(y, u)
 
-becomes an equality constraint of the maximizer. Only the minimizer's constraints must not depend
-on the other player's variables, so the maximizer's may depend on ``u``: for each ``u``, the
-maximizer chooses ``d`` and ``y0``, and ``y1`` follows. The Newton matrix stays sparse.
+Only the minimizer's constraints must not depend on the other player's variables, so the
+maximizer's may depend on ``u``: for each ``u``, the maximizer chooses ``d`` and ``y0``, and ``y1``
+follows. The Newton matrix stays sparse.
 
-The options are those of :mod:`mpcmhe_arx`: an affine step and no multiple of the identity added
-to the Hessians.
+The options are those of :mod:`mpcmhe_arx`: an affine step and no multiple of the identity added to
+the Hessians.
 
 Run from the repository root with (``N`` defaults to 100)::
 

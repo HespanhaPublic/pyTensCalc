@@ -98,6 +98,37 @@ class Plots:
             plt.close(figure)
         return path
 
+    def solver_statistics(self, t: Any, costs: dict[str, Any], iterations: Any, times: Any) -> Path:
+        """Save the figure ``solver_statistics``: the costs of the solves of a closed loop, over
+        the Newton steps (left axis) and the time (right axis) that each solve took.
+
+        Args:
+            t (Any): the times of the solves in the simulation, shape (number of solves,).
+            costs (dict[str, Any]): the costs to plot, by name; each with one value per solve.
+            iterations (Any): the Newton steps of each solve.
+            times (Any): the time that each solve took, in seconds.
+
+        Returns:
+            Path: the file.
+        """
+        figure, (top, bottom) = self.subplots(2, 1, sharex=True, figsize=(7, 6))
+        figure.suptitle("Solver statistics")
+        for name, values in costs.items():
+            top.plot(t, values, ".-", label=name)
+        top.legend(loc="best")
+        top.grid(True)
+        left = bottom.plot(t, iterations, ".-", color="C0")
+        bottom.set_ylabel("# solver iter", color="C0")
+        bottom.set_xlabel("t [s]")
+        bottom.grid(True)
+        right_axis = bottom.twinx()
+        milliseconds = [1e3 * time for time in times]
+        right = right_axis.plot(t, milliseconds, ".-", color="C1")
+        right_axis.set_ylabel("solver time [ms]", color="C1")
+        right_axis.grid(False)  # one grid, that of the left axis
+        bottom.legend([*left, *right], ["Newton steps", "solve time"], loc="best")
+        return self.save(figure, "solver_statistics")
+
     def finish(self) -> None:
         """Print the files saved, and show the figures with ``--show``."""
         if not self.enabled:

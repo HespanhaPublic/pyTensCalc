@@ -29,6 +29,7 @@ WIDTH = 1000  # pixels: the width of the page's text, at twice the resolution of
 EXAMPLES: dict[str, tuple[str, list[str], list[str]]] = {
     "sls": ("examples/sls.py", [], ["solutions"]),
     "l1l2estimationCS": ("examples/l1l2estimationCS.py", [], ["estimates"]),
+    "portfolio": ("examples/portfolio.py", [], ["frontier"]),
     "mpc_dcmotor": ("examples/mpc_dcmotor.py", [], ["closed_loop"]),
     "mpc_quadcopter": ("examples/mpc_quadcopter.py", [], ["closed_loop_3d", "closed_loop"]),
     "mpc_unicycle": ("examples/mpc_unicycle.py", [], ["closed_loop"]),
@@ -39,6 +40,21 @@ EXAMPLES: dict[str, tuple[str, list[str], list[str]]] = {
         "examples/disturbance_attenuation.py",
         ["gain"],
         ["fig5_gain"],
+    ),
+    "min_volume_ellipsoid": (
+        "examples/semidefinite/min_volume_ellipsoid.py",
+        [],
+        ["ellipsoid"],
+    ),
+    "information_trajectory": (
+        "examples/semidefinite/information_trajectory.py",
+        [],
+        ["trajectory", "cramer_rao_bound"],
+    ),
+    "covariance_steering": (
+        "examples/semidefinite/covariance_steering.py",
+        ["--bound"],
+        ["covariances", "standard_deviations"],
     ),
 }
 

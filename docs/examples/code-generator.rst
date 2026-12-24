@@ -1,18 +1,19 @@
 .. _examples-code-generator:
 
-Tutorials of the code generator
-===============================
+Evaluating formulas many times, without a solver
+================================================
 
 These three lessons teach the code generator that the solvers are built on, on problems that need no
 solver. They follow a tutorial on TensCalc, whose scripts (``examples/csparse/*.m``) are ported in
 ``examples/csparse/``. Each lesson adds one idea:
 
-1. a :term:`Newton step` on a quadratic cost: how to write a computation, ask for its derivatives and
-   turn it into a class;
-2. a Fisher information matrix, summed over 100,000 images: why a computation that is evaluated many
-   times is worth generating, and what the class does not compute again;
-3. a neural network trained by gradient descent: how to keep the state of an iteration inside the
-   generated code.
+1. the controls that keep a linear system close to zero, found with one :term:`Newton step`: how to
+   write a computation, ask for its derivatives and turn it into a class;
+2. how well 100,000 pictures of a moving point determine its motion, measured by a matrix computed for
+   each picture (the Fisher information matrix): why a computation that is evaluated many times is
+   worth generating, and what the class does not compute again;
+3. a small neural network fitted to a sine, by many small steps against the gradient (gradient
+   descent): how to keep the values that an iteration updates inside the generated code.
 
 All follow the same four steps: declare the variables, write the expressions, declare the methods
 that the class should have, and compile. :doc:`/guide/computation` describes each step in full. The code
@@ -335,8 +336,7 @@ in C, on 200,000:
    # True
 
 The biases start positive, so that the neurons' outputs are positive too: a neuron whose output is 0 for
-every sample has a zero gradient, and never learns. (The script ``tutorialNNextended.m`` of TensCalc, not
-ported, counts the neurons that are still active and chooses the step from them.)
+every sample has a zero gradient, and never learns.
 
 .. figure:: figures/tutorialNN1_costs.png
    :width: 80%

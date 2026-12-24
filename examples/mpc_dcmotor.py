@@ -1,28 +1,34 @@
-"""Port of TensCalc's example ``examples/mpcmhe/mpc_dcmotor.m``: MPC state feedback for a brushed
-DC motor that tracks a square-wave reference angle.
+"""MPC state feedback for a brushed DC motor that tracks a square-wave reference angle.
 
-The motor, a simplified second-order continuous-time model::
+The motor is a simplified second-order model, in continuous time::
 
     dot x1 = x2,  dot x2 = p x2 + k u
 
 where ``x1`` is the shaft angle, ``x2`` its angular velocity, ``u`` the input voltage, ``p`` a pole
-(besides the one at the origin) and ``k`` a gain. At each step the MPC minimizes, over a horizon of
-``T`` samples, ``J = int (x1 - ref)^2 dt + lambda_u int u^2 dt`` (trapezoidal rule), subject to
-the dynamics discretized by forward Euler (as equality constraints) and to bounds on the future
-states and on the controls. A linear-quadratic problem: the Newton matrix is block banded, the
-structure of MPC problems.
+(besides the one at the origin) and ``k`` a gain.
 
-As in the MATLAB example, the solver is generated in C (``cmex2optimizeCS``), cold-started close to
-the initial state, then warm-started at each step from the shifted solution, moved away from the
-bounds; the applied control drives the continuous-time model for one sampling time
-(``scipy.integrate.solve_ivp`` with ``RK23``, MATLAB's ``ode23``). The script prints a summary;
-with ``--plot``, it also saves the MATLAB example's figures (the last MPC solution, the closed
-loop, the solver's statistics) as PNG files, in ``plots/mpc_dcmotor`` or the folder given, and
-shows them with ``--show`` as well (matplotlib, the dependency group ``examples``).
+At each step, the MPC chooses the controls that minimize, over a horizon of ``T`` samples::
 
-The cold start uses the same random numbers as MATLAB (``RandomState(5489)`` is MATLAB's
-``mt19937ar`` stream with seed 0, read column by column). When the reference file written by
-``benchmarks/mpc_dcmotor_tenscalc.m`` is given, the results are compared with TensCalc's.
+    J = int (x1 - ref)^2 dt + lambda_u int u^2 dt
+
+subject to bounds on the future states and on the controls. The integrals are discretized by the
+trapezoidal rule and the dynamics, which are equality constraints, by forward Euler. The problem is
+linear-quadratic, and its Newton matrix is block banded: the structure of MPC problems.
+
+The solver is generated in C. The first solve starts close to the initial state, and the others
+from the shifted solution of the previous one, moved away from the bounds (a warm start, which the
+solver computes as outputs). The control applied drives the continuous-time model for one sampling
+time (``scipy.integrate.solve_ivp``). The script prints a summary.
+
+With ``--plot``, it also saves figures (the last MPC solution, the closed loop, the solver's
+statistics) as PNG files, in ``plots/mpc_dcmotor`` or the folder given, and shows them with
+``--show`` as well (matplotlib, the dependency group ``examples``).
+
+This is a port of TensCalc's ``examples/mpcmhe/mpc_dcmotor.m``, which integrates the model with
+``ode23`` (``RK23`` here). The start uses the same random numbers as MATLAB (``RandomState(5489)``
+is MATLAB's ``mt19937ar`` stream with seed 0, read column by column). When the reference file
+written by ``benchmarks/mpc_dcmotor_tenscalc.m`` is given, the results are compared with
+TensCalc's.
 
 Run from the repository root with::
 
@@ -42,7 +48,6 @@ import numpy as np
 import plotting
 import scipy.integrate
 import scipy.io
-from mpc_unicycle import matlab_rand
 
 import pytenscalc as tc
 from pytenscalc import timeseries as ts
@@ -163,11 +168,24 @@ def build_solver(
     )
 
 
-def set_data(solver: object) -> None:
+def matlab_rand(stream: np.random.RandomState, *shape: int) -> np.ndarray:
+    """Uniform random numbers in the order of MATLAB's ``rand(shape)`` (column by column).
+
+    Args:
+        stream (np.random.RandomState): the Mersenne-Twister stream.
+        *shape (int): the shape of the array.
+
+    Returns:
+        np.ndarray: the array, of the given shape.
+    """
+    return stream.random_sample(shape[::-1]).T
+
+
+def set_data(solver: Any) -> None:
     """Set the parameters that do not change along the closed loop.
 
     Args:
-        solver (object): the solver.
+        solver (Any): the solver.
     """
     solver.set(
         Ts=SAMPLING_TIME,
@@ -248,8 +266,8 @@ def main(reference: Path | None, plots: plotting.Plots | None = None) -> None:
                 "time",
             )
         }
-        first = None
-        last: dict[str, np.ndarray] = {}
+        first: dict[str, np.ndarray] = {}  # the outputs of the first solve
+        latest: dict[str, np.ndarray] = {}
         t = 0.0
         for step in range(N_STEPS):
             solver.set(
@@ -260,9 +278,9 @@ def main(reference: Path | None, plots: plotting.Plots | None = None) -> None:
             )
             result = solver.solve(mu0=MU0, max_iter=MAX_ITER)
             outputs = solver.get_outputs()
-            if first is None:
+            if not first:
                 first = outputs
-            last = outputs
+            latest = outputs
             history["t"].append(t)
             history["xinit"].append(xinit)
             history["ref"].append(outputs["ref"][0])
@@ -294,7 +312,7 @@ def main(reference: Path | None, plots: plotting.Plots | None = None) -> None:
     if reference is not None:
         compare(reference, first, history)
     if plots is not None and plots.enabled:
-        plot_results(plots, last, history)
+        plot(plots, latest, history)
         plots.finish()
 
 
@@ -324,21 +342,21 @@ def plot_states(
         axis.grid(True)
 
 
-def plot_results(
-    plots: plotting.Plots, last: dict[str, np.ndarray], history: dict[str, list]
-) -> None:
+def plot(plots: plotting.Plots, latest: dict[str, np.ndarray], history: dict[str, list]) -> None:
     """The MATLAB example's figures: the last MPC solution, the closed loop (``Actual control``)
     and the solver's statistics.
 
     Args:
         plots (plotting.Plots): where the figures go.
-        last (dict[str, np.ndarray]): the outputs of the last solve.
+        latest (dict[str, np.ndarray]): the outputs of the last solve.
         history (dict[str, list]): the closed loop's history.
     """
     figure, axes = plots.subplots(3, 1, sharex=True, figsize=(7, 7))
     figure.suptitle("Latest MPC solution")
-    horizon = last["x"].shape[1]
-    plot_states(axes, SAMPLING_TIME * np.arange(horizon), last["x"], last["ref"], last["u"][0])
+    horizon = latest["x"].shape[1]
+    plot_states(
+        axes, SAMPLING_TIME * np.arange(horizon), latest["x"], latest["ref"], latest["u"][0]
+    )
     plots.save(figure, "latest_mpc_solution")
 
     t = np.array(history["t"])  # shape: (steps,)
@@ -348,33 +366,8 @@ def plot_results(
     plot_states(axes, t, xinit, np.array(history["ref"]), np.array(history["u"]))
     plots.save(figure, "closed_loop")
 
-    figure, axes = plots.subplots(2, 1, sharex=True, figsize=(7, 6))
-    figure.suptitle("Solver statistics")
-    for name in ("J", "Jx2", "Ju2"):
-        axes[0].plot(t, history[name], ".-", label=name)
-    axes[0].legend(loc="best")
-    axes[0].grid(True)
-    plot_solver_effort(axes[1], t, history["iterations"], history["time"])
-    plots.save(figure, "solver_statistics")
-
-
-def plot_solver_effort(axis: Any, t: np.ndarray, iterations: list, times: list) -> None:
-    """The Newton steps (left axis) and the solve times (right axis) of each solve.
-
-    Args:
-        axis (matplotlib.axes.Axes): the axes.
-        t (np.ndarray): the times of the solves, shape (steps,).
-        iterations (list): the Newton steps of each solve.
-        times (list): the solve times in seconds.
-    """
-    left = axis.plot(t, iterations, ".-", color="C0")
-    axis.set_ylabel("# solver iter", color="C0")
-    axis.grid(True)
-    right_axis = axis.twinx()
-    right = right_axis.plot(t, 1e3 * np.array(times, dtype=float), ".-", color="C1")
-    right_axis.set_ylabel("solver time [ms]", color="C1")
-    axis.set_xlabel("t [s]")
-    axis.legend(left + right, ["Newton steps", "solve time"], loc="best")
+    costs = {name: history[name] for name in ("J", "Jx2", "Ju2")}
+    plots.solver_statistics(t, costs, history["iterations"], history["time"])
 
 
 def compare(reference: Path, first: dict[str, np.ndarray], history: dict[str, list]) -> None:
@@ -418,7 +411,7 @@ def compare(reference: Path, first: dict[str, np.ndarray], history: dict[str, li
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     parser.add_argument(
         "reference",
         nargs="?",

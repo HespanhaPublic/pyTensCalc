@@ -1,5 +1,6 @@
 """Sparsity patterns and scalar instructions (port of ``computeScalarInstructions.m`` and
-``sparsity_*.m`` in ``@csparse``).
+``sparsity_*.m`` in ``@csparse``): from the tensor graph to the *scalar graph*, with one node per
+number.
 
 Each node of a :class:`~pytenscalc.codegen.core.computation.Graph` gets
 
@@ -95,6 +96,7 @@ INSTRUCTION_TYPES: frozenset[str] = frozenset(
         "max",
         "min0",
         "max0",
+        "where",
         "abs",
         "max_abs",
         "all",
@@ -111,7 +113,7 @@ INSTRUCTION_TYPES: frozenset[str] = frozenset(
 
 # kinds whose value has no structural zeros when their operands have none
 _DENSE_KINDS: frozenset[str] = frozenset(
-    {"plus", "tprod", "rdivide", "componentwise", "min2", "max2"}
+    {"plus", "tprod", "rdivide", "componentwise", "min2", "max2", "where"}
 )
 
 # instructions whose operands can be sorted without changing the value
@@ -589,6 +591,13 @@ def _scalarize_node(
         return _reduce(node, args[0], table)
     if kind in ("min2", "max2"):
         return _min2_max2(node, args, table)
+    if kind == "where":
+        condition, x = args
+        if condition.nnz == 0:  # a condition that is always 0
+            return _sparsity(shape, [], []) if node.parameters else x
+        c = int(condition.instructions[0])
+        chosen = [table.add("where", node.parameters, (c, int(i))) for i in x.instructions]
+        return _sparsity(shape, x.indices, chosen)
     if kind == "largest_step":
         return _clp(node, args, table)
     if kind in _FACTORIZATION_KINDS:

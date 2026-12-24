@@ -1,15 +1,22 @@
-"""A trajectory that collects information on the position of an emitter, keeping its Cramér-Rao
-bound below a threshold at every step: an MPC with one matrix inequality per time step.
+"""A trajectory that collects information on the position of an emitter: an MPC with one matrix
+inequality per time step.
 
-After Kirchner, Grimsman, Hespanha and Marden, "Trajectories for the Optimal Collection of
-Information" (IEEE Aerospace Conference, 2023): an aircraft flies at a constant speed ``v`` and
-altitude ``h``, with a bounded turn rate (a Dubins vehicle), and measures the Doppler shift (here
-the range rate) of an emitter on the ground at the unknown position ``theta``, with a prior
-``theta ~ N(theta_bar, upsilon^2 I)``. Each measurement, of standard deviation ``sigma``, adds to
-the Fisher information matrix of ``theta`` the matrix ``Q(x) = g g' / sigma^2``, with ``g`` the
-gradient of the range rate with respect to ``theta`` at ``theta_bar`` (the paper also adds a
-second-order term of the expectation over the prior, left out here). Over a horizon of ``T``
-steps of ``dt`` (one measurement per step, forward Euler for the vehicle)::
+An aircraft measures the Doppler shift (here the range rate) of an emitter on the ground, at the
+unknown position ``theta``, to locate it. The accuracy that the measurements allow is given by
+their Fisher information matrix ``F``: no unbiased estimate has a covariance smaller than ``F^-1``
+(the Cramér-Rao bound). The example, after the paper below, finds the turns that collect the most
+information, and keeps that bound below a threshold at every step.
+
+**The model.** The aircraft flies at a constant speed ``v`` and altitude ``h``, with a bounded turn
+rate ``u`` (a Dubins vehicle). The prior is ``theta ~ N(theta_bar, upsilon^2 I)``. Each
+measurement, of standard deviation ``sigma``, adds to ``F`` the matrix::
+
+    Q(x) = g g' / sigma^2
+
+where ``g`` is the gradient of the range rate with respect to ``theta``, at ``theta_bar``.
+
+**The problem.** Over a horizon of ``T`` steps of ``dt``, with one measurement per step and forward
+Euler for the vehicle::
 
     max  log det F(T-1) - lambda_u sum_k u(k)^2
     s.t. X(k+1) = X(k) + dt v cos psi(k),  Y(k+1) = Y(k) + dt v sin psi(k),
@@ -17,27 +24,40 @@ steps of ``dt`` (one measurement per step, forward Euler for the vehicle)::
          F(k+1) = F(k) + Q(x(k+1)),
          F(k) >= gamma(k) I,  k = 1, ..., T-1,
 
-The last line keeps the Cramér-Rao bound ``F(k)^-1`` below ``I / gamma(k)`` at every step: one
-2 x 2 matrix inequality per step, on the variables of that step (``F`` is a state of the MPC). The
-paper maximizes the information at the end only, by Hamilton-Jacobi equations; the thresholds
-along the way, and the turning penalty, are this example's. The problem is not convex: the solver
-finds a local optimum from its start. It converges from 20 to 120 steps; at 10 and 15 it reaches a
-saddle point (gradient and gap at zero, but the Hessian with the wrong inertia), which it does not
-accept, and wanders from there without converging; at 240 (almost four circles) it does not
-converge in 200 Newton steps either.
+The last line keeps the Cramér-Rao bound ``F(k)^-1`` below ``I / gamma(k)`` at every step: one 2 x
+2 matrix inequality per step, on the variables of that step (``F`` is a state of the MPC).
 
 The variables are scaled to be of order one: positions in km, the information in units of the
 prior's (``upsilon^2 F``) and turn rates as fractions of ``omega_max``.
 
-The start is a circle at 80% of the largest turn rate, strictly feasible, and ``gamma(k)`` is half
-of the smallest eigenvalue of the start's ``F(k)``. Checked by recomputing, with numpy, the
-trajectory from the controls found and its Fisher information matrices (the equality
-constraints), the thresholds and the bounds on the turn rate, and by the gain in ``log det``
-over the start.
+**The start** is a circle at 80% of the largest turn rate, strictly feasible, and ``gamma(k)`` is
+half of the smallest eigenvalue of the start's ``F(k)``. The problem is not convex, so the solver
+finds a local optimum from there. It converges from 20 to 120 steps. At 10 and 15 it reaches a
+saddle point (gradient and gap at zero, but the Hessian with the wrong inertia), which it does not
+accept, and wanders from there without converging. At 240 (almost four circles) it does not
+converge in 200 Newton steps either.
+
+**The checks.** The script recomputes with numpy, from the controls found, the trajectory and its
+Fisher information matrices (the equality constraints), the thresholds and the bounds on the turn
+rate, and prints ``log det F(T-1)`` at the start and at the solution, which can be lower since the
+controls have a cost.
+
+**Differences from the paper.** The paper maximizes the information at the end only, by
+Hamilton-Jacobi equations; the thresholds along the way, and the turning penalty, are this
+example's. The paper's ``Q(x)`` also has a second-order term of the expectation over the prior,
+left out here.
 
 Run from the repository root with (the horizon ``T`` defaults to 60)::
 
     uv run python examples/semidefinite/information_trajectory.py [T] [--backend c] [--seed 0]
+        [--plot [FOLDER]] [--show]
+
+With ``--plot``, it also saves two figures: the trajectory in space, and the Cramér-Rao bound and the
+turn rate over time (``examples/plotting.py``).
+
+Reference: M. R. Kirchner, D. Grimsman, J. P. Hespanha and J. R. Marden, "Trajectories for the
+Optimal Collection of Information", IEEE Aerospace Conference, 2023 (DOI
+10.1109/AERO55745.2023.10115945).
 """
 
 from __future__ import annotations
@@ -49,7 +69,7 @@ from typing import Any
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from sdp_common import OPTIONS, run, solve
+from sdp_common import OPTIONS, plotting, run, solve
 
 import pytenscalc as tc
 
@@ -91,7 +111,7 @@ def information(X: Any, Y: Any, psi: Any, theta: Any, lib: Any) -> tuple[Any, An
     return gx**2 / SIGMA**2, gx * gy / SIGMA**2, gy**2 / SIGMA**2
 
 
-def build(T: int, backend: str) -> type:
+def build_solver(T: int, backend: str) -> type:
     """Generate the solver.
 
     Args:
@@ -123,7 +143,9 @@ def build(T: int, backend: str) -> type:
     pattern = np.array([[0, 1], [1, 2]])  # the free entries of a symmetric 2 x 2 matrix
     F = [tc.structured_from(pattern, f[:, k]) for k in range(T)]
     constraints += [tc.matrix_ge(F[k], gamma[k] * tc.eye(2, 2)) for k in range(1, T)]
-    log_det = tc.log(F[-1][0, 0] * F[-1][1, 1] - F[-1][1, 0] ** 2) - 4 * np.log(UPSILON)
+    # positive, since the last matrix inequality keeps F[-1] positive definite
+    determinant = F[-1][0, 0] * F[-1][1, 1] - F[-1][1, 0] ** 2
+    log_det = tc.log(determinant, nonneg=True) - 4 * np.log(UPSILON)
     objective = -log_det + LAMBDA_U * OMEGA_MAX**2 * tc.sum(w**2)
     return tc.optimize(
         objective=objective,
@@ -174,13 +196,16 @@ def smallest_eigenvalues(f: np.ndarray) -> np.ndarray:
     return mean - radius
 
 
-def example(T: int = 60, backend: str = "c", seed: int = 0) -> dict[str, Any]:
+def example(
+    T: int = 60, backend: str = "c", seed: int = 0, plots: plotting.Plots | None = None
+) -> dict[str, Any]:
     """Solve over a horizon of ``T`` steps and check the solution.
 
     Args:
         T (int): the horizon, in steps.
         backend (str): the code generator.
         seed (int): unused (the data are fixed); kept for the command line of the examples.
+        plots (plotting.Plots | None): the figures to save; ``None`` for no figures.
 
     Returns:
         dict[str, Any]: the summary: Newton steps, solve time, the information and the errors.
@@ -188,7 +213,8 @@ def example(T: int = 60, backend: str = "c", seed: int = 0) -> dict[str, Any]:
     u0 = np.full(T - 1, START_TURN * OMEGA_MAX)  # shape: (T-1,)
     x0, f0 = simulate(u0)
     gamma = THRESHOLD_FRACTION * smallest_eigenvalues(f0)  # shape: (T,)
-    solver = build(T, backend)()
+    Solver = build_solver(T, backend)
+    solver = Solver()
     scale = np.array([[1e-3], [1e-3], [1.0]])  # m to km
     solver.set(
         x_init=scale[:, 0] * X_INIT,
@@ -203,6 +229,8 @@ def example(T: int = 60, backend: str = "c", seed: int = 0) -> dict[str, Any]:
     u = OMEGA_MAX * outputs["w"]  # shape: (T-1,)
     x, f = simulate(u)
     margins = smallest_eigenvalues(f)[1:] - gamma[1:]
+    if plots is not None and plots.enabled:
+        plot(plots, x0, f0, u0, x, f, u, gamma)
     return {
         "Newton steps": result.iterations,
         "solve time (ms)": 1e3 * elapsed,
@@ -219,5 +247,71 @@ def example(T: int = 60, backend: str = "c", seed: int = 0) -> dict[str, Any]:
     }
 
 
+def plot(
+    plots: plotting.Plots,
+    x_start: np.ndarray,
+    f_start: np.ndarray,
+    u_start: np.ndarray,
+    x: np.ndarray,
+    f: np.ndarray,
+    u: np.ndarray,
+    gamma: np.ndarray,
+) -> None:
+    """The trajectory in space, and the Cramér-Rao bound and the turn rate over time.
+
+    Args:
+        plots (plotting.Plots): where the figures go.
+        x_start (np.ndarray): the start's trajectory, shape (3, T).
+        f_start (np.ndarray): the free entries of its information matrices, shape (3, T).
+        u_start (np.ndarray): its turn rates, shape (T-1,).
+        x (np.ndarray): the trajectory found, shape (3, T).
+        f (np.ndarray): the free entries of its information matrices, shape (3, T).
+        u (np.ndarray): its turn rates, shape (T-1,).
+        gamma (np.ndarray): the thresholds, shape (T,).
+    """
+    figure = plots.figure(figsize=(7.5, 6))
+    axis = figure.add_subplot(projection="3d")
+    for path, color, label in ((x_start, "0.6", "start"), (x, "C0", "solution")):
+        axis.plot(path[0] / 1e3, path[1] / 1e3, ALTITUDE / 1e3, ".-", color=color, label=label)
+        axis.plot(path[0] / 1e3, path[1] / 1e3, 0, "--", color=color, linewidth=1)
+    axis.scatter(x[0, 0] / 1e3, x[1, 0] / 1e3, ALTITUDE / 1e3, color="C2", s=50, label="time 0")
+    axis.scatter(*THETA_BAR / 1e3, 0, color="C3", marker="*", s=150, label="emitter")
+    axis.set_xlabel("X [km]", labelpad=12)
+    axis.set_ylabel("Y [km]", labelpad=12)
+    axis.set_zlabel("altitude [km]")
+    axis.locator_params(axis="y", nbins=5)
+    axis.locator_params(axis="z", nbins=3)
+    axis.set_title("Trajectories, with their shadows on the ground (dashed)")
+    axis.set_zlim(0, 1.1 * ALTITUDE / 1e3)
+    axis.set_aspect("equal")
+    axis.legend(loc="upper left")
+    plots.save(figure, "trajectory")
+
+    t = DT * np.arange(x.shape[1])  # shape: (T,)
+    figure, (top, bottom) = plots.subplots(2, 1, sharex=True, figsize=(7, 6))
+    # the largest standard deviation that the bound allows, over the directions on the ground
+    top.plot(t, 1 / np.sqrt(smallest_eigenvalues(f_start)), ".-", color="0.6", label="start")
+    top.plot(t, 1 / np.sqrt(smallest_eigenvalues(f)), ".-", color="C0", label="solution")
+    top.plot(t[1:], 1 / np.sqrt(gamma[1:]), "--", color="C3", label="threshold")
+    top.set_ylabel("bound on the standard\ndeviation of the position [m]")
+    top.set_title("Cramér-Rao bound, in the worst direction")
+    top.legend(loc="best")
+    top.grid(True)
+    bottom.plot(t[:-1], u_start, ".-", color="0.6", label="start")
+    bottom.plot(t[:-1], u, ".-", color="C0", label="solution")
+    bottom.axhline(OMEGA_MAX, linestyle="--", color="C3", label="limits")
+    bottom.axhline(-OMEGA_MAX, linestyle="--", color="C3")
+    bottom.set_ylabel("turn rate [rad/s]")
+    bottom.set_xlabel("t [s]")
+    bottom.legend(loc="best")
+    bottom.grid(True)
+    plots.save(figure, "cramer_rao_bound")
+
+
 if __name__ == "__main__":
-    run("Trajectory that collects information, with a Cramér-Rao bound per step", example, 60)
+    run(
+        "Trajectory that collects information, with a Cramér-Rao bound per step",
+        example,
+        60,
+        "information_trajectory",
+    )

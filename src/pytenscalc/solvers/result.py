@@ -31,6 +31,10 @@ class ExitReason(enum.IntEnum):
       do not hold.
     - ``WRONG_INERTIA`` (with ``check_inertia``): the exit tests hold at a stationary point that is not
       a local solution.
+    - ``ZERO_COST`` (with ``scale_cost``): the cost is 0 at the start, so no constant scales it to the
+      value of the option.
+    - ``LOCALLY_INFEASIBLE`` (with ``line_search="filter"``): the restoration phase found a point that
+      violates the equalities, and none near it that violates them less.
     """
 
     SUCCESS = 0
@@ -39,6 +43,8 @@ class ExitReason(enum.IntEnum):
     NAN = 3
     MAX_ITERATIONS = 4
     WRONG_INERTIA = 5
+    ZERO_COST = 6
+    LOCALLY_INFEASIBLE = 7
 
 
 MESSAGES: dict[ExitReason, str] = {
@@ -48,11 +54,16 @@ MESSAGES: dict[ExitReason, str] = {
     ExitReason.NAN: "a NaN in the gradient or in the Newton direction",
     ExitReason.MAX_ITERATIONS: "maximum number of iterations reached",
     ExitReason.WRONG_INERTIA: "stationary point with the wrong inertia (not a local solution)",
+    ExitReason.ZERO_COST: "the cost is 0 at the start, where scale_cost cannot scale it: start elsewhere, "
+    "add a constant to the cost or do not use scale_cost",
+    ExitReason.LOCALLY_INFEASIBLE: "no point near the last one violates the equalities less: the problem "
+    "may have no feasible point; otherwise, start elsewhere",
 }
 
 # the values at the last iterate that every loop returns, in the order of the C struct
 VALUES: dict[str, str] = {
     "gradient": "largest entry of the gradient of the Lagrangian",
+    "gradient_tolerance": "the gradient at which the solver stops (gradient_tolerance, scaled as the cost)",
     "equalities": "largest violation of the equalities",
     "gap": "duality gap",
     "gap_tolerance": "the gap at which the solver stops (gap_tolerance, scaled as the cost)",
@@ -80,6 +91,8 @@ class SolveResult:
         gap (float | None): the duality gap.
         gap_tolerance (float | None): the gap at which the solver stops: ``gap_tolerance``,
             scaled as the cost.
+        gradient_tolerance (float | None): the gradient at which the solver stops:
+            ``gradient_tolerance``, scaled as the cost.
         mu (float | None): the barrier parameter.
         step (float | None): the largest of the last primal and dual steps.
         regularization (float | None): the multiple of the identity added to the Hessian (the minimizer's,
@@ -105,6 +118,7 @@ class SolveResult:
     regularization_max: float | None = None
     unmet: tuple[str, ...] = ()
     convex: bool | None = None
+    gradient_tolerance: float | None = None
 
     @property
     def success(self) -> bool:
@@ -165,6 +179,7 @@ def make_result(
     multiples = options.adds_multiples
     present = {
         "gradient": True,
+        "gradient_tolerance": True,
         "equalities": equalities > 0,
         "gap": inequalities > 0,
         "gap_tolerance": inequalities > 0,
@@ -175,7 +190,7 @@ def make_result(
     }
     kept = {name: float(values[name]) for name, there in present.items() if there}
     tolerances = {
-        "gradient": options.gradient_tolerance,
+        "gradient": kept["gradient_tolerance"],
         "equalities": options.equalities_tolerance,
         "gap": kept.get("gap_tolerance", math.inf),
     }

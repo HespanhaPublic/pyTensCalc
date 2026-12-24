@@ -208,6 +208,10 @@ def _compute_group(group: InstructionGroup, source: np.ndarray) -> np.ndarray:
         if type_ == "componentwise":
             name, parameters = group.parameter
             return function(name).numpy_function(x, *parameters)
+        if type_ == "where":
+            return np.where((x[0::2] != 0) == group.parameter, x[1::2], 0.0).astype(
+                real, copy=False
+            )
         if type_ == "abs":
             return np.abs(x)
         # reductions: a NaN wins, as in numpy's min and max and the C code
@@ -285,6 +289,61 @@ def sparse_value(value: Any, indices: np.ndarray) -> np.ndarray:
     return value.astype(real_type(value), copy=False).reshape(-1)[indices]
 
 
+PIVOT_RESIDUAL = 1e-2
+"""Largest residual of a solution of the LDL factorization, relative to the right-hand side, before
+the system is solved again with pivoting."""
+
+
+def _solve_with_pivoting(factor: Any, matrix: Any) -> Any:
+    """The LU factorization with pivoting of a matrix that was factored without, computed once.
+
+    Args:
+        factor (Any): the factorization without pivoting, which keeps this one in ``pivoted``.
+        matrix (Any): the matrix, with both triangles.
+
+    Returns:
+        Any: ``scipy.sparse.linalg.SuperLU``, or ``None`` for a singular matrix.
+    """
+    import scipy.sparse.linalg as sla
+
+    if factor.pivoted is None:
+        try:
+            factor.pivoted = (sla.splu(matrix),)
+        except RuntimeError:  # a singular matrix
+            factor.pivoted = (None,)
+    return factor.pivoted[0]
+
+
+def _check_solution(factor: Any, triangle: Any, right: np.ndarray, solution: np.ndarray) -> Any:
+    """The solution of an LDL factorization, or that of an LU with pivoting when the first one has
+    a residual above ``PIVOT_RESIDUAL``: without pivoting, large entries of ``L`` can take every
+    digit of the solution although the matrix is not singular.
+
+    Args:
+        factor (Any): the factorization, with ``full_matrix``.
+        triangle (Any): the lower or the upper triangle of the matrix, sparse.
+        right (np.ndarray): the right-hand side; shape: (n, columns).
+        solution (np.ndarray): the solution of the LDL; shape: same as right.shape.
+
+    Returns:
+        Any: the solution; shape: same as right.shape.
+    """
+
+    def error(x: np.ndarray) -> float:
+        """The largest entry of the residual."""
+        product = triangle @ x + triangle.T @ x - triangle.diagonal()[:, np.newaxis] * x
+        return float(np.max(np.abs(right - product), initial=0.0))
+
+    first = error(solution)
+    if first <= PIVOT_RESIDUAL * float(np.max(np.abs(right), initial=0.0)):
+        return solution
+    pivoted = _solve_with_pivoting(factor, factor.full_matrix())
+    if pivoted is None:
+        return solution
+    second = pivoted.solve(np.ascontiguousarray(right))
+    return second if not first <= error(second) else solution
+
+
 @dataclass
 class FactorPlan:
     """How to factor a matrix given by its nonzeros.
@@ -329,6 +388,8 @@ class SparseFactor:
             filled, where the fixed ordering does not), for this and every later factorization.
         failed (bool): the last factorization failed (a zero pivot, or a singular matrix); solves
             then give NaN and the diagonal is zero.
+        pivoted (tuple[Any] | None): the factorization with pivoting of the same matrix, once a
+            solution of QDLDL needed it.
     """
 
     plan: FactorPlan
@@ -336,6 +397,7 @@ class SparseFactor:
     solver: Any
     method: str
     failed: bool
+    pivoted: tuple[Any] | None
 
     def __init__(self, plan: FactorPlan) -> None:
         self.plan = plan
@@ -343,6 +405,7 @@ class SparseFactor:
         self.solver = None
         self.method = plan.method
         self.failed = True
+        self.pivoted = None
 
     def full_matrix(self) -> Any:
         """The matrix factored, with both triangles (``scipy.sparse.csc_matrix``)."""
@@ -365,6 +428,7 @@ class SparseFactor:
         import scipy.sparse.linalg as sla
 
         plan = self.plan
+        self.pivoted = None
         # shape: (stored,); the zero in the values' type (float32 in single precision)
         data = np.append(values, np.zeros(1, dtype=values.dtype))[plan.gather]
         self.matrix = sp.csc_matrix((data, plan.indices, plan.indptr), shape=(plan.n, plan.n))
@@ -413,7 +477,8 @@ class SparseFactor:
             if self.method == "qdldl":
                 # QDLDL computes in double only: the solution is rounded to the values' type
                 columns = [self.solver.solve(np.ascontiguousarray(c)) for c in right.T]
-                return np.array(columns, dtype=right.dtype).T.reshape(right.shape)
+                solution = np.array(columns, dtype=right.dtype).T.reshape(right.shape)
+                return _check_solution(self, self.matrix, right, solution)
             if self.method == "fixed":
                 p, q = self.plan.row_permutation, self.plan.column_permutation
                 solution = np.empty_like(right)  # shape: same as right.shape
@@ -657,6 +722,18 @@ def scipy_divide(numerator: Any, denominator: Any, shape: tuple[int, ...]) -> An
     return np.array(divide(densify(numerator), densify(denominator), shape))
 
 
+def scipy_where(nonzero: bool, condition: Any, value: Any) -> Any:
+    """``value`` when the condition is nonzero (or, if not ``nonzero``, when it is zero), else 0
+    with the same storage."""
+    if (float(densify(condition)) != 0) == nonzero:
+        return value
+    if is_sparse(value):
+        zero = value.copy()
+        zero.data = np.zeros_like(value.data)
+        return zero
+    return np.zeros_like(value)
+
+
 def scipy_norm2(value: Any) -> np.ndarray:
     """Sum of the squares of the entries."""
     if is_sparse(value):
@@ -857,6 +934,8 @@ class ScipyFactor:
         analyses (int): number of symbolic analyses done by QDLDL.
         fixed_ordering (np.ndarray | None): with ``ldl``, the ordering used once QDLDL failed
             (``None`` while QDLDL works); shape: (size,).
+        pivoted (tuple[Any] | None): the factorization with pivoting of the same matrix, once a
+            solution of QDLDL needed it.
     """
 
     kind: str
@@ -866,6 +945,7 @@ class ScipyFactor:
     failed: bool
     analyses: int
     fixed_ordering: np.ndarray | None
+    pivoted: tuple[Any] | None
     _matrix: Any
     _lower: Any
 
@@ -879,6 +959,7 @@ class ScipyFactor:
         self.failed = True
         self.analyses = 0
         self.fixed_ordering = None
+        self.pivoted = None
 
     def factor(self, value: Any) -> ScipyFactor:
         """Factor a matrix (sparse or dense); ``ldl`` and ``lu_sym`` read its lower triangle.
@@ -894,6 +975,7 @@ class ScipyFactor:
 
         matrix = sp.csr_array(value) if not is_sparse(value) else value
         self.size = matrix.shape[0]
+        self.pivoted = None
         if self.kind == "lu":
             self._matrix = sp.csc_array(matrix)
         else:
@@ -941,6 +1023,10 @@ class ScipyFactor:
             self.solver = None if self.kind != "ldl" or fixed else self.solver
         return self
 
+    def full_matrix(self) -> Any:
+        """The matrix factored, with both triangles (``scipy.sparse.csc_array``)."""
+        return self.matrix
+
     @property
     def matrix(self) -> Any:
         """The matrix factored, with both triangles (``scipy.sparse.csc_array``)."""
@@ -970,7 +1056,8 @@ class ScipyFactor:
             if self.kind == "ldl":
                 # QDLDL computes in double only: the solution is rounded to the values' type
                 columns = [self.solver.solve(np.ascontiguousarray(c)) for c in right.T]
-                return np.array(columns, dtype=right.dtype).T.reshape(right.shape)
+                solution = np.array(columns, dtype=right.dtype).T.reshape(right.shape)
+                return _check_solution(self, self._lower, right, solution)
             return self.solver.solve(np.ascontiguousarray(right))
 
     def diagonal(self) -> np.ndarray:

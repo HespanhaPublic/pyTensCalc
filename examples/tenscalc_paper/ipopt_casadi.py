@@ -1,23 +1,26 @@
-"""The examples of the TensCalc paper solved with Ipopt through CasADi, as the paper's comparison
-(its MATLAB scripts ``Ipopt_lasso_ex.m``, ``Ipopt_smsvm_ex.m``, ``Ipopt_hw_model.m``,
-``Ipopt_d_local.m`` and ``Ipopt_mpc_T.m``).
+"""The examples of the TensCalc paper solved with Ipopt through CasADi, as in the paper's comparison.
 
-Each problem is written with CasADi's ``Opti`` stack, as in those scripts, and solved on the same
-random instances, with the same starts, as the pytenscalc example (``set_fixed`` and
-``set_instance`` of its module, collected by :class:`common.Collector`). As in the scripts, Ipopt
-runs with its default options, at most 100 iterations and no output, and CasADi with its default
-options (the scripts found them the fastest: no ``expand``, no just-in-time compilation). The
-solves repeat, as in the paper, until ``--repeats`` solves or ``--seconds`` have passed; the
-statistics leave out the first 3 solves and the failures: the median of Ipopt's own time
-(``t_wall_total`` and ``t_proc_total``, the latter the scripts'), the mean number of iterations,
-and the failures (Ipopt's ``success`` false).
+Each problem is written with CasADi's ``Opti`` stack, as in the paper's MATLAB scripts
+(``Ipopt_lasso_ex.m``, ``Ipopt_smsvm_ex.m``, ``Ipopt_hw_model.m``, ``Ipopt_d_local.m`` and
+``Ipopt_mpc_T.m``). It is solved on the same random instances, with the same starts, as the
+pytenscalc example (``set_fixed`` and ``set_instance`` of its module, collected by
+:class:`common.Collector`).
 
-Every instance is also solved by the pytenscalc example (``c`` backend), and the costs are
-compared: the counts of Ipopt's successes whose cost is above or below pytenscalc's by more than
-``1e-4 (1 + |cost|)`` are reported (pytenscalc stops at a duality gap of ``1e-5``), with the
-instances that pytenscalc fails to solve and Ipopt solves. For the convex problems (lasso, SVM, MPC), a higher cost is a
-point that is not a minimum; for the two nonconvex ones (Hougen-Watson, localization), the two
-solvers may stop at different local minima.
+**Options.** As in the scripts, Ipopt runs with its default options, at most 100 iterations and no
+output, and CasADi with its default options (the scripts found them the fastest: no ``expand``, no
+just-in-time compilation).
+
+**Statistics.** The solves repeat, as in the paper, until ``--repeats`` solves or ``--seconds``
+have passed. Without the first 3 solves and the failures, the script reports the median of Ipopt's
+own time (``t_wall_total`` and ``t_proc_total``, the latter the scripts'), the mean number of
+iterations, and the number of failures (Ipopt's ``success`` false).
+
+**Comparison of the costs.** Every instance is also solved by the pytenscalc example (``c``
+backend). The script reports in how many of Ipopt's successes the cost is above or below
+pytenscalc's by more than ``1e-4 (1 + |cost|)`` (pytenscalc stops at a duality gap of ``1e-5``),
+and the instances that pytenscalc fails to solve and Ipopt solves. For the convex problems (lasso,
+SVM, MPC), a higher cost is a point that is not a minimum. For the two nonconvex ones
+(Hougen-Watson, localization), the two solvers may stop at different local minima.
 
 Run from the repository root with (CasADi is in the dependency group ``bench``)::
 
@@ -61,12 +64,12 @@ def lasso_model(opti: casadi.Opti, N: int) -> Model:
     K = lasso.FEATURES
     X = opti.parameter(N, K)
     y = opti.parameter(N)
-    lambda_ = opti.parameter()
+    bound = opti.parameter()
     beta = opti.variable(K)
     abs_beta = opti.variable(K)
     J = casadi.sumsqr(y - X @ beta)
-    constraints = [beta >= -abs_beta, beta <= abs_beta, casadi.sum1(abs_beta) <= lambda_]
-    return {"beta": beta, "abs_beta": abs_beta}, {"X": X, "y": y, "lambda": lambda_}, J, constraints
+    constraints = [beta >= -abs_beta, beta <= abs_beta, casadi.sum1(abs_beta) <= bound]
+    return {"beta": beta, "abs_beta": abs_beta}, {"X": X, "y": y, "bound": bound}, J, constraints
 
 
 def svm_model(opti: casadi.Opti, N: int) -> Model:
@@ -74,15 +77,15 @@ def svm_model(opti: casadi.Opti, N: int) -> Model:
     K = svm.FEATURES
     y = opti.parameter(N)
     X = opti.parameter(N, K)
-    lambda_ = opti.parameter()
+    weight = opti.parameter()
     beta = opti.variable(K)
     b = opti.variable()
     zeta = opti.variable(N)
-    J = casadi.sum1(zeta) / N + lambda_ * casadi.sumsqr(beta)
+    J = casadi.sum1(zeta) / N + weight * casadi.sumsqr(beta)
     constraints = [y * (X @ beta + b) >= 1 - zeta, zeta >= 0]
     return (
         {"beta": beta, "b": b, "zeta": zeta},
-        {"y": y, "X": X, "lambda": lambda_},
+        {"y": y, "X": X, "weight": weight},
         J,
         constraints,
     )
@@ -92,12 +95,12 @@ def hougen_watson_model(opti: casadi.Opti, N: int) -> Model:
     """The Hougen-Watson model identification (:mod:`hougen_watson`)."""
     tilde_abc = opti.parameter(N, 3)
     tilde_y = opti.parameter(N)
-    lambda_ = opti.parameter()
+    weight = opti.parameter()
     beta_bounds = opti.parameter(5, 2)
     abc = opti.variable(N, 3)
     y = opti.variable(N)
     beta = opti.variable(5)
-    J = casadi.sumsqr(tilde_y - y) + lambda_ * casadi.sumsqr(tilde_abc - abc)
+    J = casadi.sumsqr(tilde_y - y) + weight * casadi.sumsqr(tilde_abc - abc)
     a, b, c = abc[:, 0], abc[:, 1], abc[:, 2]
     constraints = [
         (1 + a * beta[1] + b * beta[2] + c * beta[3]) * y == b * beta[0] - c * beta[4],
@@ -107,7 +110,7 @@ def hougen_watson_model(opti: casadi.Opti, N: int) -> Model:
     parameters = {
         "tilde_abc": tilde_abc,
         "tilde_y": tilde_y,
-        "lambda": lambda_,
+        "weight": weight,
         "beta_bounds": beta_bounds,
     }
     return {"abc": abc, "y": y, "beta": beta}, parameters, J, constraints
@@ -118,7 +121,7 @@ def localization_model(opti: casadi.Opti, N: int) -> Model:
     M = localization.M
     B = opti.parameter(3, M)
     tilde_d = opti.parameter(N, M)
-    lambda_ = opti.parameter()
+    weight = opti.parameter()
     pbox = opti.parameter(3, 2)
     p = opti.variable(3, N)
     distances = casadi.horzcat(
@@ -126,13 +129,13 @@ def localization_model(opti: casadi.Opti, N: int) -> Model:
     )  # shape: (N, M)
     v = p[:, 1:] - p[:, :-1]
     a = v[:, 1:] - v[:, :-1]
-    J = casadi.sumsqr(tilde_d - distances) + lambda_ * casadi.sumsqr(a)
+    J = casadi.sumsqr(tilde_d - distances) + weight * casadi.sumsqr(a)
     # entry by entry (CasADi reads an inequality between matrices as a semidefinite one)
     constraints = [
         casadi.vec(p) >= casadi.vec(casadi.repmat(pbox[:, 0], 1, N)),
         casadi.vec(p) <= casadi.vec(casadi.repmat(pbox[:, 1], 1, N)),
     ]
-    parameters = {"B": B, "tilde_d": tilde_d, "lambda": lambda_, "pbox": pbox}
+    parameters = {"B": B, "tilde_d": tilde_d, "weight": weight, "pbox": pbox}
     return {"p": p}, parameters, J, constraints
 
 
@@ -212,8 +215,8 @@ class IpoptSolver:
         """Solve from the parameters and start of an instance.
 
         Args:
-            values (dict[str, np.ndarray]): the values given to the pytenscalc solver's
-                ``set_<name>`` methods, by name.
+            values (dict[str, np.ndarray]): the values given to the method ``set`` of the
+                pytenscalc solver, by name.
 
         Returns:
             tuple[bool, int, float, float, float]: success, iterations, wall time and process

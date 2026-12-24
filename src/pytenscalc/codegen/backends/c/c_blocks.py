@@ -570,8 +570,8 @@ def _nest_statement(
         if type_ == "componentwise":
             name, function_parameters = parameters
             return f"{target}=({function(name).c_template(x[0], *function_parameters)});"
-        if type_ in ("min", "max"):
-            return _statement(target, type_, None, x).replace("\n  ", "\n")
+        if type_ in ("min", "max", "where"):
+            return _statement(target, type_, parameters, x).replace("\n  ", "\n")
         raise NotImplementedError(f"loop nest of {type_}")
     if type_ in ("min", "max"):
         c_function = "tc_nan_min" if type_ == "min" else "tc_nan_max"
@@ -1293,7 +1293,9 @@ def _nest_code(
 
 
 # instruction types whose loop nests may be fused with their neighbours (_fuse_nests)
-_FUSIBLE_TYPES = frozenset({"load", "product", "sum", "div", "componentwise", "min", "max"})
+_FUSIBLE_TYPES = frozenset(
+    {"load", "product", "sum", "div", "componentwise", "min", "max", "where"}
+)
 
 
 def _injective(counts: tuple[int, ...], strides: tuple[int, ...]) -> bool:

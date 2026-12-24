@@ -169,3 +169,14 @@ def test_mpcmhe_dcmotor(formulation, tmp_path):
     assert len(found) == 2, found
     assert f"x1[1, {last}] only in the equality {group} at [1, {last}]" in found[0]
     assert found[1].startswith(f"decoupled variables: uFuture[0, {horizon - 1}], d[0, {last}]: ")
+
+
+def test_no_rewrites(monkeypatch) -> None:
+    """The checks read only sparsity patterns: they do not wait for the rewrites."""
+
+    def fail(*arguments, **options):
+        raise AssertionError("rewrites in check_structure")
+
+    monkeypatch.setattr("pytenscalc.codegen.core.computation.rewrite", fail)
+    x = tc.variable("x", 3)
+    assert not _check(tc.sum_squares(x), [x], [tc.sum(x) == 1])

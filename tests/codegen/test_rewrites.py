@@ -11,7 +11,14 @@ import pytest
 import pytenscalc as tc
 from pytenscalc.codegen.core.computation import Computation
 from pytenscalc.codegen.core.egraph import EGraph
-from pytenscalc.codegen.core.rewrites import RULES, operation_count, rewrite
+from pytenscalc.codegen.core.rewrites import (
+    DEFAULT_ROUNDS,
+    DEFAULT_RULES,
+    MAX_EXPRESSION_NODES,
+    RULES,
+    operation_count,
+    rewrite,
+)
 
 x = tc.variable("x", 3, 8)
 X0 = np.random.default_rng(0).standard_normal((3, 8))
@@ -166,6 +173,7 @@ VALUES = {
         ("split_products", [tc.tprod(A, (1, -1), B, (-1, -2), v, -2)]),
         ("distribute_products", [A @ (v + w)]),
         ("factor_sums", [A @ v + A @ w, A @ v - B @ v]),
+        ("factor_sums", [v * v + v * w, v[0] * v[0] + v[0] * w[0] - v[0] * w[1]]),  # squares
         ("as_products", [tc.diag(v) @ w, A.T @ v]),
     ],
 )
@@ -189,6 +197,26 @@ def test_rule_alternatives_have_equal_values(rule, expressions) -> None:
             tc.evaluate(got, VALUES), tc.evaluate(expected, VALUES), atol=1e-12
         )
     assert classes
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_random_polynomials_keep_their_values(seed) -> None:
+    """The default rules keep the values of sums of products with repeated factors, of their
+    gradients and of their Hessians, whatever form is extracted."""
+    rng = np.random.default_rng(seed)
+    factors = [v[0], v[1], w[0]]
+    total = tc.sum(v * v * w + v * w)
+    for _ in range(6):
+        term = factors[rng.integers(3)]
+        for _ in range(rng.integers(0, 3)):
+            term = term * factors[rng.integers(3)]
+        total = total + float(rng.choice([-1, 1, 2])) * term
+    expressions = [total, tc.gradient(total, v), tc.hessian(total, v)]
+    result, _ = rewrite(expressions, DEFAULT_RULES, rounds=DEFAULT_ROUNDS)
+    for expected, got in zip(expressions, result):
+        np.testing.assert_allclose(
+            tc.evaluate(got, VALUES), tc.evaluate(expected, VALUES), atol=1e-12
+        )
 
 
 def test_split_and_merge_reassociate() -> None:
@@ -277,3 +305,19 @@ def test_unknown_rule() -> None:
         rewrite([tc.sin(x)], ("no_such_rule",))
     with pytest.raises(ValueError, match="unknown rewrite rules"):
         tc.OptimizeOptions(rewrite_rules=("no_such_rule",))
+
+
+def test_large_expressions_are_left_as_they_are() -> None:
+    """Formulas written term by term, whose extraction would take minutes."""
+    v = tc.variable("v", 50)
+    for terms in (3, 600):
+        value = tc.zeros(())
+        for k in range(terms):
+            value = value + v[k % 50] * v[(7 * k + 1) % 50] * float(k + 1)
+        report: dict = {}
+        roots, changed = rewrite([value], report=report)
+        too_large = report["expression_nodes"] > MAX_EXPRESSION_NODES
+        assert too_large == (terms == 600)
+        assert (report["stopped"] == "too_large") == too_large
+        if too_large:
+            assert changed == 0 and roots[0].same_as(value)

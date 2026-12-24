@@ -1,17 +1,30 @@
-"""The H-infinity norm of a stable system ``dx/dt = A x + B w``, ``z = C x`` by the bounded-real
-lemma: ``|G|_inf < gamma`` if and only if some ``P`` gives::
+"""The H-infinity norm of a stable linear system, by the bounded-real lemma.
+
+The norm is the largest gain, over all frequencies, from the input ``w`` to the output ``z`` of the
+system::
+
+    dx/dt = A x + B w,    z = C x
+
+By the bounded-real lemma, it is below ``gamma`` if and only if some symmetric matrix ``P`` gives::
 
     [ A'P + PA + C'C   PB          ]
     [ B'P              -gamma^2 I  ]   negative definite
 
-so the smallest ``g = gamma^2`` with such a ``P`` is the square of the norm (the barrier keeps the
-inequality strict). ``P`` is a symmetric matrix built from its free entries (``tc.symmetric``).
-Checked against the peak over frequency of the largest singular value of ``C (jw I - A)^-1 B``: a
-sweep, refined with ``scipy.optimize.minimize_scalar``.
+This matrix is linear in ``P`` and in ``g = gamma^2``, so the smallest ``g`` with such a ``P`` is a
+semidefinite program, and its solution is the square of the norm. (The solver keeps the inequality
+strict.) The matrix ``P`` is built from its free entries (``tc.symmetric``).
+
+The script draws a random stable system and checks the norm against the peak over frequency of the
+largest singular value of ``C (jw I - A)^-1 B``: a sweep, refined with
+``scipy.optimize.minimize_scalar``.
 
 Run from the repository root with (``n`` states, default 8, with 2 inputs and 2 outputs)::
 
     uv run python examples/semidefinite/hinf_norm.py [n] [--backend c] [--seed 0]
+
+Reference: S. Boyd, L. El Ghaoui, E. Feron and V. Balakrishnan, "Linear Matrix Inequalities in
+System and Control Theory", SIAM, 1994 (DOI 10.1137/1.9781611970777), Section 2.7.3 (the
+bounded-real lemma).
 """
 
 from __future__ import annotations
@@ -63,16 +76,15 @@ def peak_gain(A: np.ndarray, B: np.ndarray, C: np.ndarray) -> float:
     return max(gains[k], -float(refined.fun))
 
 
-def example(n: int = 8, backend: str = "c", seed: int = 0) -> dict[str, Any]:
-    """Solve for a random stable system with ``n`` states and check the norm.
+def build_solver(n: int, backend: str) -> type:
+    """Generate the solver.
 
     Args:
         n (int): the number of states.
         backend (str): the code generator.
-        seed (int): the seed of the random system.
 
     Returns:
-        dict[str, Any]: the summary: Newton steps, solve time, the norm and its error.
+        type: the solver class.
     """
     A = tc.variable("A", n, n)
     B = tc.variable("B", n, INPUTS)
@@ -85,7 +97,7 @@ def example(n: int = 8, backend: str = "c", seed: int = 0) -> dict[str, Any]:
             tc.hstack([B.T @ P, -g * tc.eye(INPUTS, INPUTS)]),
         ]
     )
-    Solver = tc.optimize(
+    return tc.optimize(
         objective=g,
         variables=[p, g],
         constraints=[tc.matrix_le(matrix, tc.zeros(n + INPUTS, n + INPUTS))],
@@ -95,18 +107,32 @@ def example(n: int = 8, backend: str = "c", seed: int = 0) -> dict[str, Any]:
         backend=backend,
         classname=f"sdp_hinf_norm_{n}",
     )
+
+
+def example(n: int = 8, backend: str = "c", seed: int = 0) -> dict[str, Any]:
+    """Solve for a random stable system with ``n`` states and check the norm.
+
+    Args:
+        n (int): the number of states.
+        backend (str): the code generator.
+        seed (int): the seed of the random system.
+
+    Returns:
+        dict[str, Any]: the summary: Newton steps, solve time, the norm and its error.
+    """
     rng = np.random.default_rng(seed)
-    A0 = hurwitz_matrix(rng, n)
-    B0 = rng.standard_normal((n, INPUTS))  # shape: (n, INPUTS)
-    C0 = rng.standard_normal((OUTPUTS, n))  # shape: (OUTPUTS, n)
+    A = hurwitz_matrix(rng, n)
+    B = rng.standard_normal((n, INPUTS))  # shape: (n, INPUTS)
+    C = rng.standard_normal((OUTPUTS, n))  # shape: (OUTPUTS, n)
     # a strictly feasible start: A'P + PA + C'C = -I, and g above |P B|^2 (Schur complement)
-    P0 = scipy.linalg.solve_continuous_lyapunov(A0.T, -(C0.T @ C0 + np.eye(n)))
-    g0 = 2 * np.linalg.norm(P0 @ B0, 2) ** 2 + 1
+    P0 = scipy.linalg.solve_continuous_lyapunov(A.T, -(C.T @ C + np.eye(n)))
+    g0 = 2 * np.linalg.norm(P0 @ B, 2) ** 2 + 1
+    Solver = build_solver(n, backend)
     solver = Solver()
-    solver.set(A=A0, B=B0, C=C0, P=P0, g=g0)
+    solver.set(A=A, B=B, C=C, P=P0, g=g0)
     result, outputs, elapsed = solve(solver)
     gamma = float(np.sqrt(outputs["g"]))
-    expected = peak_gain(A0, B0, C0)
+    expected = peak_gain(A, B, C)
     return {
         "Newton steps": result.iterations,
         "solve time (ms)": 1e3 * elapsed,

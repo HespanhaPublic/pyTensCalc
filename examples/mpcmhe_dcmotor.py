@@ -1,53 +1,59 @@
-"""Port of TensCalc's example ``examples/mpcmhe/mpcmhe_dcmotor.m``: MPC-MHE output feedback for a
-brushed DC motor that tracks a square-wave reference angle.
+"""MPC-MHE output feedback for a brushed DC motor that tracks a square-wave reference angle.
 
-The motor, a simplified second-order continuous-time model::
+The motor is a simplified second-order model, in continuous time::
 
     dot x1 = x2,  dot x2 = p x2 + k (u + d),  y = x1 + n
 
 where ``x1`` is the shaft angle, ``x2`` its angular velocity, ``u`` the input voltage, ``d`` an
 unmeasured input disturbance, ``y`` the measured angle, ``n`` the measurement noise, ``p`` a pole
-(besides the one at the origin) and ``k`` a gain. Only ``y`` is measured: the controller estimates
-the state over a backward horizon of ``L`` samples (moving-horizon estimation) while it plans the
-control over a forward horizon of ``T`` samples (MPC), as one saddle-point problem::
+(besides the one at the origin) and ``k`` a gain.
+
+**The problem.** Only ``y`` is measured. The controller estimates the state over a backward horizon
+of ``L`` samples (moving-horizon estimation, MHE) while it plans the control over a forward horizon
+of ``T`` samples (MPC), as one saddle-point problem::
 
     min_uFuture max_{x(-L), d}  int_0^T (x1 - ref)^2 dt + lambda_u int_0^T uFuture^2 dt
                                 - lambda_d int_{-L}^T d^2 dt - lambda_n int_{-L}^0 n^2 dt
 
-(trapezoidal rule), subject to ``|uFuture| <= max_u`` (the minimizer's constraints) and
-``|d| <= max_d`` (the maximizer's); the past controls ``uPast`` and measurements ``yPast`` are
-parameters, the noise is ``n = x1 - yPast`` over the past, and the states ``x(-L+1), ..., x(T)``
-are latent variables defined by the dynamics discretized by forward Euler.
+    subject to  |uFuture| <= max_u  (the minimizer's constraints)
+                |d| <= max_d        (the maximizer's)
 
-As in the MATLAB example (``cmex2equilibriumLatentCS``), the solver is generated in C, cold-started
-from small random values, then warm-started at each step from the shifted solution, moved away from
-the bounds. The first ``L`` steps apply a zero control and only collect measurements. The applied
-control, plus a random disturbance, drives the continuous-time model for one sampling time
-(``scipy.integrate.solve_ivp`` with ``RK23``, MATLAB's ``ode23``); the measurement is the angle at
-the start of that interval plus a random noise. The script prints a summary; with ``--plot``, it
-also saves the MATLAB example's figures (the last MPC-MHE solution, the closed loop with the state
+The past controls ``uPast`` and measurements ``yPast`` are parameters, and the noise over the past
+is ``n = x1 - yPast``. The integrals are discretized by the trapezoidal rule and the dynamics by
+forward Euler.
+
+**Two solvers.** By default, the min-max solver (``tc.minmax``) finds the saddle point. The states
+``x(-L+1), ..., x(T)`` are the maximizer's variables, and the dynamics its equality constraints,
+which may depend on the minimizer's variables. The Newton matrix is symmetric and factored by LDL.
+
+With ``--equilibrium``, or with the reference file, the equilibrium solver finds it, and the states
+are latent variables defined by the dynamics; it needs an LU factorization or the normal equations.
+The two must reach the same saddle point, a check of each other.
+
+**The closed loop.** The first ``L`` steps apply a zero control and only collect measurements. The
+first solve starts from small random values, and the others from the shifted solution of the
+previous one, moved away from the bounds. The control applied, plus a random disturbance, drives
+the continuous-time model for one sampling time (``scipy.integrate.solve_ivp``); the measurement is
+the angle at the start of that interval plus a random noise. The script prints a summary.
+
+With ``--plot``, it also saves figures (the last MPC-MHE solution, the closed loop with the state
 estimates and the measurements, the solver's statistics) as PNG files, in ``plots/mpcmhe_dcmotor``
 or the folder given, and shows them with ``--show`` as well (matplotlib, the dependency group
 ``examples``).
 
-The cold start uses the same uniform random numbers as MATLAB (``RandomState(5489)`` is MATLAB's
-``mt19937ar`` stream with seed 0, read column by column), but not the same normal ones (MATLAB's
-``randn`` uses another transform). When the reference file written by
-``benchmarks/mpcmhe_dcmotor_tenscalc.m`` is given, the closed loop uses its disturbances and
-noises, the first problem is also solved with TensCalc's past controls and measurements, and the
-results are compared with TensCalc's.
+**Differences from TensCalc.** This is a port of TensCalc's ``examples/mpcmhe/mpcmhe_dcmotor.m``,
+which uses the equilibrium solver, and ``ode23`` to integrate the model (``RK23`` here). The
+uniform random numbers are the same as MATLAB's (``RandomState(5489)`` is MATLAB's ``mt19937ar``
+stream with seed 0, read column by column), but not the normal ones.
+
+When the reference file written by ``benchmarks/mpcmhe_dcmotor_tenscalc.m`` is given, the closed
+loop uses its disturbances and noises, the first problem is also solved with TensCalc's past
+controls and measurements, and the results are compared with TensCalc's.
 
 Run from the repository root with::
 
-    uv run python examples/mpcmhe_dcmotor.py [--equilibrium] [mpcmhe_dcmotor_tenscalc.mat] \
+    uv run python examples/mpcmhe_dcmotor.py [--equilibrium] [mpcmhe_dcmotor_tenscalc.mat]
         [--plot [FOLDER]] [--show]
-
-By default, the saddle point is solved by the min-max solver (``tc.minmax``): the states
-``x(-L+1), ..., x(T)`` are then the maximizer's variables and the dynamics its equality constraints,
-which may depend on the minimizer's variables. Its Newton matrix is symmetric and factored by LDL,
-without the LU or the normal equations of the equilibrium solver. With ``--equilibrium``, or with
-the reference file, it is solved as in the MATLAB example, by the equilibrium solver. Both formulations
-are kept: they must reach the same saddle point, a check of each other.
 """
 
 from __future__ import annotations
@@ -63,7 +69,6 @@ import numpy as np
 import plotting
 import scipy.integrate
 import scipy.io
-from mpc_unicycle import matlab_rand
 
 import pytenscalc as tc
 from pytenscalc import timeseries as ts
@@ -89,11 +94,11 @@ X_INIT = np.array([0.2, 0.2])
 COSTS = ("J", "Jerr2", "Ju2", "Jd2", "Jn2")  # the cost and its terms, plotted
 
 
-def reference_angle(t: np.ndarray) -> np.ndarray:
+def reference_angle(t: np.ndarray | float) -> np.ndarray:
     """The reference angle, a square wave.
 
     Args:
-        t (np.ndarray): the times.
+        t (np.ndarray | float): the times.
 
     Returns:
         np.ndarray: the reference, shape: same as t.shape.
@@ -241,11 +246,24 @@ def build_solver(
     )
 
 
-def set_data(solver: object) -> None:
+def matlab_rand(stream: np.random.RandomState, *shape: int) -> np.ndarray:
+    """Uniform random numbers in the order of MATLAB's ``rand(shape)`` (column by column).
+
+    Args:
+        stream (np.random.RandomState): the Mersenne-Twister stream.
+        *shape (int): the shape of the array.
+
+    Returns:
+        np.ndarray: the array, of the given shape.
+    """
+    return stream.random_sample(shape[::-1]).T
+
+
+def set_data(solver: Any) -> None:
     """Set the parameters that do not change along the closed loop.
 
     Args:
-        solver (object): the solver.
+        solver (Any): the solver.
     """
     solver.set(
         Ts=SAMPLING_TIME,
@@ -283,17 +301,17 @@ def cold_start(
 
 
 def solve(
-    solver: object,
+    solver: Any,
     start: dict[str, np.ndarray],
     u_past: np.ndarray,
     y_past: np.ndarray,
     t: float,
     horizon: int = T,
-) -> tuple[object, dict[str, np.ndarray]]:
+) -> tuple[tc.SolveResult, dict[str, np.ndarray]]:
     """One solve of the MPC-MHE problem.
 
     Args:
-        solver (object): the solver, with :func:`set_data` done.
+        solver (Any): the solver, with :func:`set_data` done.
         start (dict[str, np.ndarray]): the starting point, as returned by :func:`cold_start`.
         u_past (np.ndarray): the past controls, shape (NU, L).
         y_past (np.ndarray): the past measurements, shape (NY, L).
@@ -301,7 +319,7 @@ def solve(
         horizon (int): the forward horizon length in time steps (``T``).
 
     Returns:
-        tuple[object, dict[str, np.ndarray]]: the solver's result and its outputs.
+        tuple[tc.SolveResult, dict[str, np.ndarray]]: the solver's result and its outputs.
     """
     solver.set(
         ref=reference_angle(t + SAMPLING_TIME * np.arange(horizon)),
@@ -356,8 +374,8 @@ def main(
         solver = solver_class()
         set_data(solver)
         start = cold_start(stream)
-        first_matlab = None
-        if matlab is not None:  # the first problem with TensCalc's data
+        first_matlab: dict[str, Any] = {}  # the first problem with TensCalc's data
+        if matlab is not None:
             u_past = np.atleast_2d(matlab["uPast1"])  # shape: (NU, L)
             y_past = np.atleast_2d(matlab["yPast1"])  # shape: (NY, L)
             result, outputs = solve(solver, start, u_past, y_past, L * SAMPLING_TIME)
@@ -370,7 +388,7 @@ def main(
         }
         # every step, NaN before the first solve, for the plots
         trace = {name: [] for name in ("t", "ref", "y", "xEst", *COSTS, "iterations", "time")}
-        last: dict[str, np.ndarray] = {}
+        latest: dict[str, np.ndarray] = {}
         u_past = np.zeros((NU, 0))
         y_past = np.zeros((NY, 0))
         t = 0.0
@@ -388,7 +406,7 @@ def main(
                 history["iterations"].append(result.iterations)
                 history["time"].append(result.time)
                 history["xEst"].append(outputs["xEst"])
-                last = outputs
+                latest = outputs
                 trace["xEst"].append(outputs["xEst"])
                 for name in COSTS:
                     trace[name].append(outputs[name])
@@ -434,14 +452,14 @@ def main(
         f"{np.max(np.abs(estimates[-N_STEPS // 2 :] - xinit[-N_STEPS // 2 :]), axis=0)}"
     )
 
-    if matlab is not None:
+    if reference is not None and matlab is not None:
         compare(reference, matlab, first_matlab, history)
     if plots is not None and plots.enabled:
-        plot_results(plots, last, history, trace)
+        plot(plots, latest, history, trace)
         plots.finish()
 
 
-def plot_last_solution(plots: plotting.Plots, last: dict[str, np.ndarray]) -> None:
+def plot_last_solution(plots: plotting.Plots, latest: dict[str, np.ndarray]) -> None:
     """The last MPC-MHE solution (``plotData(out, Ts)`` in the MATLAB example): the states over
     the backward and forward horizons, the reference and the planned controls.
 
@@ -451,20 +469,20 @@ def plot_last_solution(plots: plotting.Plots, last: dict[str, np.ndarray]) -> No
 
     Args:
         plots (plotting.Plots): where the figure goes.
-        last (dict[str, np.ndarray]): the outputs of the last solve.
+        latest (dict[str, np.ndarray]): the outputs of the last solve.
     """
-    horizon = last["ref"].shape[0]
-    x = last["x"]  # shape: (NX, L + T + 1)
+    horizon = latest["ref"].shape[0]
+    x = latest["x"]  # shape: (NX, L + T + 1)
     t = SAMPLING_TIME * np.arange(horizon - x.shape[1] + 1, horizon + 1)  # from -L to T
     figure, axes = plots.subplots(3, 1, sharex=True, figsize=(7, 7))
     figure.suptitle("Latest MPC-MHE solution (time 0 = now)")
     axes[0].plot(t, x[0], "b.-", label="solver's states")
-    axes[0].plot(t[-horizon:], last["ref"], "-", color="C1", label="reference")
+    axes[0].plot(t[-horizon:], latest["ref"], "-", color="C1", label="reference")
     axes[0].legend(loc="best")
     axes[0].set_ylabel(r"$\theta$")
     axes[1].plot(t, x[1], "b.-")
     axes[1].set_ylabel(r"$\omega$")
-    axes[2].plot(t[-horizon - 1 : -1], last["uFuture"][0], ".-")
+    axes[2].plot(t[-horizon - 1 : -1], latest["uFuture"][0], ".-")
     axes[2].set_ylabel("u")
     axes[2].set_xlabel("t [s]")
     for axis in axes:
@@ -472,9 +490,9 @@ def plot_last_solution(plots: plotting.Plots, last: dict[str, np.ndarray]) -> No
     plots.save(figure, "latest_mpcmhe_solution")
 
 
-def plot_results(
+def plot(
     plots: plotting.Plots,
-    last: dict[str, np.ndarray],
+    latest: dict[str, np.ndarray],
     history: dict[str, list],
     trace: dict[str, list],
 ) -> None:
@@ -483,11 +501,11 @@ def plot_results(
 
     Args:
         plots (plotting.Plots): where the figures go.
-        last (dict[str, np.ndarray]): the outputs of the last solve.
+        latest (dict[str, np.ndarray]): the outputs of the last solve.
         history (dict[str, list]): the closed loop's history.
         trace (dict[str, list]): the values of every step, NaN before the first solve.
     """
-    plot_last_solution(plots, last)
+    plot_last_solution(plots, latest)
 
     t = np.array(trace["t"])  # shape: (steps,)
     xinit = np.array(history["xinit"]).T  # shape: (NX, steps)
@@ -511,39 +529,14 @@ def plot_results(
         axis.grid(True)
     plots.save(figure, "closed_loop")
 
-    figure, axes = plots.subplots(2, 1, sharex=True, figsize=(7, 6))
-    figure.suptitle("Solver statistics")
-    for name in COSTS:
-        axes[0].plot(t, trace[name], ".-", label=name)
-    axes[0].legend(loc="best")
-    axes[0].grid(True)
-    plot_solver_effort(axes[1], t, trace["iterations"], trace["time"])
-    plots.save(figure, "solver_statistics")
-
-
-def plot_solver_effort(axis: Any, t: np.ndarray, iterations: list, times: list) -> None:
-    """The Newton steps (left axis) and the solve times (right axis) of each solve.
-
-    Args:
-        axis (Any): the matplotlib axes.
-        t (np.ndarray): the times of the solves, shape (steps,).
-        iterations (list): the Newton steps of each solve.
-        times (list): the solve times in seconds.
-    """
-    left = axis.plot(t, iterations, ".-", color="C0")
-    axis.set_ylabel("# solver iter", color="C0")
-    axis.grid(True)
-    right_axis = axis.twinx()
-    right = right_axis.plot(t, 1e3 * np.array(times, dtype=float), ".-", color="C1")
-    right_axis.set_ylabel("solver time [ms]", color="C1")
-    axis.set_xlabel("t [s]")
-    axis.legend(left + right, ["Newton steps", "solve time"], loc="best")
+    costs = {name: trace[name] for name in COSTS}
+    plots.solver_statistics(t, costs, trace["iterations"], trace["time"])
 
 
 def compare(
     reference: Path,
-    matlab: dict[str, object],
-    first: dict[str, object],
+    matlab: dict[str, Any],
+    first: dict[str, Any],
     history: dict[str, list],
 ) -> None:
     """Compare with TensCalc's results (``benchmarks/mpcmhe_dcmotor_tenscalc.m``).
@@ -553,8 +546,8 @@ def compare(
 
     Args:
         reference (Path): the ``.mat`` file written by ``mpcmhe_dcmotor_tenscalc.m``.
-        matlab (dict[str, object]): its contents.
-        first (dict[str, object]): the outputs and Newton steps of the first problem, solved with
+        matlab (dict[str, Any]): its contents.
+        first (dict[str, Any]): the outputs and Newton steps of the first problem, solved with
             TensCalc's past controls and measurements.
         history (dict[str, list]): the closed loop's history.
     """
@@ -596,7 +589,7 @@ def compare(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     parser.add_argument(
         "reference",
         nargs="?",

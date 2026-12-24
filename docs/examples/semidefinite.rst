@@ -10,6 +10,9 @@ write such problems is in :ref:`optimization-semidefinite`. In the mathematics, 
 means that the symmetric matrix :math:`M` is positive definite (all its eigenvalues are positive),
 and :math:`M \succeq 0` that it is positive semidefinite (none is negative); :math:`M \prec 0` and
 :math:`M \preceq 0` say the same of :math:`-M`, and :math:`X \succeq Y` that :math:`X - Y \succeq 0`.
+Both kinds are written in the same way, with ``tc.matrix_ge`` or ``tc.matrix_le``: the solver keeps the
+matrix positive definite at every step, and can approach the boundary, where an eigenvalue is 0, as
+closely as its tolerances ask. The start must therefore satisfy every matrix inequality strictly.
 
 All the scripts share their command line: the size of the problem, ``--backend`` (default ``c``) and
 ``--seed``, the seed of the random data (default 0):
@@ -69,6 +72,9 @@ do, and the script takes the sum of the absolute values of the entries of :math:
 against ``numpy.linalg.eigh``, and the dual matrix against :math:`vv^\top`: both errors are
 :math:`2.5 \times 10^{-7}`.
 
+**Reference.** L. Vandenberghe and S. Boyd, *Semidefinite Programming*, SIAM Review 38(1):49-95,
+1996 (DOI 10.1137/1038003).
+
 .. _example-lyapunov:
 
 Lyapunov certificate
@@ -85,7 +91,10 @@ A linear system :math:`\dot x = Ax` is stable when some function :math:`x^\top P
    \min_{P = P^\top} \; \mathrm{trace}(P)
    \quad \text{subject to} \quad A^\top P + PA + I \prec 0.
 
-The answer is known, which gives the check: it is the solution of the Lyapunov equation
+The condition :math:`P \succ 0` is not among the constraints, because the inequality implies it when
+:math:`A` is stable. To test a matrix :math:`A` that may be unstable, add it:
+``tc.matrix_ge(P, tc.zeros(n, n))``; when :math:`A` is unstable, no :math:`P` then satisfies both. The
+answer is known here, which gives the check: it is the solution of the Lyapunov equation
 :math:`A^\top P + PA + I = 0`. The script starts from twice that solution, for which
 :math:`A^\top P + PA + I = -I`, strictly inside the constraint.
 
@@ -107,6 +116,10 @@ The answer is known, which gives the check: it is the solution of the Lyapunov e
 
 **Results.** The solver takes 8 :term:`Newton steps <Newton step>`, and the error of :math:`P`
 against ``scipy.linalg.solve_continuous_lyapunov`` is :math:`5.6 \times 10^{-7}`.
+
+**Reference.** S. Boyd, L. El Ghaoui, E. Feron and V. Balakrishnan, *Linear Matrix Inequalities in
+System and Control Theory*, SIAM, 1994 (DOI 10.1137/1.9781611970777), Section 1.2 (the Lyapunov
+inequality).
 
 .. _example-hinf:
 
@@ -156,6 +169,10 @@ states.
 peak over frequency of the largest singular value of :math:`C(j\omega I - A)^{-1}B` (a sweep refined
 with SciPy): the relative error is :math:`1.6 \times 10^{-8}`.
 
+**Reference.** S. Boyd, L. El Ghaoui, E. Feron and V. Balakrishnan, *Linear Matrix Inequalities in
+System and Control Theory*, SIAM, 1994 (DOI 10.1137/1.9781611970777), Section 2.7.3 (the
+bounded-real lemma).
+
 .. _example-state-feedback:
 
 Stabilizing state feedback
@@ -175,7 +192,8 @@ that proves stability multiply the two unknowns; with the unknowns :math:`Q = Q^
 
 with :math:`\rho = 10^{-4}`, which keeps the gain moderate. The bounds on :math:`Q` keep :math:`t`
 finite. A negative :math:`t` proves that :math:`K = YQ^{-1}` stabilizes the system, with the Lyapunov
-function :math:`x^\top Q^{-1} x`.
+function :math:`x^\top Q^{-1} x`. The script starts strictly inside the constraints, from
+:math:`Q = 2I`, :math:`Y = 0` and :math:`t` equal to the largest eigenvalue of :math:`AQ + QA^\top` plus 1.
 
 .. code-block:: python
    :class: no-test
@@ -206,6 +224,10 @@ check is on the eigenvalues: their largest real part is 1.58 for :math:`A` (unst
 :math:`A + BK` (stable). The bound on :math:`Q` matters, since it limits the condition number of
 :math:`Q`: with :math:`Q \preceq 10\, I`, the optimal :math:`t` is positive and the gain does not
 stabilize.
+
+**Reference.** S. Boyd, L. El Ghaoui, E. Feron and V. Balakrishnan, *Linear Matrix Inequalities in
+System and Control Theory*, SIAM, 1994 (DOI 10.1137/1.9781611970777), Section 7.2.1 (the change of
+variables :math:`Y = KQ`).
 
 .. _example-max-cut:
 
@@ -249,15 +271,18 @@ nodes; the check by brute force tries :math:`2^{n-1}` cuts, so keep it small.
 
 **Results.** The solver takes 12 :term:`Newton steps <Newton step>`. Two checks:
 
-- The dual matrix :math:`\Lambda` proves the bound: with :math:`\Lambda \succeq 0`, the vector
-  :math:`y = \mathrm{diag}(\Lambda + L/4)` is a dual certificate, whose value matches the bound
-  within a relative :math:`3.7 \times 10^{-7}`.
+- The dual matrix :math:`\Lambda` proves the bound: when :math:`\Lambda \succeq 0`, the sum of the entries
+  of :math:`y = \mathrm{diag}(\Lambda + L/4)` is at least the weight of any cut, and it matches the bound within a relative :math:`3.7 \times 10^{-7}`.
 - Brute force over the :math:`2^{n-1}` cuts finds a largest cut of 0.988 times the bound, above the
   0.878 that Goemans and Williamson guarantee.
 
 The constant unit diagonal makes each Newton step 1.7 times faster on ``c`` (1.5 times on
 ``c-blocks``) than 12 more unknowns and the constraint :math:`\mathrm{diag}(X) = 1`, with the same
 steps and solution. The :term:`Newton matrix` is dense in the 66 entries below the diagonal.
+
+**Reference.** M. X. Goemans and D. P. Williamson, *Improved approximation algorithms for maximum
+cut and satisfiability problems using semidefinite programming*, Journal of the ACM
+42(6):1115-1145, 1995 (DOI 10.1145/227683.227684).
 
 .. _example-nearest-correlation:
 
@@ -274,7 +299,8 @@ eigenvalues. This example repairs it, by finding the correlation matrix nearest 
    \min_X \; \|X - G\|^2 \quad \text{subject to} \quad \mathrm{diag}(X) = 1, \quad X \succeq 0.
 
 As in :ref:`example-max-cut`, :math:`X` has a constant unit diagonal, so its unknowns are the entries
-below the diagonal, and :math:`\mathrm{diag}(X) = 1` needs no constraint.
+below the diagonal, and :math:`\mathrm{diag}(X) = 1` needs no constraint. The script starts from
+:math:`X = I`.
 
 .. code-block:: python
    :class: no-test
@@ -301,6 +327,9 @@ order; a smaller ``gap_tolerance`` gives more digits. Each Newton step is 2.1 ti
 the diagonal as unknowns and the constraint (1.9 times on ``c-blocks``), with the same steps and
 solution.
 
+**Reference.** N. J. Higham, *Computing the nearest correlation matrix: a problem from finance*,
+IMA Journal of Numerical Analysis 22(3):329-343, 2002 (DOI 10.1093/imanum/22.3.329).
+
 .. _example-ellipsoid:
 
 Minimum-volume ellipsoid
@@ -319,7 +348,8 @@ ellipsoid :math:`\{x : \|Ax + b\| \le 1\}` of least volume that contains :math:`
 Two choices make this easy to solve. Any :math:`QA` with a rotation :math:`Q` describes the same
 ellipsoid; the symmetric :math:`A` is the positive definite one, which the problem then determines.
 And no matrix inequality is needed to keep :math:`A` positive definite: the log-determinant is a
-barrier of its own, since the cost grows without bound as :math:`A` approaches a singular matrix.
+barrier of its own, since the cost grows without bound as :math:`A` approaches a singular matrix. The script starts from a ball around the mean of the points, with a
+radius 1.1 times the distance to the farthest one.
 
 .. code-block:: python
    :class: no-test
@@ -343,11 +373,29 @@ barrier of its own, since the cost grows without bound as :math:`A` approaches a
 :term:`Newton steps <Newton step>` were not enough (:ref:`the measurements <measurements-affine>`).
 
 **Run it.** ``uv run python examples/semidefinite/min_volume_ellipsoid.py 50``, where the size is the
-number of points.
+number of points. With ``--plot [FOLDER]``, the script saves the figure below; with ``--show``, it
+displays it.
 
 **Results.** The solver takes 20 Newton steps. Against Khachiyan's algorithm, a specialized method
 for this problem, the errors are :math:`4.5 \times 10^{-5}` (shape) and
 :math:`8.8 \times 10^{-5}` (center).
+
+.. figure:: figures/min_volume_ellipsoid_ellipsoid.png
+   :width: 80%
+   :alt: The points and the ellipsoid of minimum volume that contains them
+
+   The 50 points and the smallest ellipsoid that contains them. The few points in red, which lie on
+   the ellipsoid, determine it: without the others, it would be the same.
+
+**References.**
+
+* S. Boyd and L. Vandenberghe, *Convex Optimization*, Cambridge University Press, 2004, Section
+  8.4.1 (the formulation, problem (8.11)).
+* L. G. Khachiyan, *Rounding of polytopes in the real number model of computation*, Mathematics of
+  Operations Research 21(2):307-320, 1996 (DOI 10.1287/moor.21.2.307).
+* M. J. Todd and E. A. Yildirim, *On Khachiyan's algorithm for the computation of minimum-volume
+  enclosing ellipsoids*, Discrete Applied Mathematics 155(13):1731-1744, 2007 (DOI
+  10.1016/j.dam.2007.02.013).
 
 .. _example-covariance-steering:
 
@@ -379,14 +427,19 @@ are, at every step, two matrix inequalities:
    \succeq 0, \qquad
    \begin{bmatrix} Y(k) & U(k) \\ U(k)^\top & S(k) \end{bmatrix} \succeq 0.
 
-By Schur complements, the first says :math:`S(k+1) \succeq (AS + BU) S^{-1} (AS + BU)^\top + W`,
+A block matrix :math:`\begin{bmatrix} M & N \\ N^\top & S \end{bmatrix}` with :math:`S \succ 0` is positive
+semidefinite exactly when :math:`M \succeq N S^{-1} N^\top` (the *Schur complement*). So the first says :math:`S(k+1) \succeq (AS + BU) S^{-1} (AS + BU)^\top + W`,
 the propagation of the covariance relaxed to an inequality, and the second
-:math:`Y(k) \succeq U S^{-1} U^\top = K S K^\top`; both are tight at the solution. With ``--bound``, a
+:math:`Y(k) \succeq U S^{-1} U^\top = K S K^\top`; both hold with equality at the solution. With ``--bound``, a
 third one, :math:`S(k+1) \preceq s_{\max}(k) I`, keeps the covariances below a bound.
 
 .. code-block:: python
    :class: no-test
 
+   s = tc.variable("s", 3, T)  # free entries of S(1), ..., S(T)
+   U = tc.variable("U", NU, NX, T)  # U(0), ..., U(T-1)
+   y = tc.variable("y", T)  # Y(0), ..., Y(T-1)
+   pattern = np.array([[0, 1], [1, 2]])  # the free entries of a symmetric 2 x 2 matrix
    S = [S0] + [tc.structured_from(pattern, s[:, k]) for k in range(T)]  # S(0), ..., S(T)
    constraints = []
    for k in range(T):
@@ -417,7 +470,8 @@ the horizon, so the bound is active there.
 **Run it.** ``uv run python examples/semidefinite/covariance_steering.py 20 --bound``, where the size
 is the horizon :math:`T`; without ``--bound``, the covariances are free. The data are fixed, so
 ``--seed`` changes nothing. When cvxpy is installed, the script also solves the program with the bound
-with cvxpy, and compares the costs.
+with cvxpy, and compares the costs. With ``--plot [FOLDER]``, it saves the figures below; with
+``--show``, it displays them.
 
 **Results.** Without the bound, the solver takes 31 :term:`Newton steps <Newton step>`. The LQR is the
 optimal linear feedback, which gives the check: the cost is within a relative
@@ -428,6 +482,31 @@ optimal linear feedback, which gives the check: the cost is within a relative
 With the bound (60 matrix inequalities), the solver takes 37 Newton steps. The check is against the
 closed-loop covariances of the gains found and cvxpy's solution of the same program: the cost is
 within a relative :math:`3 \times 10^{-7}` of cvxpy's.
+
+.. figure:: figures/covariance_steering_covariances.png
+   :width: 80%
+   :alt: Ellipses of the covariance of the state along the horizon, inside the ellipses of the bound
+
+   The covariance of the state along the horizon, with the bound: each ellipse holds the states
+   within one standard deviation of the mean, and stays inside the ellipse of the bound (dotted).
+
+.. figure:: figures/covariance_steering_standard_deviations.png
+   :width: 80%
+   :alt: Standard deviations of the state, and largest eigenvalue of the covariance, over time
+
+   The standard deviations of the position and of the velocity, and the largest eigenvalue of the
+   covariance, for the LQR and for the solution with the bound. The LQR breaks the
+   bound from :math:`t = 0.8` to about 1.6; the solution meets it, by moving faster at the start.
+
+**References.**
+
+* A. Hotz and R. E. Skelton, *Covariance control theory*, International Journal of Control
+  46(1):13-32, 1987 (DOI 10.1080/00207178708933880), where the state's covariance is what the
+  feedback assigns.
+* F. Liu, G. Rapakoulias and P. Tsiotras, *Optimal covariance steering for discrete-time linear
+  stochastic systems*, IEEE Transactions on Automatic Control 70(4):2289-2304, 2025 (DOI
+  10.1109/TAC.2024.3472788), Section IV.B, for the finite horizon and its semidefinite program
+  (there, with a given final covariance).
 
 .. _example-information-trajectory:
 
@@ -483,8 +562,9 @@ that step.
    objective = -log_det + LAMBDA_U * OMEGA_MAX**2 * tc.sum(w**2)
 
 The variables are scaled to be of order one: positions in km, the information in units of the
-prior's, and turn rates as fractions of :math:`\omega_{\max}` (``w``). Unscaled, the former default
-rule for the regularization (``"curvature"``) did not converge on ``c``.
+prior's (``f`` holds the free entries of :math:`F(k)` times ``UPSILON**2``, with ``UPSILON`` the
+prior's standard deviation, 10 m), and turn rates as fractions of :math:`\omega_{\max}` (``w``). Scaling matters:
+without it, the solver did not converge on ``c`` with the option ``regularization="curvature"``.
 
 The problem is not :term:`convex`, and the solver finds a local optimum near where it starts: a circle
 at 80% of the largest turn rate.
@@ -492,17 +572,35 @@ at 80% of the largest turn rate.
 **Run it.** ``uv run python examples/semidefinite/information_trajectory.py 60``, where the size is
 the horizon :math:`T`. The data are fixed, so ``--seed`` changes nothing. The solver converges for
 horizons from 20 to 120; at 10 and 15 it reaches a :term:`saddle point`, which the second-order check
-rejects, and does not converge.
+rejects, and does not converge. With ``--plot [FOLDER]``, the script saves the figures below; with
+``--show``, it displays them.
 
 **Results.** The solver takes 40 :term:`Newton steps <Newton step>`. The check recomputes the
 trajectory and the information matrices from the turn rates found, and the thresholds: the trajectory
 is within :math:`3 \times 10^{-5}` m, and the information within a relative :math:`10^{-8}`. Two of
 the bounds :math:`F(k) \succeq \gamma(k) I` hold with equality at the solution.
 
-**Notes.** The problem is after Kirchner, Grimsman, Hespanha and Marden, "Trajectories for the
-Optimal Collection of Information" (IEEE Aerospace Conference, 2023). The paper maximizes the
-information at the end only, by Hamilton-Jacobi equations; the thresholds along the way and the
-turning penalty are the example's.
+.. figure:: figures/information_trajectory_trajectory.png
+   :width: 80%
+   :alt: Trajectory of the start and of the solution, in three dimensions
+
+   The trajectory of the start, which circles near the emitter, and that of the solution, which
+   turns less and flies away from it.
+
+.. figure:: figures/information_trajectory_cramer_rao_bound.png
+   :width: 80%
+   :alt: Cramér-Rao bound on the error of the emitter's position, and turn rate, over time
+
+   Above, the bound on the standard deviation of the estimate of the emitter's position, in the
+   worst direction: the solution stays below the threshold, and touches it at two times. Below, the
+   turn rates, within their limits.
+
+**Notes.** The problem is after the paper below, which maximizes the information at the end only, by
+Hamilton-Jacobi equations; the thresholds along the way and the turning penalty are the example's.
+
+**Reference.** M. R. Kirchner, D. Grimsman, J. P. Hespanha and J. R. Marden, *Trajectories for the
+Optimal Collection of Information*, IEEE Aerospace Conference, 2023 (DOI
+10.1109/AERO55745.2023.10115945).
 
 Timings
 -------

@@ -144,11 +144,13 @@ TINY_TYPICAL = 1e-12
 
 def _typical_values(
     rows: Rows, seed: int = 0, instruction_values: Mapping[int, float] | None = None
-) -> np.ndarray:
-    """Dense matrix with random values in [1, 1.5], equal for equal instructions (TensCalc's
-    choice of typical values), or with the values of the instructions when given (a structural
-    nonzero that is 0 there gets a value ``TINY_TYPICAL`` times the largest, to keep the
-    pattern)."""
+) -> Any:
+    """Sparse matrix (``scipy.sparse`` CSR) with random values in [1, 1.5], equal for equal
+    instructions (TensCalc's choice of typical values), or with the values of the instructions when
+    given (a structural nonzero that is 0 there gets a value ``TINY_TYPICAL`` times the largest, to
+    keep the pattern)."""
+    import scipy.sparse
+
     n = len(rows)
     instructions = sorted({k for row in rows for k in row.values()})
     if instruction_values is not None:
@@ -159,21 +161,6 @@ def _typical_values(
     else:
         rng = np.random.default_rng(seed)
         value_of = dict(zip(instructions, 1 + 0.5 * rng.random(len(instructions))))
-    matrix = np.zeros((n, n))  # shape: (n, n)
-    for i, row in enumerate(rows):
-        for j, instruction in row.items():
-            matrix[i, j] = value_of[instruction]
-    return matrix
-
-
-def _typical_sparse(rows: Rows, seed: int = 0) -> Any:
-    """The values of :func:`_typical_values`, as a ``scipy.sparse`` CSR matrix."""
-    import scipy.sparse
-
-    n = len(rows)
-    instructions = sorted({k for row in rows for k in row.values()})
-    rng = np.random.default_rng(seed)
-    value_of = dict(zip(instructions, 1 + 0.5 * rng.random(len(instructions))))
     row_index = [i for i, row in enumerate(rows) for _ in row]
     column_index = [j for row in rows for j in row]
     values = [value_of[k] for row in rows for k in row.values()]
@@ -186,7 +173,7 @@ def _without_vanishing_pivots(rows: Rows, permutation: np.ndarray) -> np.ndarray
     :class:`~pytenscalc.codegen.core.orderings.VanishingPivotWarning` when there are some."""
     from .orderings import VanishingPivotWarning, postpone_vanishing_pivots
 
-    changed, moved = postpone_vanishing_pivots(_typical_sparse(rows), permutation)
+    changed, moved = postpone_vanishing_pivots(_typical_values(rows), permutation)
     if moved:
         warnings.warn(
             f"ldl: {moved} pivot(s) of the order fixed from the sparsity pattern vanish for random "
@@ -225,11 +212,12 @@ def _symmetric_ordering(rows: Rows, method: str = "minimum_degree") -> np.ndarra
     import scipy.sparse
     import scipy.sparse.linalg
 
-    pattern = (_typical_values(rows) != 0).astype(float)  # shape: (n, n)
+    pattern = _typical_values(rows)
+    pattern.data[:] = 1.0
     pattern = pattern + pattern.T
-    np.fill_diagonal(pattern, 0.0)
+    pattern = pattern - scipy.sparse.diags_array(pattern.diagonal())
     # a dominant diagonal: SuperLU cannot fail, and MMD ignores the diagonal
-    matrix = pattern + np.diag(1.0 + pattern.sum(axis=1))  # shape: (n, n)
+    matrix = pattern + scipy.sparse.diags_array(1.0 + pattern.sum(axis=1).A1)  # shape: (n, n)
     factor = scipy.sparse.linalg.splu(
         scipy.sparse.csc_matrix(matrix),
         permc_spec="MMD_AT_PLUS_A",
@@ -259,9 +247,9 @@ def _lu_ordering(
     import scipy.sparse.linalg
 
     values = _typical_values(rows, instruction_values=instruction_values)  # shape: (n, n)
-    pattern = values != 0
+    pattern = values != 0  # sparse
     # as UMFPACK (MATLAB's lu): a symmetric ordering for structurally symmetric matrices
-    symmetric = bool(np.all(pattern == pattern.T))
+    symmetric = (pattern != pattern.T).nnz == 0
     try:
         factor = scipy.sparse.linalg.splu(
             scipy.sparse.csc_matrix(values),

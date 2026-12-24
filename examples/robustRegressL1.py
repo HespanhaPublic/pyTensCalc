@@ -1,18 +1,20 @@
-"""Port of TensCalc's example ``examples/robustRegressL1.m``: L1-regularized (square-root lasso)
-regression.
+"""L1-regularized regression with a norm that is not squared (the square-root lasso).
 
-Generates a solver for
+The data are ``m = 1000`` values ``y`` and the ``n = 15`` independent variables of each, the rows
+of the matrix ``H``. The regression finds the offset ``theta0`` and the coefficients ``theta``::
 
-    minimize  |y - theta0 ones(m) - H theta|_2 + lambda |theta|_1
-    w.r.t.    theta0 in R, theta in R^n
+    minimize  |y - theta0 - H theta|_2 + weight |theta|_1
 
-with ``m = 1000`` data points and ``n = 15`` independent variables, writing ``|theta|_1`` as
-``sum(absTheta)`` with the slack variables ``absTheta > theta`` and ``absTheta > -theta``. The
-solver is generated once and then used on three sets of synthetic data (a sparse ``theta``), each
-result checked against SciPy's ``minimize`` (SLSQP) on the same problem.
+The first norm is not squared, so an outlier costs less than in least squares, and the 1-norm
+drives the coefficients that do not matter to zero. To avoid the absolute values, the 1-norm is
+written with slack variables ``abs_theta``::
 
-The C backend is used (``cmex2optimizeCS``), with ``scale_cost=1`` as in MATLAB. The MATLAB example
-asks whether to create the solver; this script always does, in a temporary folder. MATLAB's
+    |theta|_1 = sum(abs_theta)    with  abs_theta > theta,  abs_theta > -theta
+
+The solver is generated once, in C, and solves three sets of synthetic data, with a sparse
+``theta``. Each result is checked against SciPy's ``minimize`` (SLSQP) on the same problem.
+
+This is a port of TensCalc's ``examples/robustRegressL1.m``, with its ``scale_cost=1``. MATLAB's
 ``randn`` cannot be reproduced in numpy, so the data, and the results, differ from MATLAB's.
 
 Run from the repository root with::
@@ -39,7 +41,7 @@ OPTIONS = tc.OptimizeOptions(scale_cost=1, verbose_level=2)
 def reference_solution(
     y: np.ndarray, H: np.ndarray, weight: float, theta0: float, theta: np.ndarray
 ) -> scipy.optimize.OptimizeResult:
-    """Solve the same problem, in ``(theta0, theta, absTheta)``, with SciPy's SLSQP.
+    """Solve the same problem, in ``(theta0, theta, abs_theta)``, with SciPy's SLSQP.
 
     Args:
         y (np.ndarray): the measurements, shape ``(m,)``.
@@ -50,7 +52,7 @@ def reference_solution(
 
     Returns:
         scipy.optimize.OptimizeResult: the result; ``x`` packs ``theta0``, ``theta`` and
-        ``absTheta``.
+        ``abs_theta``.
     """
     n = H.shape[1]
 
@@ -69,6 +71,40 @@ def reference_solution(
     )
 
 
+def build_solver(m: int, n: int) -> type:
+    """Generate the solver.
+
+    Args:
+        m (int): size of the training data.
+        n (int): number of independent variables.
+
+    Returns:
+        type: the solver class; parameters ``weight``, ``y`` (m) and ``H`` (m x n); variables
+        ``theta0``, ``theta`` (n) and ``abs_theta`` (n); outputs ``theta``, ``theta0`` and ``J``.
+    """
+    weight = tc.variable("weight")
+    theta0 = tc.variable("theta0")
+    theta = tc.variable("theta", n)
+    abs_theta = tc.variable("abs_theta", n)
+    y = tc.variable("y", m)
+    H = tc.variable("H", m, n)
+
+    v2 = tc.sum_squares(y - theta0 * tc.ones(m) - H @ theta)
+    J = tc.sqrt(v2) + weight * tc.sum(abs_theta)
+
+    return tc.optimize(
+        objective=J,
+        variables=[theta0, theta, abs_theta],
+        constraints=[abs_theta > theta, abs_theta > -theta],
+        parameters=[weight, y, H],
+        outputs={"theta": theta, "theta0": theta0, "J": J},
+        options=OPTIONS,
+        backend=BACKEND,
+        classname="tmp_lasso",
+        folder=tempfile.mkdtemp(prefix="pytenscalc_robustRegressL1_"),
+    )
+
+
 def main() -> None:
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(line_buffering=True)
@@ -76,29 +112,8 @@ def main() -> None:
     m = 1000  # size of the training data
     n = 15  # number of independent variables
 
-    # generate the solver
-    lambda_ = tc.variable("lambda")
-    theta0 = tc.variable("theta0")
-    theta = tc.variable("theta", n)
-    abs_theta = tc.variable("absTheta", n)
-    y = tc.variable("y", m)
-    H = tc.variable("H", m, n)
-
-    v2 = tc.sum_squares(y - theta0 * tc.ones(m) - H @ theta)
-    J = tc.sqrt(v2) + lambda_ * tc.sum(abs_theta)
-
     start = time.perf_counter()
-    Solver = tc.optimize(
-        objective=J,
-        variables=[theta0, theta, abs_theta],
-        constraints=[abs_theta > theta, abs_theta > -theta],
-        parameters=[lambda_, y, H],
-        outputs={"theta": theta, "theta0": theta0, "J": J},
-        options=OPTIONS,
-        backend=BACKEND,
-        classname="tmp_lasso",
-        folder=tempfile.mkdtemp(prefix="pytenscalc_robustRegressL1_"),
-    )
+    Solver = build_solver(m, n)
     print(f"done generating the solver ({time.perf_counter() - start:.3f} sec)")
 
     # use the solver
@@ -106,37 +121,32 @@ def main() -> None:
     rng = np.random.default_rng(0)  # fixed seed for reproducibility
 
     weight = 10.0
-    solver.set_lambda(weight)
+    solver.set(weight=weight)
 
     for _ in range(3):
         # generate synthetic training data
-        this_theta = rng.standard_normal(n)  # shape: (n,)
-        this_theta[rng.random(n) < 0.5] = 0
-        this_theta0 = rng.standard_normal()
-        this_H = rng.standard_normal((m, n))  # shape: (m, n)
-        this_y = this_theta0 + this_H @ this_theta + 0.2 * rng.standard_normal(m)  # shape: (m,)
-
-        # set the parameters
-        solver.set_y(this_y)
-        solver.set_H(this_H)
+        true_theta = rng.standard_normal(n)  # shape: (n,)
+        true_theta[rng.random(n) < 0.5] = 0
+        true_theta0 = rng.standard_normal()
+        H = rng.standard_normal((m, n))  # shape: (m, n)
+        y = true_theta0 + H @ true_theta + 0.2 * rng.standard_normal(m)  # shape: (m,)
+        solver.set(y=y, H=H)
 
         # random initial value for the solver
-        start_theta = 0.01 * rng.standard_normal(n)  # shape: (n,)
-        start_theta0 = np.mean(this_y - this_H @ start_theta)
-        solver.set_theta0(start_theta0)
-        solver.set_theta(start_theta)
-        solver.set_absTheta(np.abs(start_theta) + 1)
+        theta = 0.01 * rng.standard_normal(n)  # shape: (n,)
+        theta0 = np.mean(y - H @ theta)
+        solver.set(theta0=theta0, theta=theta, abs_theta=np.abs(theta) + 1)
 
         # solve the optimization
         result = solver.solve(mu0=0.001, max_iter=100)
         outputs = solver.get_outputs()
         print(f"Cost = {outputs['J']:.2f}, theta0 = {outputs['theta0']:.3f}, theta =")
         print(outputs["theta"])
-        print(f"(true theta0 = {this_theta0:.3f}, theta =\n{this_theta})")
+        print(f"(true theta0 = {true_theta0:.3f}, theta =\n{true_theta})")
         if not result.success:
             raise RuntimeError("Solver failed")
 
-        reference = reference_solution(this_y, this_H, weight, start_theta0, start_theta)
+        reference = reference_solution(y, H, weight, theta0, theta)
         print(f"SciPy's SLSQP: cost = {reference.fun:.2f}\n")
         assert abs(outputs["J"] - reference.fun) < 1e-4 * abs(reference.fun)
         np.testing.assert_allclose(outputs["theta"], reference.x[1 : n + 1], atol=1e-3)
