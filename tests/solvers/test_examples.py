@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import shutil
 import sys
 from pathlib import Path
@@ -19,6 +20,7 @@ from test_optimize import BACKENDS
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples"))
 import cournot
 import disturbance_attenuation
+import helicopter_path
 import mpc_dcmotor
 import mpc_quadcopter
 import mpcmhe_dcmotor
@@ -195,22 +197,20 @@ def test_distance_to_convex_hull(backend, tmp_path):
     cost = x @ AA @ x - bA2 @ x
     solver = _make_solver(
         backend, tmp_path, "dist2convex", objective=cost, variables=[x],
-        constraints=[tc.sum(x) == 1, x >= 0], parameters=[AA, bA2], outputs={"J": cost},
+        constraints=[tc.sum(x) == 1, x >= 0], parameters=[AA, bA2], outputs={"J": cost, "x": x},
         options=tc.OptimizeOptions(verbose_level=0, regularization="fixed"),
     )  # fmt: skip
     solver.set_AA(A0.T @ A0)
     solver.set_bA2(2 * A0.T @ b0)
     solver.set_x(np.full(N, 1 / 2 / N))
     assert solver.solve(mu0=1.0, max_iter=30).success
-    reference = scipy.optimize.minimize(
-        lambda z: z @ A0.T @ A0 @ z - 2 * b0 @ A0 @ z,
-        np.full(N, 1 / N),
-        method="SLSQP",
-        bounds=[(0, None)] * N,
-        constraints=[{"type": "eq", "fun": lambda z: z.sum() - 1}],
-        options={"ftol": 1e-14, "maxiter": 1000},
-    )
-    assert solver.get_outputs()["J"] == pytest.approx(reference.fun, rel=1e-5, abs=1e-5)
+    outputs = solver.get_outputs()
+    solution = np.asarray(outputs["x"])
+    assert outputs["J"] == pytest.approx(np.sum((A0 @ solution - b0) ** 2) - b0 @ b0)
+    assert np.min(solution) >= 0 and np.sum(solution) == pytest.approx(1)
+    # the cost is convex: on the simplex, it exceeds the smallest one by at most this gap
+    gradient = 2 * A0.T @ (A0 @ solution - b0)
+    assert gradient @ solution - np.min(gradient) < 1e-4
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -245,11 +245,14 @@ def test_matrix_game_as_linear_program(backend, tmp_path):
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_mpc_dcmotor(backend, tmp_path):
+def test_mpc_dcmotor(backend, tmp_path, monkeypatch):
     """``mpc_dcmotor.m`` (``examples/mpc_dcmotor.py``, horizon 8 instead of 30): the first solve of
     the MPC, a quadratic program with bounds on the states and controls, checked against SLSQP on
     the controls alone (the states follow from the forward-Euler dynamics)."""
     example = mpc_dcmotor
+    # the comparisons below are closer than the default tolerance on the gap (1e-5) allows
+    tight = functools.partial(tc.OptimizeOptions, gap_tolerance=1e-7)
+    monkeypatch.setattr(tc, "OptimizeOptions", tight)
     horizon = 8
     solver_class = example.build_solver(
         tmp_path if backend.startswith("c") else None, backend, horizon, "mpc_dcmotor"
@@ -372,8 +375,9 @@ def test_mpc_quadcopter(backend, tmp_path):
     p, _, u = trajectory(reference.x)
     assert outputs["J"] == pytest.approx(reference.fun, rel=1e-5)
     np.testing.assert_allclose(outputs["p"], p, atol=1e-4)
-    # u is the second difference of p over Ts^2 = 4e-4: p's differences of 2e-5 grow 2500 times
-    np.testing.assert_allclose(outputs["u"], u, atol=1e-1)
+    # u is the second difference of p over Ts^2 = 4e-4: p's differences of 3e-5 grow 2500 times or
+    # more, and how large they are, within the solver's tolerances, depends on its path
+    np.testing.assert_allclose(outputs["u"], u, atol=2e-1)
     # an equality constraint, met to the solver's tolerance
     np.testing.assert_allclose(
         outputs["positive2"], example.MAX_THRUST - outputs["m_thrust"], atol=1e-4
@@ -467,13 +471,15 @@ def test_mpcmhe_dcmotor(backend, formulation, tmp_path):
 def test_mpcmhe_unicycle(backend, formulation, tmp_path):
     """``mpcmhe_unicycle.m`` (``examples/mpcmhe_unicycle.py``, horizons T = 12 and L = 8 instead of
     80 and 30): the first solve of the MPC-MHE, a nonlinear saddle point with latent states,
-    from two random starts, which must reach the same equilibrium; checked by the minimizer's
-    local best response (SLSQP from a perturbed point) and the maximizer's first-order conditions;
+    from two random starts, which must reach the same point; checked by the first-order conditions of
+    the maximizer and, at the equilibrium, by the minimizer's local best response (SLSQP from a
+    perturbed point);
     with the equilibrium solver (latent states) and with the min-max solver (states as the
-    maximizer's variables), which must both pass. The point is not a local saddle (the evader's
-    cost has a direction of positive curvature), which only the min-max solver checks."""
+    maximizer's variables), which must both pass. The equilibrium found is not a local saddle (the
+    evader's cost has a direction of positive curvature), which the equilibrium solver does not
+    check. The min-max solver finds another point, a local min-max: the minimizer's cost increases
+    around it once the maximizer responds, although not with the maximizer's variables fixed."""
     example = mpcmhe_unicycle
-    expected = tc.ExitReason.WRONG_INERTIA if formulation == "minmax" else tc.ExitReason.SUCCESS
     horizon, backward = 12, 8
     solver_class = example.build_solver(
         tmp_path if backend.startswith("c") else None,
@@ -497,7 +503,7 @@ def test_mpcmhe_unicycle(backend, formulation, tmp_path):
     for seed in (0, 1):
         start = example.cold_start(np.random.default_rng(seed), x_now, horizon, backward)
         result, outputs = example.solve(solver, start, u_past, y_past)
-        assert result.reason == expected
+        assert result.success
         solutions.append({name: np.asarray(value) for name, value in outputs.items()})
     assert solutions[0]["J"] == pytest.approx(solutions[1]["J"], rel=1e-6)
     np.testing.assert_allclose(solutions[0]["uFuture"], solutions[1]["uFuture"], atol=1e-4)
@@ -529,6 +535,8 @@ def test_mpcmhe_unicycle(backend, formulation, tmp_path):
     x0_star = outputs["x"][:, 0]  # shape: (5,)
     d_star = outputs["d"]  # shape: (2, backward + horizon)
     assert outputs["J"] == pytest.approx(cost(u_star, x0_star, d_star), rel=1e-8)
+    slope = scipy.optimize.approx_fprime(u_star, lambda u: cost(u, x0_star, d_star), 1e-7)
+    np.testing.assert_allclose(slope[np.abs(u_star) < example.MAX_U - 1e-3], 0, atol=1e-3)
     rng = np.random.default_rng(2)
     options = {"ftol": 1e-14, "maxiter": 1000}
     best_u = scipy.optimize.minimize(
@@ -539,12 +547,14 @@ def test_mpcmhe_unicycle(backend, formulation, tmp_path):
         options=options,
     )
     assert best_u.success
-    # the interior point stops at a duality gap of about 1e-5
-    assert outputs["J"] == pytest.approx(best_u.fun, abs=1e-5)
-    np.testing.assert_allclose(u_star, best_u.x, atol=1e-2)
+    if formulation == "equilibrium":
+        # the interior point stops at a duality gap of about 1e-5
+        assert outputs["J"] == pytest.approx(best_u.fun, abs=1e-5)
+        np.testing.assert_allclose(u_star, best_u.x, atol=1e-2)
 
-    # the maximizer's problem is not concave: the equilibrium is a stationary point of it, not a
-    # maximum (SLSQP climbs from it to a larger cost); check the gradient in x0, and in each
+    # the maximizer's problem is not concave: the point of the equilibrium solver is a stationary
+    # point of it, not a maximum (SLSQP climbs from it to a larger cost), with a smaller cost than
+    # that of the min-max solver; check the gradient in x0, and in each
     # disturbance whose speed bound is inactive
     z_star = np.concatenate([x0_star, d_star.ravel()])  # shape: (5 + 2 (backward + horizon),)
 
@@ -554,7 +564,8 @@ def test_mpcmhe_unicycle(backend, formulation, tmp_path):
     gradient = scipy.optimize.approx_fprime(z_star, evader_cost, 1e-7)  # shape: same as z_star
     np.testing.assert_allclose(gradient[:5], 0, atol=1e-3)
     inactive = example.MAX_D**2 - np.sum(d_star**2, axis=0) > 1e-3  # shape: (backward + horizon,)
-    assert inactive.sum() > 0
+    # the bounds are all active at the min-max: the evader always moves at its largest speed
+    assert (inactive.sum() > 0) == (formulation == "equilibrium")
     np.testing.assert_allclose(gradient[5:].reshape(2, -1)[:, inactive], 0, atol=1e-3)
 
 
@@ -565,7 +576,7 @@ def test_disturbance_attenuation_regions() -> None:
     solver = da.build_solver(da.SYSTEM_13, backend="python", cache=False)()
     control, region, solution = da.control(solver, da.SYSTEM_13, 4.0)
     assert region == "XNL"
-    np.testing.assert_allclose(solution.v, [0.82749905, 0.3050515], atol=1e-5)
+    np.testing.assert_allclose(solution.v, [0.8275043, 0.30504135], atol=1e-6)
     control, region, solution = da.control(solver, da.SYSTEM_13, 1.0)
     assert region == "XL"
     assert control == pytest.approx(da.SYSTEM_13.gain)
@@ -599,6 +610,55 @@ def test_cournot(backend) -> None:
         np.testing.assert_allclose(outputs[name], known, atol=1e-4)
     outputs = cournot.solve(solver, 3.0, 100.0)
     assert outputs["q1"].sum() == pytest.approx(3.0, abs=1e-4)
+
+
+@pytest.mark.parametrize("backend", ["python", "c"])
+def test_helicopter_path(backend) -> None:
+    """``helicopter_path.py``: the constraints hold, every flight is at full speed, and the time is
+    that of the energy used: each unit of flight needs ``DISCHARGE_RATE / CHARGE_RATE`` of charge,
+    but for the full battery at the start, when the helicopter lands with an empty one."""
+    k = 6
+    centers, radii = helicopter_path.make_map(100)
+    chains = helicopter_path.make_chains(centers, radii, k, 5)
+    assert len(chains) == 5
+    solver = helicopter_path.build_solver(k, backend, verbose_level=0)()
+    solved = 0
+    for chain in chains:
+        solver.set(centers=centers[chain], radii=radii[chain])
+        solver.set(**helicopter_path.start(centers[chain]))
+        if not solver.solve(mu0=0.1).success:
+            continue
+        solved += 1
+        outputs = solver.get_outputs()
+        q, t = np.asarray(outputs["q"]), np.asarray(outputs["t"])
+        assert np.all(np.linalg.norm(q - centers[chain], axis=1) <= radii[chain])
+        lengths = np.linalg.norm(np.diff(q, axis=0), axis=1)
+        np.testing.assert_array_less(lengths, helicopter_path.SPEED * t + 1e-6)
+        charged = helicopter_path.DISCHARGE_RATE * np.sum(t) - 1 + outputs["arrive"][-1]
+        expected = charged / helicopter_path.CHARGE_RATE + np.sum(t)
+        assert outputs["duration"] == pytest.approx(expected, abs=1e-4)
+    assert solved > 0
+
+
+@pytest.mark.parametrize("backend", ["python-scipy", "c", "c-blocks"])
+def test_helicopter_path_at_tight_tolerances(backend) -> None:
+    """``helicopter_path.py``, taken as if it were not known to be convex, with tolerances of 1e-8:
+    the rounding errors of the active inequalities are then larger than the multiple of the Hessian
+    allowed at the exit, and must not make the solver refuse the solutions."""
+    k, tight = 10, ("gradient_tolerance", "equalities_tolerance", "gap_tolerance")
+    centers, radii = helicopter_path.make_map()
+    solver = helicopter_path.build_solver(
+        k, backend, verbose_level=0, convexity="ignore", **dict.fromkeys(tight, 1e-8)
+    )()
+    solved = 0
+    chains = helicopter_path.make_chains(centers, radii, k, 60)
+    for chain in chains:
+        solver.set(centers=centers[chain], radii=radii[chain])
+        solver.set(**helicopter_path.start(centers[chain]))
+        result = solver.solve(mu0=0.1)
+        assert result.reason != tc.ExitReason.WRONG_INERTIA
+        solved += result.success
+    assert solved >= 0.9 * len(chains)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

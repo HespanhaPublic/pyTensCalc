@@ -150,8 +150,8 @@ Known issues
   keeps, with a warning, the entries whose solvers are loaded in a running Python process.
 * The builds of ``"python-sparse"`` and ``"c"`` work out which entries of every tensor
   can be nonzero, one entry at a time, and ``"c"`` also writes one instruction for each, so they get
-  slow for large problems (about 6 and 17 seconds
-  for the largest benchmark, a smoothing of 1000 measurements); ``"python-scipy"`` builds it in about 0.4 seconds.
+  slow for large problems (about 3 and 17 seconds
+  for the largest benchmark, a smoothing of 1000 measurements); ``"python-scipy"`` builds it in about 1.4 seconds.
 * The dense ``"python"`` backend ignores sparsity, so it is very slow on large sparse problems.
 
 Any help in fixing bugs is welcome, through the issues of the repository.

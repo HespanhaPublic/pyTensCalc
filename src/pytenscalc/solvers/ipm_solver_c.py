@@ -28,12 +28,15 @@ import time
 from typing import Any
 
 from ..codegen.backends.c.c_backend import _number
+from .filter_search_c import filter_functions
 from .ipm_solver import (
     ADD_EYE_DEFAULT,
     ADD_EYE_EQ_MAX,
     ADD_EYE_MIN,
     ADD_EYE_U_MAX,
     AFFINE_BISECTIONS,
+    AFFINE_ROUNDING,
+    DELTA_F_EXIT,
     DELTA_G_EXIT,
     DELTA_G_FLOOR,
     DELTA_G_GROWTH,
@@ -45,13 +48,13 @@ from .ipm_solver import (
     DELTA_U_MIN,
     DELTA_U_SHRINK,
     DELTA_U_START,
+    GAP_ROUNDING,
     INERTIA_TRIES,
     MAX_DIRECTION_ERROR,
     MAX_REFINED_ERROR,
     MINMAX_DELTA_FLOOR,
     MINMAX_INERTIA_TRIES,
     MINMAX_SEPARATE_TRIES,
-    MU_ERROR,
     REPEL_FRACTION,
     REPEL_FRACTION_MIN,
     REPEL_GROWTH,
@@ -62,10 +65,21 @@ from .ipm_solver import (
     ZERO_PIVOT_TRIES,
     _pivots_desired,
     add_eye_values,
+    mu_error_multiple,
     smallest_multiple,
 )
-from .options import OptimizeOptions
-from .result import VALUES, CResult, ExitReason, SolveResult, c_declarations, c_reason, make_result
+from .options import MinmaxOptions, OptimizeOptions, checks_signs_at_exit
+from .result import (
+    VALUES,
+    CResult,
+    ExitReason,
+    ExitTests,
+    SolveResult,
+    c_declarations,
+    c_reason,
+    exit_tests,
+    make_result,
+)
 
 
 def _add_eye_arguments(variant: str, options: OptimizeOptions) -> list[str]:
@@ -86,7 +100,69 @@ def solve_signature(prefix: str, variant: str, options: OptimizeOptions) -> str:
     )
 
 
-def _inertia_helpers(P: str, options: OptimizeOptions, desired: tuple[int, ...]) -> list[str]:
+def _exit_inertia_helper(
+    P: str, options: OptimizeOptions, desired: tuple[int, ...], inequalities: bool
+) -> list[str]:
+    """C functions that check the signs of the pivots at a solution
+    (:func:`options.checks_signs_at_exit`): translations of :func:`ipm_solver._has_inertia` and
+    :func:`ipm_solver._right_inertia_at_exit`.
+
+    Args:
+        P (str): prefix of the computation's C names.
+        options (OptimizeOptions): the options.
+        desired (tuple[int, ...]): the numbers of pivots, as for :func:`_inertia_helpers`.
+        inequalities (bool): whether the problem has any.
+
+    Returns:
+        list[str]: the lines.
+    """
+    n = _number
+    set_inequalities = f"set_scalar({P}__set_add_eye_ineq, s, "
+    attempts = 2 if inequalities else 1  # without and with a multiple of the inequalities
+    set_softer = (
+        f"    if (k % {len(DELTA_G_EXIT)} == 0) {set_inequalities}"
+        f"k ? {n(options.threshold(DELTA_F_EXIT))} : 0.0);"
+    )
+    multiples = {"u": options.regularization_tolerance}
+    block = []
+    if isinstance(options, MinmaxOptions):
+        multiples["d"] = options.regularization_tolerance_max
+        block = [
+            f"  if (!((int)positive == {desired[0]} && (int)negative == {desired[1]})) return 0;",
+            f"  {P}__get_hessian_d_inertia(s, &positive, &negative);",
+        ]
+    arguments = "".join(f", double *add_eye_{which}" for which in multiples)
+    return [
+        "/* whether the pivots have the signs of a local solution, with the multiples set now */",
+        f"static int has_inertia({P}_state *s)",
+        "{",
+        "  double positive, negative;",
+        f"  {P}__get_hessian_inertia(s, &positive, &negative);",
+        *block,
+        f"  return (int)positive == {desired[-2]} && (int)negative == {desired[-1]};",
+        "}",
+        "/* whether small multiples of the Hessians are enough, but for rounding, at a solution */",
+        f"static int right_inertia_at_exit({P}_state *s{arguments})",
+        "{",
+        f"  const double multiples[]={{{', '.join(n(options.threshold(m)) for m in DELTA_G_EXIT)}}};",
+        *(f"  set_scalar({P}__set_add_eye_{which}, s, {n(v)});" for which, v in multiples.items()),
+        f"  for (int k=0; k<{attempts * len(DELTA_G_EXIT)}; k++) {{",
+        *([set_softer] if inequalities else []),
+        f"    set_scalar({P}__set_add_eye_eq, s, multiples[k % {len(DELTA_G_EXIT)}]);",
+        "    if (has_inertia(s)) {",
+        *(f"      *add_eye_{which}={n(value)};" for which, value in multiples.items()),
+        "      return 1;",
+        "    }",
+        "  }",
+        *([f"  {set_inequalities}0.0);"] if inequalities else []),
+        "  return 0;",
+        "}",
+    ]
+
+
+def _inertia_helpers(
+    P: str, options: OptimizeOptions, desired: tuple[int, ...], tests_affine: bool
+) -> list[str]:
     """C functions of ``regularization="inertia_refinement"``: translations of
     :func:`ipm_solver._refined_direction` and :func:`ipm_solver._inertia_refinement`.
 
@@ -95,12 +171,22 @@ def _inertia_helpers(P: str, options: OptimizeOptions, desired: tuple[int, ...])
         options (OptimizeOptions): the options.
         desired (tuple[int, ...]): the numbers of positive and negative pivots of a minimum; for a
             min-max, those of the Newton matrix and then those of the maximizer's block.
+        tests_affine (bool): whether the affine direction tests the accuracy
+            (:func:`ipm_solver._tested_direction`).
 
     Returns:
         list[str]: the lines.
     """
     n = _number
     error = f"get_scalar({P}__get_relative_direction_error, s)"
+    largest = n(options.threshold(MAX_REFINED_ERROR))
+    # the translation of ipm_solver._tested_direction
+    tested = ["    const double error=refined_direction(s);"]
+    if tests_affine:
+        tested = [
+            f"    double error=get_scalar({P}__get_relative_affine_error, s);",
+            f"    if (!(error <= {largest})) error=refined_direction(s);",
+        ]
     floor = n(options.threshold(DELTA_G_FLOOR))
     minmax = len(desired) == 4
     # the smallest multiples of the Hessians: 0, but in a min-max (ipm_solver.MINMAX_DELTA_FLOOR)
@@ -133,14 +219,25 @@ def _inertia_helpers(P: str, options: OptimizeOptions, desired: tuple[int, ...])
             f"        set_scalar({P}__set_add_eye_{which}, s, delta_{which});",
         ]
 
-    maximizer: dict[str, list[str]] = {"start": [], "set": [], "test": [], "end": []}
+    # an optimization raises the equalities' multiple a few times, then the Hessian's
+    few_equalities = [
+        f"        if (++growths_g <= {DELTA_G_TRIES}) delta_g*={n(DELTA_G_GROWTH)};",
+        "        else {",
+        "        delta_g=smallest_g;",
+        f"        if (delta_u < {n(DELTA_U_MAX)}) {{",
+        *grow_hessian("u", "growths"),
+        "        }",
+        "        }",
+        f"        set_scalar({P}__set_add_eye_eq, s, delta_g);",
+    ]
+    maximizer: dict[str, list[str]] = {"start": [], "set": [], "test": [], "zero": [], "end": []}
     if minmax:
         maximizer = {
             "start": [
                 "  const double last_d=*add_eye_d;",
                 f"  const double smaller_d=last_d/{n(DELTA_U_SHRINK)};",
                 f"  double delta_d=smaller_d >= {kept} ? smaller_d : {none};",
-                "  int growths_d=0;",
+                "  int growths_d=0, zero_pivots=0;",
             ],
             "set": [f"  set_scalar({P}__set_add_eye_d, s, delta_d);"],
             "test": [
@@ -154,6 +251,17 @@ def _inertia_helpers(P: str, options: OptimizeOptions, desired: tuple[int, ...])
                 "        continue;",
                 "      }",
             ],
+            # a zero pivot, and NaN after it: says nothing about the curvature
+            "zero": [
+                (
+                    f"      if (!(positive+negative >= {desired[0] + desired[1]}) "
+                    f"&& zero_pivots < {DELTA_G_TRIES}) {{"
+                ),
+                "        zero_pivots++;",
+                *grow_equalities,
+                "        continue;",
+                "      }",
+            ],
             "end": ["  *add_eye_d=delta_d;"],
         }
     inertia = [
@@ -161,31 +269,13 @@ def _inertia_helpers(P: str, options: OptimizeOptions, desired: tuple[int, ...])
         "      double positive, negative;",
         *maximizer["test"],
         f"      {P}__get_hessian_inertia(s, &positive, &negative);",
+        *maximizer["zero"],
         f"      if ((int)positive < {desired[0]} && delta_u < {n(DELTA_U_MAX)}) {{",
         *grow_hessian("u", "growths"),
         f"      }} else if ((int)negative < {desired[1]} && delta_g < {n(ADD_EYE_EQ_MAX)}) {{",
-        *grow_equalities,
+        *(grow_equalities if minmax else few_equalities),
         "      } else break;",
         "    }",
-    ]
-    # translation of ipm_solver._right_inertia_at_exit
-    flat = [
-        "/* whether a small multiple of the Hessian is enough, but for rounding, at a solution */",
-        f"static int right_inertia_at_exit({P}_state *s, double *add_eye_u)",
-        "{",
-        f"  const double multiples[]={{{', '.join(n(options.threshold(m)) for m in DELTA_G_EXIT)}}};",
-        "  double positive, negative;",
-        f"  set_scalar({P}__set_add_eye_u, s, {n(options.regularization_tolerance)});",
-        f"  for (int k=0; k<{len(DELTA_G_EXIT)}; k++) {{",
-        f"    set_scalar({P}__set_add_eye_eq, s, multiples[k]);",
-        f"    {P}__get_hessian_inertia(s, &positive, &negative);",
-        f"    if ((int)positive == {desired[0]} && (int)negative == {desired[1]}) {{",
-        f"      *add_eye_u={n(options.regularization_tolerance)};",
-        "      return 1;",
-        "    }",
-        "  }",
-        "  return 0;",
-        "}",
     ]
     # translation of ipm_solver._repel_wrong_inertia; whether the Newton matrix has its number of
     # positive pivots is bit 0 of the result of right_inertia, the maximizer's block enough negative ones bit 1
@@ -237,7 +327,6 @@ def _inertia_helpers(P: str, options: OptimizeOptions, desired: tuple[int, ...])
         "  return error;",
         "}",
         *(repel if minmax and options.repel_wrong_inertia else []),
-        *([] if minmax or convex else flat),
         "/* the Hessian's multiple from the inertia, the equalities' from mu and the accuracy */",
         (
             f"static void inertia_refinement({P}_state *s, double mu, double *add_eye_u, "
@@ -249,17 +338,15 @@ def _inertia_helpers(P: str, options: OptimizeOptions, desired: tuple[int, ...])
         f"  double delta_u=smaller >= {kept} ? smaller : {none if positive_floor else '0.0'};",
         f"  double delta_g=tc_max({n(DELTA_G_MU['minmax' if minmax else 'optimize'])}*mu, {floor});",
         "  int growths=0;",
+        *([] if minmax or convex else ["  const double smallest_g=delta_g;", "  int growths_g=0;"]),
         *maximizer["start"],
         f"  set_scalar({P}__set_add_eye_u, s, delta_u);",
         *maximizer["set"],
         f"  set_scalar({P}__set_add_eye_eq, s, delta_g);",
         f"  for (int retry=0; retry<={tries}; retry++) {{",
         *([] if convex else inertia),
-        "    const double error=refined_direction(s);",
-        (
-            f"    if (error <= {n(options.threshold(MAX_REFINED_ERROR))} "
-            f"|| {last_try} || delta_g >= {n(ADD_EYE_EQ_MAX)}) break;"
-        ),
+        *tested,
+        (f"    if (error <= {largest} || {last_try} || delta_g >= {n(ADD_EYE_EQ_MAX)}) break;"),
         # a zero pivot, that the counts would have shown
         *(["    if (isnan(error)) {", *grow_hessian("u", "growths"), "    }"] if convex else []),
         *([f"    if (retry >= {DELTA_G_TRIES}) continue;"] if convex else []),
@@ -430,9 +517,10 @@ def generate_ipm_loop(
 
     def largest_error(tolerance: str) -> str:
         """The largest error at which mu decreases: the tolerance, or the multiple of mu."""
-        if not MU_ERROR[variant]:
+        multiple = mu_error_multiple(variant, options)
+        if not multiple:
             return tolerance
-        return f"tc_max({tolerance}, {n(MU_ERROR[variant])}*mu)"
+        return f"tc_max({tolerance}, {n(multiple)}*mu)"
 
     lines: list[str] = [
         f"#ifndef {V}",
@@ -546,15 +634,47 @@ def generate_ipm_loop(
             ]
         helper += ["}", ""]
         lines[index:index] = helper
+    checks_signs = checks_signs_at_exit(variant, options)
+    exit_multiples = "&add_eye_u, &add_eye_d" if minmax else "&add_eye_u"
+    index = lines.index(f"TC_EXPORT {solve_signature(prefix, variant, options)}")
+    desired = (positive_desired, negative_desired)
+    if minmax:
+        assert inertia_desired is not None
+        desired = _pivots_desired(inertia_desired)
     if inertia_refinement:
+        lines[index:index] = _inertia_helpers(P, options, desired, affine_fallback and not minmax)
+    filters = options.line_search == "filter"
+    restores = filters and nG > 0
+    if checks_signs:
+        lines[index:index] = _exit_inertia_helper(P, options, desired, nF > 0)
+    if nF > 0:
         index = lines.index(f"TC_EXPORT {solve_signature(prefix, variant, options)}")
-        desired = (positive_desired, negative_desired)
-        if minmax:
-            assert inertia_desired is not None
-            desired = _pivots_desired(inertia_desired)
-        lines[index:index] = _inertia_helpers(P, options, desired)
+        lines[index:index] = [
+            "/* the duality gap that rounding can leave when the cost is large */",
+            f"static double rounded_gap({P}_state *s)",
+            "{",
+            "  double first, second=0.0;",
+            (
+                f"  {P}__get_costs(s, &first, &second);"
+                if equilibrium
+                else f"  {P}__get_cost(s, &first);"
+            ),
+            (
+                f"  return isfinite(first+second) ? {n(GAP_ROUNDING)}*"
+                "tc_max(fabs(first), fabs(second)) : 0.0;"
+            ),
+            "}",
+        ]
+    if filters:
+        index = lines.index(f"TC_EXPORT {solve_signature(prefix, variant, options)}")
+        lines[index:index] = filter_functions(P, options, sizes)
     body: list[str] = []
     w = body.append
+    if filters:
+        w("filter_state filter;")
+        w(f"filter_start(&filter, {int(restores)});")
+        if restores:
+            w(call("_restoration_end"))
 
     if set_add_eye:
         w("add_eye_u=add_eye_u0;")
@@ -564,6 +684,8 @@ def generate_ipm_loop(
             w(set_("_set_add_eye_d", "add_eye_d"))
         w(set_("_set_add_eye_u", "add_eye_u"))
         w(set_("_set_add_eye_eq", "add_eye_eq"))
+        if checks_signs and nF > 0:
+            w(set_("_set_add_eye_ineq", "0.0"))
         if inertia_refinement:
             # the rule starts from 0; the matrix keeps the values given until the first step
             w("add_eye_u=0.0;")
@@ -598,7 +720,9 @@ def generate_ipm_loop(
     w(f"if (!{refused}) {{")
     if nF > 0:
         w(call("_init_dual_inequalities"))
-    if nG > 0:
+    if restores:
+        w("start_dual_equalities(s);")
+    elif nG > 0:
         w(
             call(
                 "_init_dual_equalities"
@@ -622,7 +746,7 @@ def generate_ipm_loop(
     if options.scale_cost:
         w("} else if (zero_cost) {")
         w('PRINT2("  -> the cost is 0 at the start: scale_cost cannot scale it\\n");')
-        w(stop(ExitReason.ZERO_COST))
+        w(stop(ExitReason.CANNOT_SCALE_COST))
         w("iteration=1;")
     w("} else for (;;) {")
     w("iteration++;")
@@ -669,22 +793,26 @@ def generate_ipm_loop(
     else:
         w('PRINT3(" -ineq-  -dual-   -gap- ");')
     conditions = [f"norminf_grad <= {desired_gradient}"]
-    if nF > 0:
-        conditions.append("gap <= desired_gap")
     if nG > 0:
         conditions.append(f"norminf_eq <= {n(options.equalities_tolerance)}")
+    if nF > 0:
+        conditions.append("(gap <= desired_gap || gap <= rounded_gap(s))")
     if adjust_add_eye:
         small = f"add_eye_u <= {n(options.regularization_tolerance)}"
-        if inertia_refinement and not (minmax or options.skips_inertia):
-            small = f"({small} || right_inertia_at_exit(s, &add_eye_u))"
-        conditions.append(small)
         if minmax:
-            conditions.append(f"add_eye_d <= {n(tolerance_d)}")
+            small = f"({small} && add_eye_d <= {n(tolerance_d)})"
+        if checks_signs:
+            small = f"({small} || right_inertia_at_exit(s, {exit_multiples}))"
+        conditions.append(small)
     w(f"if ({' && '.join(conditions)}) {{")
     w('PRINT2("  -> clean exit\\n");')
     w(stop(ExitReason.SUCCESS))
     w("break;")
     w("}")
+    if filters and nF > 0:
+        w("mu=next_mu(s, &filter, mu, mu_min);")
+    if restores:
+        w(call("_reset_equality_shift"))
     w('PRINT3("%6.1f", log10(mu));' if nF > 0 else 'PRINT3(" -mu- ");')
 
     w("/* adjust the multiples of the identity added to the Hessian */")
@@ -822,7 +950,32 @@ def generate_ipm_loop(
     affine = nF > 0 and options.affine_step
     if stored_direction and not affine and not adjust_add_eye:  # else computed above
         w("compute_direction(s);")
-    if nF == 0:
+    if filters:
+        w("alpha_primal=search(s, &filter, mu, max_iter-iteration, &alpha_dual_ineq);")
+        if restores:
+            w("if (filter.outcome != RESTORATION_NONE) {")
+            w("iteration+=filter.restoration_steps;")
+            w('PRINT3("  -> restoration: %d steps\\n", filter.restoration_steps);')
+            w("if (filter.outcome == RESTORATION_INFEASIBLE) {")
+            w(stop(ExitReason.LOCALLY_INFEASIBLE))
+            w("break;")
+            w("}")
+            w("continue;")
+            w("}")
+        w("if (isnan(alpha_primal)) {")
+        w(stop(ExitReason.NAN))
+        w("break;")
+        w("}")
+        if nG > 0:
+            w("alpha_dual_eq=alpha_primal;")
+            w(set_("_set_alpha_dual_equalities", "alpha_dual_eq"))
+        if nF > 0:
+            w(set_("_set_alpha_dual_inequalities", "alpha_dual_ineq"))
+        w(call("_update_primal_dual"))
+        if nF > 0:
+            w(call("_safeguard_duals"))
+        w('PRINT3("%8.1e%8.1e%8.1e", alpha_primal, alpha_dual_ineq, alpha_dual_eq);')
+    elif nF == 0:
         w(set_("_set_alpha_primal", alpha_max))
         if nG > 0:
             w(set_("_set_alpha_dual_equalities", alpha_max))
@@ -838,8 +991,11 @@ def generate_ipm_loop(
             w(f"if (alpha_largest >= {alpha_min}) {{")
             w("alpha_primal=alpha_largest;")
             w(set_alpha)
+            w(
+                f"ineq1={_number(options.threshold(AFFINE_ROUNDING))}*ineq;   /* the step ends on the boundary */"
+            )
             w(f"ineq={min_affine}")
-            w("if (!(ineq >= 0)) {")  # NaN: outside, as a negative value
+            w("if (!(ineq >= -ineq1)) {")  # NaN: outside, as a negative value
             w(f"alpha_primal={alpha_min};")
             w(set_alpha)
             w(f"ineq={min_affine}")
@@ -894,15 +1050,17 @@ def generate_ipm_loop(
             if affine_fallback:
                 w(f"sigma_set={sigma_test};")
                 sigma_test = "sigma_set"
-            w(f"if ({sigma_test}) {{")
             w(f"first=tc_min(tc_max({get('_get_rho')}, 0.0), 1.0);")
             w("first=" + "*".join(["first"] * options.affine_exponent) + ";")
+            w(f"if ({sigma_test}) {{")
             w('PRINT3("%8.1e", first);')
             w(f"mu=tc_max(first*gap/{nF}.0, mu_min);")
-            w(set_("_set_mu", "mu"))
             w("} else {")
+            w("/* more centering, never less */")
             w('PRINT3(" -sigm- ");')
+            w(f"mu=tc_max(mu, first*gap/{nF}.0);")
             w("}")
+            w(set_("_set_mu", "mu"))
             if stored_direction:
                 w("compute_direction(s);")
             elif inertia_refinement:
@@ -985,7 +1143,11 @@ def generate_ipm_loop(
         if not affine or affine_fallback:
             # with the affine step, mu was set from sigma before the line search
             if affine_fallback:
-                w("if (!sigma_set) {")
+                # after no step, the next iteration would find the same direction and mu again
+                w(
+                    f"if (!sigma_set || (alpha_primal < {alpha_min} "
+                    f"&& alpha_dual_ineq < {alpha_min})) {{"
+                )
             small_grad = largest_gradient(1e-4 if variant == "optimize" else 1e-3)
             w("/* update of the barrier parameter (skipAffine) */")
             w(f"small_grad=norminf_grad <= {largest_error(small_grad)};")
@@ -1030,10 +1192,13 @@ def generate_ipm_loop(
         w("/* a stationary point is a local solution only with its inertia (not in TensCalc) */")
         w(f"if (reason == {c_reason(P, ExitReason.SUCCESS)}) {{")
         w(f"double wrong={get('_get_wrong_inertia')};")
-        if inertia_refinement and not (minmax or options.skips_inertia):
-            w("/* the rounding error of a flat direction */")
-            w("double unused;")
-            w("if (wrong > 0 && right_inertia_at_exit(s, &unused)) wrong=0;")
+        if checks_signs:
+            w(
+                "/* the signs of the pivots do not depend on the scales of the problem: first with */"
+            )
+            w("/* the last multiples, already factored, which the outputs read */")
+            w("if (wrong >= 0)")
+            w(f"  wrong=has_inertia(s) || right_inertia_at_exit(s, {exit_multiples}) ? 0 : 1;")
         w("if (wrong > 0) {")
         w('PRINT2("  -> wrong inertia: a stationary point, not a local solution\\n");')
         w(f'PRINT2("     ({WRONG_INERTIA_HINT})\\n");')
@@ -1041,13 +1206,18 @@ def generate_ipm_loop(
         w(f'}} else if (!(wrong == 0)) PRINT2("  -> {UNCHECKED_INERTIA}\\n");')
         w("}")
     w("/* the loop stops at the start of an iteration, or inside it before the step */")
-    w(f"if (reason == {c_reason(P, ExitReason.MAX_ITERATIONS)}) {{")
+    late = f"reason == {c_reason(P, ExitReason.MAX_ITERATIONS)}"
+    if restores:
+        late += f" || reason == {c_reason(P, ExitReason.LOCALLY_INFEASIBLE)}"
+    w(f"if ({late}) {{")
     w(f"norminf_grad={get('_get_norminf_gradient')};")
     if nG > 0:
         w(f"norminf_eq={get('_get_norminf_equalities')};")
     if nF > 0:
         w(call("_get_gap_min_inequality_min_dual", "&gap", "&ineq", "&dual"))
     w("}")
+    if nF > 0:
+        w("if (gap > desired_gap) desired_gap=tc_max(desired_gap, rounded_gap(s));")
     values = {
         "gradient": "norminf_grad",
         "gradient_tolerance": desired_gradient,
@@ -1064,8 +1234,8 @@ def generate_ipm_loop(
     for name in VALUES:
         w(f"result->{name}={values[name]};")
     w(f"#if {V} >= 2")
-    # the restoration phase (LOCALLY_INFEASIBLE) is only in the Python loop
-    returned = [reason for reason in ExitReason if reason is not ExitReason.LOCALLY_INFEASIBLE]
+    # only the restoration phase finds LOCALLY_INFEASIBLE, the last of the reasons
+    returned = [r for r in ExitReason if restores or r is not ExitReason.LOCALLY_INFEASIBLE]
     names = ", ".join(f'"{reason.name}"' for reason in returned)
     w(f"static const char *const reasons[]={{{names}}};")
     if equilibrium:
@@ -1121,6 +1291,15 @@ def make_c_solve(library: ctypes.CDLL, prefix: str, variant: str, options: Optim
     c_function = library[f"{prefix}_solve"]
     c_function.restype = ctypes.c_int
     add_eye_count = len(_add_eye_arguments(variant, options))
+    # with the types declared, ctypes converts plain numbers itself, faster
+    c_function.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_double,
+        ctypes.c_int,
+        *[ctypes.c_double] * add_eye_count,
+        ctypes.POINTER(CResult),
+    ]
+    tests: ExitTests | None = None  # from the sizes, at the first solve
 
     def solve_c(
         self: Any,
@@ -1128,24 +1307,15 @@ def make_c_solve(library: ctypes.CDLL, prefix: str, variant: str, options: Optim
         max_iter: int = 200,
         initial_regularization: float | tuple[float, ...] = ADD_EYE_DEFAULT,
     ) -> SolveResult:
-        values = add_eye_values(initial_regularization)
-        if variant != "minmax":
-            values = values[:2]
-        add_eye = [ctypes.c_double(v) for v in values[:add_eye_count]]
+        add_eye = add_eye_values(initial_regularization)[:add_eye_count]
         result = CResult()
         start = time.perf_counter()
-        c_function(
-            self._pointer,
-            ctypes.c_double(mu0),
-            ctypes.c_int(max_iter),
-            *add_eye,
-            ctypes.byref(result),
-        )
+        c_function(self._pointer, mu0, max_iter, *add_eye, ctypes.byref(result))
         elapsed = time.perf_counter() - start
-        values_at_exit = {name: getattr(result, name) for name in VALUES}
-        return make_result(
-            result.reason, result.iterations, elapsed, values_at_exit, options, self.sizes, variant
-        )
+        nonlocal tests
+        if tests is None:
+            tests = exit_tests(options, self.sizes, variant)
+        return make_result(result.reason, result.iterations, elapsed, result, tests, self.convexity)
 
     return solve_c
 

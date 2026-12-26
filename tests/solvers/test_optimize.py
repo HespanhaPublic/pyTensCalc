@@ -300,6 +300,7 @@ def test_solver_outputs_and_result(tmp_path):
     hess = tc.variable("Hess_", n + 2 * n, n + 2 * n)
     solver = _solver(
         "python", tmp_path, "outputs", objective=J, variables=[x],
+        options=tc.OptimizeOptions(verbose_level=0, affine_step=False),
         constraints=[x >= 0, x <= 0.05], parameters=[A, b],
         outputs={"Hess": hess, "u": tc.variable("u_", n), "F": tc.variable("F_", 2 * n)},
     )  # fmt: skip
@@ -542,8 +543,8 @@ def test_scaled_cost_that_is_zero_at_the_start(backend, tmp_path) -> None:
     )  # fmt: skip
     solver.set(x=np.zeros(n))
     result = solver.solve()
-    assert result.reason == tc.ExitReason.ZERO_COST and result.iterations == 0
-    assert "the cost is 0 at the start" in result.message
+    assert result.reason == tc.ExitReason.CANNOT_SCALE_COST and result.iterations == 0
+    assert "scale_cost cannot scale the cost" in result.message
     solver.set(x=np.r_[0.5, -0.5, np.zeros(n - 2)])  # another start works
     assert solver.solve().success
 
@@ -626,3 +627,33 @@ def test_barrier_parameter_of_a_problem_that_starts_infeasible(affine_step, tmp_
         np.testing.assert_allclose(solver.get_outputs()["z"], [2, 0], atol=1e-3)
         steps[backend] = result.iterations
     assert max(steps.values()) - min(steps.values()) <= 1, steps  # but for rounding
+
+
+def test_a_zero_step_after_a_long_affine_step_does_not_repeat() -> None:
+    """When the combined step is zero after a long affine step, the solver raises ``mu`` and resets
+    the duals: with neither, the next iteration would find the same direction and the same step."""
+    x = tc.variable("x", 2)
+    solver_class = tc.optimize(
+        tc.sum(x), [x], [x >= 0.1], options=tc.OptimizeOptions(verbose_level=0)
+    )
+    assert solver_class.options.affine_step
+
+    class Blocked(solver_class):
+        """Its first two combined steps are zero."""
+
+        blocked = 0
+        resets = 0
+
+        def _get_max_alphas(self):
+            self.blocked += 1
+            return (0.0, 0.0) if self.blocked <= 2 else super()._get_max_alphas()
+
+        def _init_dual_inequalities(self):
+            self.resets += 1
+            super()._init_dual_inequalities()
+
+    solver = Blocked()
+    solver.set(x=np.array([1.0, 2.0]))
+    result = solver.solve()
+    assert result.success
+    assert solver.resets >= 3  # at the start, and after each zero step

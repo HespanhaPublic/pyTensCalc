@@ -77,7 +77,7 @@ With ``--plot``, it also saves the figure below, and ``--show`` displays it.
 **Results.** The script prints the exit reason, the :term:`Newton steps <Newton step>` and the cost
 of each solve. It checks the unconstrained solution against ``numpy.linalg.lstsq``, the cost with
 the slack variable against the least-squares cost, and the solution with bounds against SciPy's
-``lsq_linear``. The problem with bounds takes 16 Newton steps (see `Timings`_).
+``lsq_linear``. The problem with bounds takes 11 Newton steps (see `Timings`_).
 
 .. figure:: figures/sls_solutions.png
    :width: 80%
@@ -267,6 +267,8 @@ and ``acceleration1abs``, and ``dt1`` holds the values :math:`1/(t_{i+1} - t_i)`
        options=tc.OptimizeOptions(
            scale_cost=1,
            gap_tolerance=1e-3,
+           affine_step=False,
+           regularization="inertia_refinement",
            verbose_level=2,
        ),
        backend="c",
@@ -274,11 +276,12 @@ and ``acceleration1abs``, and ``dt1`` holds the values :math:`1/(t_{i+1} - t_i)`
        folder=folder,
    )
 
-**Options.** The original example sets both options that differ from the defaults, without giving a
+**Options.** The original example sets two options that differ from the defaults, without giving a
 reason: ``scale_cost=1`` multiplies the cost by a constant so that it starts at 1, and
-``gap_tolerance=1e-3`` accepts a less accurate solution than the default ``1e-5``. The script also
-writes out two defaults: no :term:`affine step` (an extra computation in each iteration, which often saves
-iterations), since it does not seem to speed up this solver, and
+``gap_tolerance=1e-3`` accepts a less accurate solution than the default ``1e-5``. It also
+turns off the :term:`affine step` (``affine_step=False``), an extra computation in each iteration that
+often saves iterations and is on by default in a convex problem, since it does not seem to speed up
+this solver. The script also writes out a default,
 ``regularization="inertia_refinement"``, which a convex problem may not need but is more robust.
 
 **Run it.** The script is ``examples/l1l2estimationCS.py``:
@@ -290,7 +293,7 @@ iterations), since it does not seem to speed up this solver, and
 With ``--plot``, it saves the figure below, and ``--show`` displays it.
 
 **Results.** The first problem takes 1 :term:`Newton step`, since it is a least-squares problem
-without constraints, and the second takes 22 (see `Timings`_). The script prints the Newton steps
+without constraints, and the second takes 19 (see `Timings`_). The script prints the Newton steps
 and the solve times of each problem, the optimal costs and the sizes of the noises and errors. It
 checks the L2 estimate against the solution of its normal equations (the linear equations that say that the
 gradient of the cost is zero). For the L1-L2 estimate, it
@@ -451,67 +454,67 @@ measured in December 2026 on a MacBook Pro with an Intel Core i7-8850H.
      - TensCalc C
      - TensCalc MATLAB
    * - :ref:`example-sls`: 400 by 32, with bounds
-     - 16
-     - 0.62
-     - 0.039
-     - 0.64
-     - 17.8
+     - 11
+     - 0.48
+     - 0.043
+     - 0.47
+     - 19.4
      - 0.62
      - 13.3
    * - :ref:`example-smoothing`: L2, 200 measurements
      - 1
-     - 0.040
-     - 0.040
-     - 0.040
-     - 1.05
+     - 0.023
+     - 0.023
+     - 0.025
+     - 1.11
      - 0.05
      - 0.63
    * - :ref:`example-smoothing`: L1-L2, 200 measurements
-     - 22
-     - 1.24
-     - 0.056
-     - 1.36
-     - 65.9
+     - 12
+     - 1.07
+     - 0.089
+     - 1.14
+     - 69.4
      - 2.33
      - 101
    * - :ref:`example-smoothing`: L1-L2, 1000 measurements
-     - 24
-     - 5.1
-     - 0.21
+     - 14
+     - 4.3
+     - 0.31
      - 4.9
-     - 194
+     - 158
      - 16.2
      - 421
    * - :ref:`example-mls`: 100 by 30, 20 right-hand sides
      - 1
-     - 0.21
-     - 0.21
+     - 0.20
+     - 0.20
      - 0.30
-     - 2.15
+     - 2.11
      - —
      - —
    * - :ref:`example-mls`: the same, with bounds
-     - 21
-     - 3.73
-     - 0.18
-     - 3.83
-     - 70.8
+     - 11
+     - 2.56
+     - 0.23
+     - 2.62
+     - 43.7
      - —
      - —
    * - :ref:`example-square-root-lasso`: 1000 by 15
-     - 28
-     - 0.89
-     - 0.032
-     - 0.90
-     - 75.5
+     - 10
+     - 0.44
+     - 0.044
+     - 0.45
+     - 40.0
      - —
      - —
    * - :ref:`example-convex-hull`: 100 points in 9 dimensions
      - 17
-     - 2.37
+     - 2.36
      - 0.14
-     - 2.03
-     - 27.4
+     - 1.89
+     - 28.9
      - —
      - —
 
@@ -519,7 +522,8 @@ The other rows were timed with the options of the scripts, and not on TensCalc. 
 :ref:`example-sls` and :ref:`example-smoothing` are the benchmarks ``sls_box_400_32``,
 ``l2_200``, ``l1l2_200`` and ``l1l2_1000`` of the repository's ``benchmarks/README.md``: medians of
 repeated solves, with both C solvers compiled with ``-O1`` and with TensCalc's rule for the
-regularization (``regularization="curvature"``), to compare the same method. The large dense
+regularization (``regularization="curvature"``), to compare the same method; the L1-L2 ones also with
+the affine step, which the script turns off. The large dense
 problem of :ref:`example-slseq`, 10000 by 800, was timed per Newton step only: 121 to 127 ms on
 ``"python-sparse"`` and 150 to 185 ms on ``"python-scipy"``, against about 100 ms for TensCalc's MATLAB
 code (:doc:`/changes`).

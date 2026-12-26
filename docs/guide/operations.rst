@@ -185,6 +185,11 @@ side of an operator; they become constants.
      - Sum of the squares of the entries of a tensor, the square of the Euclidean (or Frobenius)
        norm; with a square matrix ``W`` and a vector ``x``, the quadratic form ``x @ W @ x``. It
        has the value of ``tc.norm(x)**2`` but simpler derivatives, and no square root.
+   * - ``tc.quad_over_lin(x, t, axis)``
+     - Sum of the squares of the entries of ``x`` (along some dimensions, with the same ``axis``
+       argument as ``tc.sum``), divided by ``t``. In an optimization with the constraint ``t >= 0``,
+       it is recognized as convex, and ``tc.quad_over_lin(x, t) <= t`` is a smooth way to write
+       ``tc.norm(x) <= t`` (see :ref:`optimization-smoothness`).
    * - ``tc.norm1(x)``
      - Sum of the absolute values of the entries; not smooth where an entry is 0 (see
        :ref:`optimization-smoothness`).

@@ -11,17 +11,23 @@ from test_orderings import _chains
 
 from pytenscalc.codegen.core.blocks import blocks_from_indices
 from pytenscalc.codegen.core.stage_ldl import (
+    COSTLIER,
+    LONG,
     OPTIONS,
     PIVOT_LATENCY,
     TERM_LATENCY,
+    Line,
     NoStages,
     Rows,
     StageFactor,
     critical_path,
+    factor_operations,
     factor_pivots,
     find_stages,
     fold_of,
     ldl_program,
+    minimum_degree_operations,
+    narrow_stages,
     run_program,
     solve_program,
     stage_factor,
@@ -209,11 +215,116 @@ def test_fold_permutes_the_pattern() -> None:
     assert _entries(folded) == {(permutation[r], permutation[c]) for r, c in _entries(blocks)}
 
 
+def test_fold_of_a_line_across_many_chains() -> None:
+    """A right-hand side along all the rows of stages with interleaved chains has a piece per row:
+    too many to choose stages by, but once they are chosen the code can still be written."""
+    stages, chains = 300, 2
+    n = stages * chains
+    blocks = [AffineBlock((0, 0), ((chains, chains),), (stages,))]
+    blocks.append(AffineBlock((1, 1), ((chains, chains),), (stages,)))
+    for r, c, count in ((0, 1, stages), (0, chains, stages - 1), (1, chains + 1, stages - 1)):
+        blocks.append(AffineBlock((r, c), ((chains, chains),), (count,)))
+        blocks.append(AffineBlock((c, r), ((chains, chains),), (count,)))
+    fold = fold_of(find_stages(Rows(n, blocks)))
+    assert fold is not None
+    line = Line(0, 0, 1, 1, n)
+    with pytest.raises(NoStages):
+        fold.lines(line)
+    rows = {
+        k + i: folded.r0 + i * folded.dr
+        for k, folded in fold.lines(line, limit=None)
+        for i in range(folded.count)
+    }
+    assert rows == {row: fold.row(row) for row in range(n)}
+
+
+def _joined_chains_blocks(t: int, joined: bool) -> list[AffineBlock]:
+    """Two chains ``a`` and ``b`` (``a_k`` coupled with ``b_k`` and ``a_k+1``, ``b_k`` with
+    ``b_k+1``) and the multipliers of their bounds, ``m`` of ``a`` then of ``b``, stored one after
+    the other: coupled with them by one line of ``2 t`` entries (``joined``) or by two."""
+    couplings = [((0, t), t), ((0, 1), t - 1), ((t, t + 1), t - 1)]
+    couplings += [((0, 2 * t), 2 * t)] if joined else [((0, 2 * t), t), ((t, 3 * t), t)]
+    blocks = [AffineBlock((0, 0), ((1, 1),), (4 * t,))]
+    for (r, c), count in couplings:
+        blocks.append(AffineBlock((r, c), ((1, 1),), (count,)))
+        blocks.append(AffineBlock((c, r), ((1, 1),), (count,)))
+    return blocks
+
+
+@pytest.mark.parametrize("t", [30, 90])
+def test_chains_stored_one_after_the_other_are_separated(t: int) -> None:
+    """The multipliers of the bounds of two trajectories, coupled with them by one line, are two
+    chains: read as one, stage k would be coupled with stage k + t, with a much costlier factor
+    (as in the rocket problem of COPS, 13 to 40 times the operations)."""
+    n, blocks = 4 * t, _joined_chains_blocks(t, joined=True)
+    assert _entries(blocks) == _entries(_joined_chains_blocks(t, joined=False))
+    assert find_stages(Rows(n, blocks)).width >= t - 1
+    assert narrow_stages(n, blocks).width == 1
+    factor = stage_factor(n, blocks, ldl=True)
+    separate = stage_factor(n, _joined_chains_blocks(t, joined=False), ldl=True)
+    assert factor_operations(factor) == factor_operations(separate)
+    pivots = factor_pivots(factor)
+    assert sorted(p for p, _ in pivots) == list(range(n))
+    rows: list[dict[int, int]] = [{} for _ in range(n)]
+    for r, c in _entries(blocks):
+        rows[r][c] = 0
+    assert [column for _, column in pivots] == _eliminate(rows, [p for p, _ in pivots])
+
+
 def test_dense_matrix_has_no_stages() -> None:
     n = 20
     indices = np.arange(n * n, dtype=np.int64)
     with pytest.raises(NoStages):
         stage_factor(n, blocks_from_indices(indices, (n, n)))
+
+
+def test_stages_coupled_with_all_the_others_are_refused() -> None:
+    """A dense block along ``n`` stages, each coupled with all the others: no stage repeats, so
+    that their elimination would only cost time and memory."""
+    n = 40
+    blocks = [AffineBlock((0, 0), ((1, 1),), (2 * n,))]
+    blocks.append(AffineBlock((0, n), ((1, 1),), (n,)))
+    blocks.append(AffineBlock((n, 0), ((1, 1),), (n,)))
+    for d in range(1, n):  # each stage with the one d later
+        blocks.append(AffineBlock((0, d), ((1, 1),), (n - d,)))
+        blocks.append(AffineBlock((d, 0), ((1, 1),), (n - d,)))
+    stages = find_stages(Rows(2 * n, blocks))
+    assert stages.width == stages.count - 1
+    with pytest.raises(NoStages, match="coupled with nearly all"):
+        stage_factor(2 * n, blocks, ldl=True)
+    stage_factor(2 * n, blocks)  # an LU keeps them: its other pivot order can be less accurate
+
+
+def test_stages_costlier_than_minimum_degree_are_refused() -> None:
+    """Two chains coupled at random, by single entries, have stages coupled across many of them,
+    whose elimination costs many times that of minimum degree, which an LDL uses instead."""
+    t = 100
+    rng = np.random.default_rng(1)
+    blocks = [AffineBlock((0, 0), ((1, 1),), (2 * t,))]
+    pairs = [((0, t), t), ((0, 1), t - 1)]
+    pairs += [((int(i), t + int(j)), 1) for i, j in rng.integers(0, t, size=(25, 2)) if i != j]
+    for (r, c), count in pairs:
+        steps, counts = (((1, 1),), (count,)) if count > 1 else ((), ())
+        blocks.append(AffineBlock((r, c), steps, counts))
+        blocks.append(AffineBlock((c, r), steps, counts))
+    stages = narrow_stages(2 * t, blocks)
+    assert stages.width >= LONG
+    least = minimum_degree_operations(2 * t, blocks)
+    assert factor_operations(stage_factor(2 * t, blocks)) > COSTLIER * least
+    with pytest.raises(NoStages, match="more operations"):
+        stage_factor(2 * t, blocks, ldl=True)
+
+
+def test_minimum_degree_operations() -> None:
+    """The operations counted are those of the elimination on entries."""
+    from pytenscalc.codegen.core.factorizations import _symmetric_ordering
+
+    n = 60
+    # one value for each entry and its symmetric one, so that no pivot vanishes
+    rows = [{j: min(i, j) * n + max(i, j) for j in row} for i, row in enumerate(_chains(20))]
+    columns = _eliminate(rows, _symmetric_ordering(rows).tolist())
+    expected = sum(len(c) * (len(c) + 3) // 2 for c in columns)
+    assert minimum_degree_operations(n, _chain_blocks(20)) == expected
 
 
 def _arx_kkt_blocks(T: int) -> tuple[int, list[AffineBlock]]:

@@ -258,7 +258,10 @@ def test_report_of_rounds() -> None:
     assert limited["stopped"] == "max_nodes" and limited["rounds"] == 1
 
 
-@pytest.mark.parametrize("objective, products", [("operations", 2), ("memory", 1), ("code", 1)])
+@pytest.mark.parametrize(
+    "objective, products",
+    [("estimated_operations", 2), ("estimated_memory", 1), ("estimated_code_size", 1)],
+)
 def test_objectives_choose_different_forms(objective: str, products: int) -> None:
     """``A @ B @ v`` (10 by 10 matrices): by operations, two products ``A @ (B @ v)`` (200
     multiplications against 2000 for one product of three factors); by memory or code, the one

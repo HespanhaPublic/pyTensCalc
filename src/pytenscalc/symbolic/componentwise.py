@@ -237,13 +237,13 @@ _BUILTINS: list[tuple[str, Callable[..., np.ndarray], str, Callable[..., Express
 def _jnp() -> Any:
     """``jax.numpy``, imported when a JAX version of a built-in is first called (so that this
     module does not need JAX)."""
-    import jax.numpy as jnp
+    import jax.numpy as jnp  # pyright: ignore[reportMissingImports]
 
     return jnp
 
 
 def _gammaln(x: Any) -> Any:
-    import jax.scipy.special
+    import jax.scipy.special  # pyright: ignore[reportMissingImports]
 
     return jax.scipy.special.gammaln(x)
 

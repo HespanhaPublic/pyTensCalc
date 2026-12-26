@@ -41,7 +41,7 @@ from ..symbolic.constructors import ones, variable, zeros
 from ..symbolic.node import Expression
 from ..symbolic.shaping import concatenate
 from ..symbolic.substitute import substitute
-from .ipm_build import DUAL_SAFEGUARD, RestorationTerms, _pieces, _stack, _variables_of
+from .ipm_build import DAMPING, DUAL_SAFEGUARD, RestorationTerms, _pieces, _stack, _variables_of
 from .options import OptimizeOptions
 
 RHO = 1000.0  # the weight of the violation
@@ -83,6 +83,12 @@ class RestorationSolver:
         self._obj = obj
         n, n_equalities, n_inequalities = obj.sizes
         self.inertia_desired = (n, n_equalities + n_inequalities)
+
+    def _set_add_eye_ineq(self, value: float) -> None:
+        """Set the multiple of the inequalities of the shared Newton matrix, which has none when the
+        optimization has no inequalities: those of the slacks are eliminated."""
+        if self._obj.sizes[2] > 0:
+            self._obj._set_add_eye_ineq(value)
 
     def __getattr__(self, name: str) -> Any:
         method = getattr(self._obj, f"{PREFIX}{name}", None)
@@ -228,11 +234,12 @@ def declare_restoration(code: Computation, terms: RestorationTerms) -> None:
     # what the filter compares (pytenscalc.solvers.filter_search)
     move = u - terms.reference
     cost = RHO * tensor_sum(slacks) + 0.5 * tensor_sum(terms.proximal * move**2)
-    barrier = cost - mu * tensor_sum(log(inequalities))
+    barrier = cost - mu * (tensor_sum(log(inequalities)) - DAMPING * tensor_sum(F))
     slope = (
         RHO * tensor_sum(dslacks)
         + tensor_sum(terms.proximal * move * du)
         - mu * tensor_sum(_stack([terms.F_u @ du, dslacks]) / inequalities)
+        + DAMPING * mu * tensor_sum(terms.F_u @ du)
     )
     violation_1 = tensor_sum(tc_abs(violation))
     code.declare_get(cost, f"{PREFIX}_get_cost")

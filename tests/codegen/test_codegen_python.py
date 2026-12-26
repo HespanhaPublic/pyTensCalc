@@ -295,6 +295,7 @@ SPARSE_EXPRESSIONS = {
     "exp": tc.exp(D),
     "divide": D / (S * S + 1),
     "sum_squares": tc.sum_squares(P * A),
+    "quad_over_lin": tc.quad_over_lin(P @ D, 1 + y * y, axis=1),
     "quadratic form": tc.tprod(x, (-1,), D @ S, (-1, -2), x, (-2,)),
     "diagonal": tc.diag(D @ S),
     "row sums": tc.tprod(P, (1, -1)),

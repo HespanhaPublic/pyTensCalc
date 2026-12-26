@@ -22,8 +22,8 @@ from typing import Any
 import numpy as np
 
 from .filter_search import FilterLineSearch, Restoration, start_dual_equalities
-from .options import OptimizeOptions
-from .result import ExitReason, SolveResult, make_result
+from .options import MinmaxOptions, OptimizeOptions, checks_signs_at_exit
+from .result import ExitReason, SolveResult, exit_tests, make_result
 
 # hard-coded constants of ipmPD_CSsolver.m
 ADD_EYE_U_MAX = 1e2
@@ -57,12 +57,18 @@ MINMAX_DELTA_FLOOR = 1e-10
 DELTA_G_MU = {"optimize": 1e-9, "minmax": 1e-6}
 # an optimization decreases mu once its errors are below this multiple of mu (as IPOPT): without
 # strictly feasible points, the equalities hold to a fixed tolerance only when mu is small
-MU_ERROR = {"optimize": 10.0, "equilibrium": 0.0, "minmax": 0.0}
+# (mu_error_multiple). Without the separate multiples of the inertia refinement, a game with a
+# nonconvex cost fails more often with it (the unicycle MPC-MHE: 29 of 370 solves instead of 0)
+MU_ERROR = {"optimize": 10.0, "equilibrium": 0.0, "minmax": 10.0}
 DELTA_G_FLOOR = 1e-12
-DELTA_G_EXIT = (1e-8, 1e-10)  # those of the check of a flat direction (_right_inertia_at_exit)
+GAP_ROUNDING = 1e-12  # the duality gap that rounding can leave, relative to the cost
+# those of the check at the exit, and the multiple of the inequalities (_right_inertia_at_exit)
+DELTA_G_EXIT = (1e-8, 1e-10, 1e-12)
+DELTA_F_EXIT = 1e-7
 DELTA_G_GROWTH = 10.0
 DELTA_G_TRIES = 3
 ZERO_PIVOT_TRIES = 10  # in a convex problem, while a zero pivot makes the direction NaN
+AFFINE_ROUNDING = 1e-6  # of an inequality that the affine step brings to 0, relative to its value
 AFFINE_BISECTIONS = 3  # after a halved affine step, with weight_correction
 # option repel_wrong_inertia (_repel_wrong_inertia)
 REPEL_FRACTION = 0.5  # the fraction of the multiples starts here and shrinks by it
@@ -86,6 +92,20 @@ def add_eye_values(initial_regularization: float | tuple[float, ...]) -> list[fl
     else:
         values = [float(v) for v in initial_regularization]
     return values + values[-1:] * 2
+
+
+def rounded_gap(costs: tuple[Any, ...]) -> float:
+    """The duality gap that rounding can leave when the cost is large, which the exit test accepts
+    even above ``gap_tolerance`` (not in TensCalc).
+
+    Args:
+        costs (tuple[Any, ...]): the cost, or those of the two players of an equilibrium.
+
+    Returns:
+        float: the gap; 0 when a cost is not finite.
+    """
+    largest = max(abs(float(cost)) for cost in costs)
+    return GAP_ROUNDING * largest if math.isfinite(sum(float(cost) for cost in costs)) else 0.0
 
 
 def _dual_matrix_step(obj: Any, alpha: float, alpha_min: float) -> float:
@@ -129,6 +149,22 @@ def smallest_multiple(options: OptimizeOptions, minmax: bool, scale: float = 1.0
     if minmax:
         tolerance = min(tolerance, getattr(options, "regularization_tolerance_max", tolerance))
     return min(options.threshold(MINMAX_DELTA_FLOOR) * scale, tolerance)
+
+
+def mu_error_multiple(variant: str, options: OptimizeOptions) -> float:
+    """The multiple of the barrier parameter below which the errors let it decrease, when it is above
+    their tolerances (``MU_ERROR``); 0 for a min-max without ``regularization="inertia_refinement"``.
+
+    Args:
+        variant (str): ``"optimize"``, ``"equilibrium"`` or ``"minmax"``.
+        options (OptimizeOptions): the options.
+
+    Returns:
+        float: the multiple.
+    """
+    if variant == "minmax" and options.regularization != "inertia_refinement":
+        return 0.0
+    return MU_ERROR[variant]
 
 
 def _first_multiple(last: float, floor: float = 0.0) -> float:
@@ -230,9 +266,11 @@ def _inertia_refinement(
     last: float,
     last_d: float | None = None,
     scale: float = 1.0,
+    tests_affine: bool = False,
 ) -> tuple[float, float, float]:
     """Set the multiples of the identity of an iteration, each for its own purpose
-    (``regularization="inertia_refinement"``), and compute the Newton direction.
+    (``regularization="inertia_refinement"``), and compute the Newton direction (with
+    ``tests_affine``, only when the affine direction is not accurate).
 
     - ``delta_u``, on the Hessian, gives the Newton matrix enough positive pivots (the
       second-order conditions): 0 when the last iteration needed none, else a third of the last;
@@ -246,7 +284,10 @@ def _inertia_refinement(
       Jacobian, :func:`~pytenscalc.solvers.ipm_build.equalities_block`), keeps the factorization
       stable: in proportion to the barrier parameter, and never 0. It grows when pivots of the
       equalities are missing (negative ones; positive for the maximizer's), and when the direction
-      stays inaccurate after iterative refinement.
+      stays inaccurate after iterative refinement. In an optimization, after ``DELTA_G_TRIES``
+      increases for missing pivots it goes back to its first value, and ``delta_u`` grows instead:
+      the signs were then wrong by the rounding of a Hessian without curvature in some directions,
+      and with a large ``delta_g`` the steps would ignore the equalities.
 
     Args:
         obj (Any): the generated computation.
@@ -257,6 +298,8 @@ def _inertia_refinement(
         last (float): ``delta_u`` of the last iteration.
         last_d (float | None): ``delta_d`` of the last iteration; ``None`` for an optimization.
         scale (float): the scale of the cost (``scale_cost``).
+        tests_affine (bool): whether the affine direction tests the accuracy
+            (:func:`_tested_direction`).
 
     Returns:
         tuple[float, float, float]: ``delta_u``, ``delta_d`` (0 for an optimization) and
@@ -270,12 +313,12 @@ def _inertia_refinement(
     floor = smallest_multiple(options, minmax, scale)
     delta_u, delta_d = _first_multiple(last, floor), _first_multiple(last_d, floor)
     delta_g_mu = DELTA_G_MU["minmax" if minmax else "optimize"]
-    delta_g = max(delta_g_mu * mu, options.threshold(DELTA_G_FLOOR))
+    delta_g = smallest_g = max(delta_g_mu * mu, options.threshold(DELTA_G_FLOOR))
     obj._set_add_eye_u(delta_u)
     if minmax:
         obj._set_add_eye_d(delta_d)
     obj._set_add_eye_eq(delta_g)
-    growths = growths_d = 0
+    growths = growths_d = growths_g = zero_pivots = 0
     tries = ZERO_PIVOT_TRIES if convex else DELTA_G_TRIES
     for retry in range(tries + 1):
         for _ in range(0 if convex else MINMAX_SEPARATE_TRIES if minmax else INERTIA_TRIES):
@@ -291,20 +334,39 @@ def _inertia_refinement(
                     obj._set_add_eye_eq(delta_g)
                     continue
             positive, negative = _pivot_counts(obj._get_hessian_inertia())
+            if (
+                minmax
+                and positive + negative < desired[0] + desired[1]
+                and zero_pivots < DELTA_G_TRIES
+            ):
+                # a zero pivot, and NaN after it: says nothing about the curvature
+                zero_pivots += 1
+                delta_g *= DELTA_G_GROWTH
+                obj._set_add_eye_eq(delta_g)
+                continue
             if positive < desired[0] and delta_u < DELTA_U_MAX:
                 delta_u = _larger_multiple(delta_u, last, growths, floor)
                 growths += 1
                 obj._set_add_eye_u(delta_u)
             elif negative < desired[1] and delta_g < ADD_EYE_EQ_MAX:
-                delta_g *= DELTA_G_GROWTH
+                growths_g += 1
+                if minmax or growths_g <= DELTA_G_TRIES:
+                    delta_g *= DELTA_G_GROWTH
+                else:
+                    # rounding gave the wrong signs (see above)
+                    delta_g = smallest_g
+                    if delta_u < DELTA_U_MAX:
+                        delta_u = _larger_multiple(delta_u, last, growths, floor)
+                        growths += 1
+                        obj._set_add_eye_u(delta_u)
                 obj._set_add_eye_eq(delta_g)
             else:
                 break
         if convex and retry < tries:
             # a singular matrix is an error on the backend python: NaN, and another try
-            error = _value_or_nan(lambda: _refined_direction(obj, options))
+            error = _value_or_nan(lambda: _tested_direction(obj, options, tests_affine))
         else:
-            error = _refined_direction(obj, options)
+            error = _tested_direction(obj, options, tests_affine)
         if (
             error <= options.threshold(MAX_REFINED_ERROR)
             or retry == tries
@@ -324,35 +386,57 @@ def _inertia_refinement(
     return delta_u, delta_d, delta_g
 
 
+def _has_inertia(obj: Any, desired: tuple[int, ...]) -> bool:
+    """Whether the Newton matrix and, in a min-max, the maximizer's block have these numbers of
+    positive and negative pivots with the multiples set now."""
+    if _pivot_counts(obj._get_hessian_inertia()) != desired[:2]:
+        return False
+    return len(desired) == 2 or _pivot_counts(obj._get_hessian_d_inertia()) == desired[2:]
+
+
 def _right_inertia_at_exit(
-    obj: Any, options: OptimizeOptions, positive_desired: int, negative_desired: int
+    obj: Any, options: OptimizeOptions, desired: tuple[int, ...], inequalities: bool
 ) -> bool:
-    """Whether the Newton matrix has the inertia of a local minimum with a Hessian's multiple of
-    ``regularization_tolerance`` (``regularization="inertia_refinement"``): for an iterate that
-    meets the other tolerances with a larger one, and for a solution whose inertia
-    ``check_inertia`` finds wrong.
+    """Whether the Newton matrix has the inertia of a local solution with Hessians' multiples of
+    ``regularization_tolerance`` (:func:`~pytenscalc.solvers.options.checks_signs_at_exit`): for an iterate that meets the other
+    tolerances with larger ones, and for a solution whose inertia ``check_inertia`` finds wrong.
 
     In a flat direction, the sign of a pivot is that of its rounding error, which is large next to
     the pivots that the small multiple of the equalities leaves: about ``1e-16 / delta_g``, 1e-4 for
     the smallest ``delta_g``. The rule then raises the Hessian's multiple at each iteration, and the
     solver would not stop at the solution. The larger multiples of the equalities tried here leave
     smaller errors. They cannot hide a negative curvature: a larger ``delta_g`` only lowers the
-    curvature along the equalities.
+    curvature along the equalities. For the same reason, a large curvature needs a small
+    ``delta_g``, so the smallest one is tried too.
+
+    An active inequality adds the curvature ``lambda / F``, about ``lambda**2 / mu``, whose rounding
+    error passes ``regularization_tolerance`` when the tolerance on the gap is small (1e-8). So if
+    the signs are still wrong, ``DELTA_F_EXIT`` is added to each ``F / lambda``, which limits the
+    curvature that an inequality adds to its inverse, and the errors with it. As for the equalities,
+    this only lowers the curvature.
 
     Args:
         obj (Any): the generated computation, whose multiples this function changes.
         options (OptimizeOptions): the options.
-        positive_desired (int): the number of positive pivots of a minimum.
-        negative_desired (int): the number of negative ones.
+        desired (tuple[int, ...]): the numbers of pivots, as for :func:`_inertia_refinement`.
+        inequalities (bool): whether the problem has any.
 
     Returns:
-        bool: whether one of the multiples in ``DELTA_G_EXIT`` gives the right inertia.
+        bool: whether one of the multiples in ``DELTA_G_EXIT``, without or with ``DELTA_F_EXIT``,
+        gives the right inertia; then they stay set.
     """
     obj._set_add_eye_u(options.regularization_tolerance)
-    for delta_g in DELTA_G_EXIT:
-        obj._set_add_eye_eq(options.threshold(delta_g))
-        if _pivot_counts(obj._get_hessian_inertia()) == (positive_desired, negative_desired):
-            return True
+    if isinstance(options, MinmaxOptions):
+        obj._set_add_eye_d(options.regularization_tolerance_max)
+    for delta_f in (0.0, options.threshold(DELTA_F_EXIT)) if inequalities else (0.0,):
+        if inequalities:
+            obj._set_add_eye_ineq(delta_f)
+        for delta_g in DELTA_G_EXIT:
+            obj._set_add_eye_eq(options.threshold(delta_g))
+            if _has_inertia(obj, desired):
+                return True
+    if inequalities:
+        obj._set_add_eye_ineq(0.0)
     return False
 
 
@@ -407,6 +491,26 @@ def _repel_wrong_inertia(
     obj._set_add_eye_d(delta_d)
     _refined_direction(obj, options)
     return delta_u
+
+
+def _tested_direction(obj: Any, options: OptimizeOptions, tests_affine: bool) -> float:
+    """The relative residual that tells whether the factorization is accurate: that of the affine
+    direction, when the iteration needs it anyway and it is small, else that of the direction, once
+    refined (:func:`_refined_direction`).
+
+    Args:
+        obj (Any): the generated computation.
+        options (OptimizeOptions): the options.
+        tests_affine (bool): whether the iteration has an affine direction.
+
+    Returns:
+        float: the residual relative to the right-hand side.
+    """
+    if tests_affine:
+        error = float(obj._get_relative_affine_error())
+        if error <= options.threshold(MAX_REFINED_ERROR):
+            return error
+    return _refined_direction(obj, options)
 
 
 def _refined_direction(obj: Any, options: OptimizeOptions) -> float:
@@ -486,7 +590,7 @@ def ipm_solve(
     # the duals of the matrix inequalities take a step of their own (same_step=False)
     dual_matrices = hasattr(obj, "_get_min_dual_matrices")
     inertia_refinement = options.inertia_refinement
-    checks_flat_directions = inertia_refinement and not (minmax or options.skips_inertia)
+    checks_signs = checks_signs_at_exit(variant, options)
     # an iteration whose affine step is too short to set mu from sigma updates mu by the rules of
     # affine_step=False (not in TensCalc, which then leaves mu unchanged and can stall)
     sigma_set = False
@@ -526,6 +630,8 @@ def ipm_solve(
             obj._set_add_eye_d(add_eye_d)
         obj._set_add_eye_u(add_eye_u)
         obj._set_add_eye_eq(add_eye_eq)
+        if checks_signs and nF > 0:
+            obj._set_add_eye_ineq(0.0)
         if inertia_refinement:
             # the rule starts from 0; the matrix keeps the values given until the first step, so
             # that check_inertia can factor it at a start that is already stationary
@@ -539,12 +645,23 @@ def ipm_solve(
         # maximizer's block; optimization with matrix inequalities, which nF counts but the Newton
         # matrix does not
         positive_desired, negative_desired = obj.inertia_desired[:2]
+    pivots_desired = (positive_desired, negative_desired)
+    if minmax:
+        pivots_desired = _pivots_desired(obj.inertia_desired)
 
     line_search = None
     if options.line_search == "filter":
         line_search = FilterLineSearch(obj, options, nG, nF, restores=accept is None)
         if line_search.restores:
             obj._restoration_end()  # the Newton system is that of the optimization
+
+    def small_gap() -> bool:
+        if gap <= desired_gap:
+            return True
+        # the cost only when it decides, and not in a restoration, which has its own exit
+        return accept is None and gap <= rounded_gap(
+            obj._get_costs() if equilibrium else (obj._get_cost(),)
+        )
 
     start = time.perf_counter()
 
@@ -562,7 +679,7 @@ def ipm_solve(
     desired_gap = scale * options.gap_tolerance
     desired_gradient = scale * options.gradient_tolerance
     mu = mu0
-    mu_error = MU_ERROR[variant]
+    mu_error = mu_error_multiple(variant, options)
     mu_min = 0.0
     alpha_primal = alpha_dual_eq = alpha_dual_ineq = 0.0
     if nF > 0:
@@ -606,7 +723,7 @@ def ipm_solve(
     elif zero_cost:
         if verbose >= 2:
             print("  -> the cost is 0 at the start: scale_cost cannot scale it")
-        reason = ExitReason.ZERO_COST
+        reason = ExitReason.CANNOT_SCALE_COST
         iteration = 1
     while not refused:
         iteration += 1
@@ -652,22 +769,20 @@ def ipm_solve(
             print3(" -ineq-  -dual-   -gap- ")
         if (
             norminf_grad <= desired_gradient
-            and (nF == 0 or gap <= desired_gap)
             and (nG == 0 or norminf_eq <= options.equalities_tolerance)
+            and (nF == 0 or small_gap())
             and (
                 not adjust_add_eye
                 or (
                     add_eye_u <= options.regularization_tolerance
                     and (not minmax or add_eye_d <= tolerance_d)
                 )
-                or (
-                    checks_flat_directions
-                    and _right_inertia_at_exit(obj, options, positive_desired, negative_desired)
-                )
+                or (checks_signs and _right_inertia_at_exit(obj, options, pivots_desired, nF > 0))
             )
         ):
-            if checks_flat_directions:  # the multiple with which the inertia is right
+            if checks_signs:  # the multiples with which the inertia is right
                 add_eye_u = min(add_eye_u, options.regularization_tolerance)
+                add_eye_d = min(add_eye_d, tolerance_d) if minmax else add_eye_d
             if verbose >= 2:
                 print("  -> clean exit")
             reason = ExitReason.SUCCESS
@@ -681,17 +796,15 @@ def ipm_solve(
 
         # adjust the multiples of the identity added to the Hessian
         if inertia_refinement:
-            desired = (positive_desired, negative_desired)
-            if minmax:
-                desired = _pivots_desired(obj.inertia_desired)
             add_eye_u, delta_d, add_eye_eq = _inertia_refinement(
                 obj,
                 options,
-                desired,
+                pivots_desired,
                 mu if nF > 0 else 0.0,
                 add_eye_u,
                 add_eye_d if minmax else None,
                 scale,
+                affine and not minmax,
             )
             print3(f"{math.log10(max(add_eye_u, 1e-99)):6.1f}")
             if minmax:
@@ -830,10 +943,13 @@ def ipm_solve(
                 alpha_primal, alpha_dual_ineq = (float(v) for v in obj._get_max_alphas_affine())
                 alpha_max = min(options.max_step, alpha_primal, alpha_dual_ineq)
                 if alpha_max >= options.min_step:
+                    # this step ends on the boundary, where rounding decides the sign: a value that
+                    # is negative next to the current one counts as inside
+                    rounding = options.threshold(AFFINE_ROUNDING) * ineq
                     alpha_primal = alpha_max
                     obj._set_alpha_primal(alpha_primal)
                     ineq = float(obj._get_min_inequality_affine())
-                    if not ineq >= 0:  # NaN: outside, as a negative value
+                    if not ineq >= -rounding:  # NaN: outside, as a negative value
                         alpha_primal = options.min_step
                         obj._set_alpha_primal(alpha_primal)
                         ineq = float(obj._get_min_inequality_affine())
@@ -881,15 +997,18 @@ def ipm_solve(
                     sigma_set = sigma_set and norminf_grad <= max(
                         1e-4 if variant == "optimize" else 1e-3, desired_gradient
                     )
+                rho = min(max(float(obj._get_rho()), 0.0), 1.0)
+                # products, not **, to round as the C loop
+                sigma = rho * rho if options.affine_exponent == 2 else rho * rho * rho
                 if sigma_set:
-                    rho = min(max(float(obj._get_rho()), 0.0), 1.0)
-                    # products, not **, to round as the C loop
-                    sigma = rho * rho if options.affine_exponent == 2 else rho * rho * rho
                     print3(f"{sigma:8.1e}")
                     mu = max(sigma * gap / nF, mu_min)
-                    obj._set_mu(mu)
                 else:
+                    # a short affine step asks for more centering, never for less: a mu far below
+                    # the gap would keep the iterates near the boundary, with short steps
                     print3(" -sigm- ")
+                    mu = max(mu, sigma * gap / nF)
+                obj._set_mu(mu)
                 if stored_direction:
                     compute_direction()
                 elif inertia_refinement:
@@ -962,7 +1081,9 @@ def ipm_solve(
             small_eq = nG == 0 or norminf_eq <= max(
                 1e-5, options.equalities_tolerance, mu_error * mu
             )
-            if affine and sigma_set:
+            no_step = alpha_primal < options.min_step and alpha_dual_ineq < options.min_step
+            if affine and sigma_set and not no_step:
+                # after no step, the next iteration would find the same direction and mu again
                 pass
             elif alpha_primal > options.max_step / 2 and small_grad and small_eq:
                 mu = max(mu_min, min(options.mu_factor_fast * mu, mu**1.5))
@@ -994,12 +1115,12 @@ def ipm_solve(
     # a stationary point is a local solution only with its inertia (not in TensCalc)
     if options.check_inertia and not equilibrium and reason == ExitReason.SUCCESS:
         wrong = _value_or_nan(obj._get_wrong_inertia)
-        if (
-            wrong > 0
-            and checks_flat_directions
-            and _right_inertia_at_exit(obj, options, positive_desired, negative_desired)
-        ):
-            wrong = 0.0  # the rounding error of a flat direction
+        if wrong >= 0 and checks_signs:
+            # the signs of the pivots: they do not depend on the scales of the Hessian and of the
+            # constraints. First with the last multiples, already factored: the outputs read them
+            right = _has_inertia(obj, pivots_desired)
+            right = right or _right_inertia_at_exit(obj, options, pivots_desired, nF > 0)
+            wrong = 0.0 if right else 1.0
         if wrong > 0:
             if verbose >= 2:
                 print("  -> wrong inertia: a stationary point, not a local solution")
@@ -1014,6 +1135,9 @@ def ipm_solve(
             norminf_eq = float(obj._get_norminf_equalities())
         if nF > 0:
             gap = float(obj._get_gap_min_inequality_min_dual()[0])
+    if nF > 0 and accept is None and gap > desired_gap:
+        costs = obj._get_costs() if equilibrium else (obj._get_cost(),)
+        desired_gap = max(desired_gap, rounded_gap(costs))  # the tolerance of the exit test
     # the loop stops at the start of an iteration, or inside it before the step
     result = make_result(
         reason,
@@ -1030,9 +1154,8 @@ def ipm_solve(
             "regularization": add_eye_u,
             "regularization_max": add_eye_d,
         },
-        options,
-        sizes,
-        variant,
+        exit_tests(options, sizes, variant),
+        getattr(obj, "convexity", None),  # a restoration has none
     )
     if verbose >= 2:
         costs = obj._get_costs() if equilibrium else (obj._get_cost(),)

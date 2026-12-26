@@ -9,6 +9,9 @@ not land in the repository.
 """
 
 import re
+import shutil
+import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -61,6 +64,38 @@ def test_page_examples(page: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPat
             exec(compile(code, f"{page.name}, block {number}", "exec"), scope)  # noqa: S102
         except Exception as error:
             raise AssertionError(f"{page.name}, block {number} failed:\n{code}") from error
+
+
+@pytest.mark.skipif(
+    shutil.which("cc") is None or sys.platform == "win32", reason="needs cc, as the guide"
+)
+def test_c_program_of_the_guide(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The guide's C program compiles with the guide's command, without warnings, and prints what
+    the guide shows."""
+    monkeypatch.chdir(tmp_path)
+    page = DOCS / "guide" / "optimization.rst"
+    text = page.read_text()
+    section = text[text.index("Calling a solver from C\n~~") :]
+
+    def block(language: str) -> str:
+        found = re.search(
+            rf"^\.\. code-block:: {language}\n\n((?:(?:   [^\n]*)?\n)+)", section, re.MULTILINE
+        )
+        assert found is not None
+        return textwrap.dedent(found.group(1))
+
+    code = block("python")
+    before = "import pytenscalc as tc\nc, x = tc.variable('c', 3), tc.variable('x', 3)\n"
+    exec(compile(before + code, page.name, "exec"), {"__name__": "__docs__"})  # noqa: S102
+    folder = tmp_path / "closest_files"
+    (folder / "main.c").write_text(block("c"))
+    compiled, ran, *printed = block("console").strip().splitlines()
+    command = compiled.removeprefix("$ ").split() + ["-std=c99", "-Wall", "-Wextra", "-Werror"]
+    subprocess.run(command, cwd=folder, check=True)
+    result = subprocess.run(
+        [str(folder / ran.removeprefix("$ ./"))], check=True, capture_output=True, text=True
+    )
+    assert result.stdout.splitlines() == printed
 
 
 def test_blocks_are_found() -> None:

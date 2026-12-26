@@ -56,6 +56,7 @@ from .symbolic.arithmetic import (
     norminf,
     plus,
     power,
+    quad_over_lin,
     rdivide,
     sum_squares,
     tensor_all,

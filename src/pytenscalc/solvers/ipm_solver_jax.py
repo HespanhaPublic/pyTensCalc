@@ -34,14 +34,15 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-import jax
-import jax.numpy as jnp
+import jax  # pyright: ignore[reportMissingImports]
+import jax.numpy as jnp  # pyright: ignore[reportMissingImports]
 import numpy as np
 
 from .ipm_solver import (
     ADD_EYE_EQ_MAX,
     ADD_EYE_MIN,
     ADD_EYE_U_MAX,
+    DELTA_F_EXIT,
     DELTA_G_EXIT,
     DELTA_G_FLOOR,
     DELTA_G_GROWTH,
@@ -53,13 +54,13 @@ from .ipm_solver import (
     DELTA_U_MIN,
     DELTA_U_SHRINK,
     DELTA_U_START,
+    GAP_ROUNDING,
     INERTIA_TRIES,
     MAX_DIRECTION_ERROR,
     MAX_REFINED_ERROR,
     MINMAX_DELTA_FLOOR,
     MINMAX_INERTIA_TRIES,
     MINMAX_SEPARATE_TRIES,
-    MU_ERROR,
     REPEL_FRACTION,
     REPEL_FRACTION_MIN,
     REPEL_GROWTH,
@@ -69,10 +70,11 @@ from .ipm_solver import (
     ZERO_PIVOT_TRIES,
     _pivots_desired,
     add_eye_values,
+    mu_error_multiple,
     smallest_multiple,
 )
-from .options import OptimizeOptions
-from .result import VALUES, ExitReason, SolveResult, make_result
+from .options import OptimizeOptions, checks_signs_at_exit
+from .result import VALUES, ExitReason, SolveResult, exit_tests, make_result
 
 FLOAT = jnp.float64
 INT = jnp.int64
@@ -311,6 +313,13 @@ def _solve_traced(
             # the rule starts from 0; the matrix keeps the values given until the first step
             add_eye_u = add_eye_d = _scalar(0.0)
     positive_desired, negative_desired = (inertia_desired or (nU, nF + nG))[:2]
+    pivots_desired = (positive_desired, negative_desired)
+    if minmax:
+        assert inertia_desired is not None
+        pivots_desired = _pivots_desired(inertia_desired)
+    checks_signs = checks_signs_at_exit(variant, options)
+    if checks_signs and nF > 0:
+        obj._set_add_eye_ineq(_scalar(0.0))
 
     obj._init_primal()
     violated = jnp.asarray(False)
@@ -344,7 +353,7 @@ def _solve_traced(
         "reason": jnp.where(
             violated,
             int(ExitReason.VIOLATED_INEQUALITIES),
-            jnp.where(zero_cost, int(ExitReason.ZERO_COST), int(ExitReason.SUCCESS)),
+            jnp.where(zero_cost, int(ExitReason.CANNOT_SCALE_COST), int(ExitReason.SUCCESS)),
         ),
         "done": refused,
         "mu": mu0,
@@ -485,6 +494,11 @@ def _solve_traced(
         else:
             positive, negative, positive_d, negative_d = positive_desired, negative_desired, 0, 0
 
+        smallest_eq = jnp.maximum(
+            DELTA_G_MU["minmax" if minmax else "optimize"] * (s["mu"] if nF > 0 else 0.0),
+            DELTA_G_FLOOR,
+        )
+
         def first(last: Any) -> Any:
             smaller = last / DELTA_U_SHRINK
             return jnp.where(smaller >= jnp.maximum(DELTA_U_MIN, floor), smaller, floor)
@@ -518,6 +532,16 @@ def _solve_traced(
                 right_d = ~grow_d & ~grow_eq_d
             grow_u = right_d & (positive_u < positive) & (u < DELTA_U_MAX)
             grow_eq = right_d & ~grow_u & (negative_u < negative) & (eq < ADD_EYE_EQ_MAX)
+            zero_pivot = jnp.asarray(False)
+            if minmax:
+                restart = jnp.asarray(False)
+                # a zero pivot, and NaN after it: says nothing about the curvature
+                incomplete = positive_u + negative_u < positive + negative
+                zero_pivot = right_d & incomplete & (c["zero_pivots"] < DELTA_G_TRIES)
+                grow_u, grow_eq = grow_u & ~zero_pivot, grow_eq | zero_pivot
+            else:  # after a few increases, back to the first value, and the Hessian's grows
+                restart = grow_eq & (c["growths_eq"] >= DELTA_G_TRIES)
+                grow_u = grow_u | (restart & (u < DELTA_U_MAX))
             grow_eq = grow_eq | grow_eq_d
             grow = (grow_d | grow_u | grow_eq) & (c["k"] < tries)
 
@@ -527,9 +551,13 @@ def _solve_traced(
                     "k": c["k"] + 1,
                     "add_eye_u": jnp.where(grow_u, larger(u, last_u, c["growths"]), u),
                     "add_eye_d": jnp.where(grow_d, larger(d, last_d, c["growths_d"]), d),
-                    "add_eye_eq": jnp.where(grow_eq, DELTA_G_GROWTH * eq, eq),
+                    "add_eye_eq": jnp.where(
+                        restart, smallest_eq, jnp.where(grow_eq, DELTA_G_GROWTH * eq, eq)
+                    ),
                     "growths": c["growths"] + grow_u,
+                    "growths_eq": c["growths_eq"] + grow_eq,
                     "growths_d": c["growths_d"] + grow_d,
+                    "zero_pivots": c["zero_pivots"] + zero_pivot,
                 }
                 set_multiples(o, c)
                 return c
@@ -564,13 +592,12 @@ def _solve_traced(
             "retry": 0,
             "stop": False,
             "growths": 0,
+            "growths_eq": 0,
             "growths_d": 0,
+            "zero_pivots": 0,
             "add_eye_u": first(last_u),
             "add_eye_d": first(last_d) if minmax else last_d,
-            "add_eye_eq": jnp.maximum(
-                DELTA_G_MU["minmax" if minmax else "optimize"] * (s["mu"] if nF > 0 else 0.0),
-                DELTA_G_FLOOR,
-            ),
+            "add_eye_eq": smallest_eq,
         }
         set_multiples(o, c)
         c = _Traced(o).while_loop(lambda c: ~c["stop"], body, c)
@@ -755,7 +782,7 @@ def _solve_traced(
             o._set_alpha_dual_inequalities(alpha_dual_ineq_)
             o._update_primal_dual()
             mu = s["mu"]
-            mu_error = MU_ERROR[variant] * mu
+            mu_error = mu_error_multiple(variant, options) * mu
             small_grad = norminf_grad <= jnp.maximum(
                 jnp.maximum(1e-4 if variant == "optimize" else 1e-3, desired_gradient), mu_error
             )
@@ -800,20 +827,39 @@ def _solve_traced(
 
         return _Traced(o).cond(is_nan, stop_nan, update, s)
 
+    def has_inertia(o: Any) -> Any:
+        """``ipm_solver._has_inertia``."""
+        counts = [*o._get_hessian_inertia(), *(o._get_hessian_d_inertia() if minmax else ())]
+        found = [jnp.nan_to_num(v, nan=0.0).astype(INT) for v in counts]
+        return functools.reduce(
+            jnp.logical_and, [v == n for v, n in zip(found, pivots_desired, strict=True)]
+        )
+
     def right_inertia_at_exit(o: Any, multiple: Any) -> Any:
         """``ipm_solver._right_inertia_at_exit``; ``multiple`` is one of ``DELTA_G_EXIT``."""
         o._set_add_eye_u(options.regularization_tolerance)
+        if minmax:
+            o._set_add_eye_d(tolerance_d)
         right = jnp.asarray(False)
-        for delta_g in DELTA_G_EXIT:
-            delta_g = jnp.where(right, multiple, options.threshold(delta_g))
-            o._set_add_eye_eq(delta_g)
-            counts = [jnp.nan_to_num(v, nan=0.0) for v in o._get_hessian_inertia()]
-            right = right | (
-                (counts[0].astype(INT) == positive_desired)
-                & (counts[1].astype(INT) == negative_desired)
-            )
-            multiple = delta_g
+        kept = _scalar(0.0)  # the multiple of the inequalities
+        for delta_f in (0.0, options.threshold(DELTA_F_EXIT)) if nF > 0 else (0.0,):
+            if nF > 0:
+                kept = jnp.where(right, kept, delta_f)
+                o._set_add_eye_ineq(kept)
+            for delta_g in DELTA_G_EXIT:
+                delta_g = jnp.where(right, multiple, options.threshold(delta_g))
+                o._set_add_eye_eq(delta_g)
+                right = right | has_inertia(o)
+                multiple = delta_g
+        if nF > 0:
+            o._set_add_eye_ineq(jnp.where(right, kept, 0.0))
         return right
+
+    def accepted_gap(o: Any) -> Any:
+        """The tolerance on the gap, or what rounding can leave when the cost is larger."""
+        costs = o._get_costs() if equilibrium else (o._get_cost(),)
+        rounded = GAP_ROUNDING * jnp.max(jnp.abs(jnp.stack(costs)))
+        return jnp.where(jnp.isfinite(rounded), jnp.maximum(desired_gap, rounded), desired_gap)
 
     def iteration(o: Any, s: dict[str, Any]) -> dict[str, Any]:
         s = {**s, "iteration": s["iteration"] + 1}
@@ -824,14 +870,14 @@ def _solve_traced(
             gap, ineq, dual = o._get_gap_min_inequality_min_dual()
         converged = norminf_grad <= desired_gradient
         if nF > 0:
-            converged = converged & (gap <= desired_gap)
+            converged = converged & (gap <= accepted_gap(o))
         if nG > 0:
             converged = converged & (norminf_eq <= options.equalities_tolerance)
         if adjust_add_eye:
             small = s["add_eye_u"] <= options.regularization_tolerance
             if minmax:
                 small = small & (s["add_eye_d"] <= tolerance_d)
-            if inertia_refinement and not (minmax or options.skips_inertia):
+            if checks_signs:
                 small = _Traced(o).cond(
                     converged & ~small,
                     right_inertia_at_exit,
@@ -846,6 +892,9 @@ def _solve_traced(
                         s["add_eye_u"],
                     ),
                 }
+                if minmax:
+                    smaller_d = jnp.minimum(s["add_eye_d"], tolerance_d)
+                    s["add_eye_d"] = jnp.where(small, smaller_d, s["add_eye_d"])
             converged = converged & small
         conditions = [s["iteration"] > max_iter, jnp.isnan(norminf_grad)]
         reasons = [int(ExitReason.MAX_ITERATIONS), int(ExitReason.NAN)]
@@ -875,7 +924,10 @@ def _solve_traced(
         values["equalities"] = obj._get_norminf_equalities()
     if nF > 0:
         values["gap"] = obj._get_gap_min_inequality_min_dual()[0]
-        values["gap_tolerance"] = desired_gap
+        # as the other loops, the option's when the gap meets it
+        values["gap_tolerance"] = jnp.where(
+            values["gap"] > desired_gap, accepted_gap(obj), desired_gap
+        )
         values["mu"] = scalars["mu"]
         values["step"] = jnp.maximum(
             scalars["alpha_primal"],
@@ -885,16 +937,20 @@ def _solve_traced(
     values["regularization_max"] = scalars["add_eye_d"]
     if options.check_inertia and not equilibrium:
         # a stationary point is a local solution only with its inertia (not in TensCalc)
-        wrong = obj._get_wrong_inertia() > 0  # NaN: the factorization failed, not checked
+        wrong = obj._get_wrong_inertia()  # NaN: the factorization failed, not checked
         solved = reason == int(ExitReason.SUCCESS)
-        if inertia_refinement and not (minmax or options.skips_inertia):
-            # the rounding error of a flat direction
-            wrong = wrong & ~traced.cond(
-                solved & wrong,
+        if checks_signs:
+            # the signs of the pivots do not depend on the scales of the problem
+            # (first with the last multiples, already factored: the outputs read them)
+            right = has_inertia(obj)
+            wrong = ~traced.cond(
+                solved & (wrong >= 0) & ~right,
                 right_inertia_at_exit,
-                lambda o, multiple: jnp.asarray(False),
+                lambda o, multiple: jnp.asarray(True),
                 _scalar(options.threshold(DELTA_G_EXIT[0])),
             )
+        else:
+            wrong = wrong > 0
         reason = jnp.where(solved & wrong, int(ExitReason.WRONG_INERTIA), reason)
     # the loop stops at the start of an iteration, or inside it before the step
     return {"reason": reason, "iterations": iterations - 1, **values}
@@ -991,9 +1047,8 @@ def ipm_solve_jax(
         values["iterations"],
         elapsed,
         values,
-        obj.options,
-        tuple(obj.sizes),
-        variant,
+        exit_tests(obj.options, tuple(obj.sizes), variant),
+        obj.convexity,
     )
     if obj.options.verbose_level >= 2:
         costs = obj._get_costs() if variant == "equilibrium" else (obj._get_cost(),)
@@ -1103,12 +1158,12 @@ def _batch_function(
 
     vectorized = jax.vmap(one, in_axes=(0, None, None, None, None))
     if len(devices) > 1:
-        from jax.sharding import Mesh, PartitionSpec
+        from jax.sharding import Mesh, PartitionSpec  # pyright: ignore[reportMissingImports]
 
         try:
-            from jax import shard_map
+            from jax import shard_map  # pyright: ignore[reportMissingImports]
         except ImportError:  # JAX before 0.7
-            from jax.experimental.shard_map import shard_map
+            from jax.experimental.shard_map import shard_map  # pyright: ignore[reportMissingImports]
         mesh = Mesh(np.array(devices), ("batch",))
         split = PartitionSpec("batch")
         whole = PartitionSpec()

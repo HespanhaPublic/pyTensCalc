@@ -4,7 +4,7 @@ algorithm for large-scale nonlinear programming*, Mathematical Programming 106(1
 10.1007/s10107-004-0559-y); "Step A-5.7" and "(18)" below are its steps and equations.
 
 For a fixed barrier parameter ``mu``, the solver looks for the minimum of the barrier function
-``phi(u) = f(u) - mu sum(log F(u))`` subject to ``G(u) = 0``. A step is accepted when it reduces
+``phi(u) = f(u) - mu sum(log F(u) - DAMPING F(u))`` subject to ``G(u) = 0``. A step is accepted when it reduces
 enough ``phi`` or the violation ``theta(u) = |G(u)|_1``. The *filter* holds the pairs ``(theta,
 phi)`` of earlier iterates that a new iterate must not return to, which prevents cycles between
 the two. The default line search, instead, accepts the longest step that keeps the inequalities
@@ -37,6 +37,7 @@ DELTA = 1.0
 S_THETA = 1.1
 S_PHI = 2.3
 ETA_PHI = 1e-8
+LARGEST_INCREASE = 1e5  # of phi in a step that reduces theta, relative to phi (and to at least 10)
 TAU_MIN = 0.99  # the fraction of the distance to the boundary that a step can take
 THETA_MAX_FACTOR = 1e4
 THETA_MIN_FACTOR = 1e-4
@@ -47,6 +48,8 @@ ROUNDING = 10 * np.finfo(float).eps  # of phi, relative to it, which the tests f
 KAPPA_RESTORATION = 0.9  # the reduction of the violation that ends the restoration
 LARGEST_DUAL = 1e3  # of the least-squares estimate of the equalities' multipliers
 GIVE_UPS = 5  # of the search of a restoration, after which it fails
+SIZE = 200  # the most pairs in the filter, whose room in the C loop is fixed
+SMALLEST_POWER = 1e-30  # instead of 0, for a power that underflows
 MU_WITHOUT_INEQUALITIES = 1e-6  # for the restoration of a problem without inequalities
 
 
@@ -138,6 +141,13 @@ class FilterLineSearch:
         """Empty the filter: ``mu`` changed, and so did ``phi``."""
         self.entries = []
 
+    def _add(self, phi0: float, theta0: float) -> None:
+        """Add the pair of an iterate, with its margins, and drop those that it makes useless; when
+        the filter is full, drop the oldest one."""
+        theta, phi = (1 - GAMMA_THETA) * theta0, phi0 - GAMMA_PHI * theta0
+        kept = self.entries[1:] if len(self.entries) == SIZE else self.entries
+        self.entries = [e for e in kept if not (e[0] >= theta and e[1] >= phi)] + [(theta, phi)]
+
     def next_mu(self, mu: float, mu_min: float) -> float:
         """The barrier parameter of the next step: decreased as long as the iterate solves the
         barrier problem of the current one well enough (steps A-2 and A-3), with the filter emptied.
@@ -192,6 +202,8 @@ class FilterLineSearch:
             return False
         if theta0 <= self.theta_min and self._promises(alpha, theta0, slope):
             return phi - slack <= phi0 + ETA_PHI * alpha * slope  # (20), Armijo
+        if phi - phi0 > LARGEST_INCREASE * max(10.0, abs(phi0)):
+            return False  # not in the paper: Ipopt's option obj_max_inc
         return theta <= (1 - GAMMA_THETA) * theta0 or phi - slack <= phi0 - GAMMA_PHI * theta0
 
     def _refuses(self, phi: float, theta: float) -> bool:
@@ -213,7 +225,10 @@ class FilterLineSearch:
         if slope < 0:
             bound = min(bound, GAMMA_PHI * theta0 / -slope)
             if theta0 <= self.theta_min:
-                bound = min(bound, DELTA * _power(theta0, S_THETA) / _power(-slope, S_PHI))
+                bound = min(
+                    bound,
+                    DELTA * _power(theta0, S_THETA) / max(_power(-slope, S_PHI), SMALLEST_POWER),
+                )
         return max(GAMMA_ALPHA * bound, self.options.min_step)
 
     def _largest_steps(self, mu: float) -> tuple[float, float]:
@@ -318,7 +333,7 @@ class FilterLineSearch:
             return self._last_resort(longest), dual
         armijo = trial[0] <= phi0 + ETA_PHI * alpha * slope
         if not (self._promises(alpha, theta0, slope) and armijo):  # step A-7
-            self.entries.append(((1 - GAMMA_THETA) * theta0, phi0 - GAMMA_PHI * theta0))
+            self._add(phi0, theta0)
         return alpha, dual
 
     def _last_resort(self, longest: float) -> float:
@@ -351,7 +366,7 @@ class FilterLineSearch:
         from .ipm_solver import ADD_EYE_DEFAULT, ADD_EYE_DEFAULT_SINGLE, ipm_solve
 
         phi0, theta0 = current
-        self.entries.append(((1 - GAMMA_THETA) * theta0, phi0 - GAMMA_PHI * theta0))
+        self._add(phi0, theta0)
         solver = RestorationSolver(self.obj)
         solver._set_mu(mu if self.n_inequalities else MU_WITHOUT_INEQUALITIES)
         solver._begin()

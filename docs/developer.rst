@@ -14,7 +14,7 @@ The package follows the layers of TensCalc:
 
 ``src/pytenscalc/symbolic/``
    Symbolic expressions, the port of TensCalc's ``@Tcalculus``: the expression node and its
-   operators (``node.py``), constructors, arithmetic, ``tprod`` and its simplifications,
+   operators (``node.py``), constructors, arithmetic, ``tprod``, the rules that simplify expressions (``simplify.py``),
    componentwise functions, shaping and indexing, linear algebra, constraints, ``gradient`` and
    ``hessian``, ``substitute``, and :func:`~pytenscalc.symbolic.evaluate.evaluate`, a numpy
    interpreter of the graph that serves as the test oracle.
@@ -47,7 +47,9 @@ The package follows the layers of TensCalc:
    The primal-dual interior-point solvers: options (``options.py``), constraints and packing of the
    variables (``problem.py``), the Newton systems (``ipm_build.py``, ``equilibrium_build.py``,
    ``minmax_build.py``), the solver loop in Python (``ipm_solver.py``) and its translations to C
-   (``ipm_solver_c.py``) and to JAX (``ipm_solver_jax.py``), the front ends ``optimize``,
+   (``ipm_solver_c.py``) and to JAX (``ipm_solver_jax.py``), the filter line search and its
+   restoration phase (``filter_search.py``, ``restoration.py``, and in C ``filter_search_c.py``), the
+   front ends ``optimize``,
    ``equilibrium`` and ``minmax``, and the cache of generated solvers (``cache.py``).
 
 ``packages/pedigrees/``
@@ -194,6 +196,13 @@ error). It also needs a case in each place that handles kinds:
 - its statement in each value format of ``codegen/backends/python/formats.py``, and in the JAX
   format, ``codegen/backends/jax/formats.py`` (a componentwise function needs its JAX version,
   the argument ``jax_function`` of ``register``).
+
+When a form of the operation is always simpler than another (an operand of zeros, a transpose of a
+transpose), add a rule to ``EXPRESSION_RULES`` in ``symbolic/simplify.py`` and create the node with
+its function ``simplified``; the rule then runs on every expression. A form that is better only
+sometimes belongs to the rules of the e-graph, in ``codegen/core/rewrites.py``, which compare the
+alternatives before the code is generated. The module :mod:`pytenscalc.symbolic.simplify` compares
+the two sets of rules.
 
 Every new operation needs these tests:
 

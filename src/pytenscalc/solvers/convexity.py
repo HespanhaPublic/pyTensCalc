@@ -6,7 +6,8 @@ optimization is convex when its cost is convex, its inequalities ``F >= 0`` conc
 equalities and matrix inequalities affine. The rules are sufficient only: a problem that they do not
 prove convex may still be. They never take a nonconvex problem for a convex one, as long as the
 parameters declared with ``variable(..., nonneg=True)`` are nonnegative (their ``set_<name>``
-methods check it).
+methods check it). A sum of squares divided by an expression is convex only where the expression is
+positive: the inequalities of the problem must say so.
 
 The solver of a convex problem needs no inertia: every stationary point is a global minimum
 (:func:`~pytenscalc.solvers.optimize_solver.optimize`, option ``convexity``).
@@ -14,7 +15,7 @@ The solver of a convex problem needs no inertia: every stationary point is a glo
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -92,9 +93,13 @@ class _Rules:
     known: dict[ExpressionKey, Curvature]
     reasons: list[str]
     undeclared: set[str]  # parameters in weights of unknown sign
+    kept_nonnegative: Callable[[Expression], bool]  # whether the inequalities say so
 
     def __init__(
-        self, variables: Sequence[Expression], matrix_inequalities: Sequence[Expression]
+        self,
+        variables: Sequence[Expression],
+        matrix_inequalities: Sequence[Expression],
+        kept_nonnegative: Callable[[Expression], bool],
     ) -> None:
         self.variables = {v.key for v in variables}
         # matrices that a matrix inequality keeps positive definite: log det is concave there only
@@ -102,6 +107,7 @@ class _Rules:
         self.known = {}
         self.reasons = []
         self.undeclared = set()
+        self.kept_nonnegative = kept_nonnegative
 
     def unknown(self, reason: str) -> Curvature:
         if reason not in self.reasons:
@@ -179,7 +185,7 @@ class _Rules:
             return Curvature(operands[1].kind, operands[1].sign)
         if kind == "rdivide":
             if operands[1].kind != CONSTANT:
-                return self.unknown("a division by an expression of the variables")
+                return self.quotient(node, operands)
             return self.scaled(first, operands[1].sign, [node.operands[1]])
         if kind in FACTORIZATION_KINDS and first.kind == AFFINE:
             return Curvature(AFFINE)
@@ -249,6 +255,19 @@ class _Rules:
             sign = 1
         kind = value.kind if sign > 0 else _flip(value.kind)
         return Curvature(kind, value.sign * sign, value.squares and sign > 0)
+
+    def quotient(self, node: Expression, operands: list[Curvature]) -> Curvature:
+        """A division by an expression of the variables: convex for a sum of squares (or a
+        nonnegative constant) over an affine or concave expression that stays positive."""
+        above, below = operands
+        if not above.squares or below.kind not in (AFFINE, CONCAVE):
+            return self.unknown("a division by an expression of the variables")
+        if not self.kept_nonnegative(node.operands[1]):
+            return self.unknown(
+                "a division by an expression that the inequalities do not keep positive (add the"
+                " constraint that it is >= 0)"
+            )
+        return Curvature(CONVEX, 1)
 
     def report_unknown_sign(self, factors: list[Expression]) -> None:
         """Record a weight of unknown sign, by the parameters to declare."""
@@ -332,7 +351,12 @@ def prove_convex(
     Returns:
         Convexity: whether the rules prove it, and what they could not prove.
     """
-    rules = _Rules(variables, matrix_inequalities)
+    from .domain import NonnegativeExpressions  # which uses the rules of this module
+
+    kept = NonnegativeExpressions(
+        [objective, *equalities], variables, inequalities, matrix_inequalities
+    )
+    rules = _Rules(variables, matrix_inequalities, kept)
     convex = True
 
     def require(expression: Expression, allowed: tuple[str, ...], what: str) -> None:

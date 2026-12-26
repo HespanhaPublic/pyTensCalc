@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from importlib.util import find_spec
+
 import numpy as np
 import pytest
 from test_optimize import BACKENDS
@@ -12,7 +15,7 @@ from pytenscalc.solvers.problem import parse_constraints
 
 x, X = tc.variable("x", 3), tc.variable("X", 3, 3)
 A, b = tc.variable("A", 4, 3), tc.variable("b", 4)
-w = tc.variable("w")
+w, t, s = tc.variable("w"), tc.variable("t"), tc.variable("s", 3)
 weight, weights = tc.variable("weight", nonneg=True), tc.variable("weights", 4, nonneg=True)
 rng = np.random.default_rng(0)
 ROOT = rng.standard_normal((3, 3))
@@ -41,6 +44,14 @@ CONVEX = {
     "exponentials": lambda: _prove(tc.sum(tc.exp(A @ x)) - tc.sum(tc.log(x)), x >= 0.1),
     "maximum": lambda: _prove(tc.max(A @ x)),
     "logdet": lambda: _prove(tc.trace(S) - tc.logdet(tc.ldl(S)), tc.matrix_ge(S, 0), variables=[X]),
+    "cone": lambda: _prove(t, tc.quad_over_lin(x, t) <= t, t >= 0, variables=[x, t]),
+    "quadratic over linear": lambda: _prove(
+        tc.sum(weights[:3] * tc.quad_over_lin(X, s, axis=1)) + 1 / t,
+        s >= t,
+        t >= 1,
+        variables=[X, s, t],
+    ),
+    "over a concave": lambda: _prove(tc.quad_over_lin(x, tc.log(t)), t >= 2, variables=[x, t]),
 }
 # not convex, or not proved: none may be recognized
 NOT_PROVED = {
@@ -61,6 +72,16 @@ NOT_PROVED = {
     "root of a difference": lambda: _prove(tc.sqrt(2 + x[0] ** 2 - x[1] ** 2)),
     "minimum": lambda: _prove(tc.min(A @ x)),
     "quotient": lambda: _prove(x[0] / x[1], x >= 0.1),
+    "cone without its sign": lambda: _prove(t, tc.quad_over_lin(x, t) <= t, variables=[x, t]),
+    "sign from an equality": lambda: _prove(tc.quad_over_lin(x, t), t == 1, variables=[x, t]),
+    "one sign of two": lambda: _prove(
+        tc.sum(tc.quad_over_lin(X, s, axis=1)), s[:2] >= 0, variables=[X, s]
+    ),
+    "over a convex": lambda: _prove(tc.quad_over_lin(x, tc.exp(t)), t >= 0, variables=[x, t]),
+    "linear over linear": lambda: _prove(x[0] / t, x >= 0, t >= 0, variables=[x, t]),
+    "minus quadratic over linear": lambda: _prove(
+        -tc.quad_over_lin(x, t), t >= 0, variables=[x, t]
+    ),
     "logdet without its constraint": lambda: _prove(-tc.logdet(tc.ldl(S)), variables=[X]),
     "plus logdet": lambda: _prove(tc.logdet(tc.ldl(S)), tc.matrix_ge(S, 0), variables=[X]),
     "bilinear matrix inequality": lambda: _prove(
@@ -86,6 +107,11 @@ def test_reason_names_the_parameters() -> None:
     other = tc.variable("other")
     (reason,) = _prove(w * tc.sum_squares(x) + weight * other * tc.sum_squares(A @ x)).reasons
     assert reason.endswith("nonneg=True: other, w")
+
+
+def test_reason_names_the_missing_sign() -> None:
+    (reason,) = _prove(tc.quad_over_lin(x, t), variables=[x, t]).reasons
+    assert "add the constraint that it is >= 0" in reason
 
 
 def test_random_expressions_that_are_proved_are_convex() -> None:
@@ -179,6 +205,28 @@ def test_linear_program_with_free_variables(backend, tmp_path) -> None:
     np.testing.assert_allclose(errors[-4:], outputs["t"], atol=1e-4)
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_cone_with_quad_over_lin(backend, tmp_path) -> None:
+    """The distance from a point to a halfspace, as a norm written with quad_over_lin: recognized as
+    convex, and solved to a tight tolerance; also when the distance is 0."""
+    c = tc.variable("c", 3)
+    solver_class = tc.optimize(
+        t, [x, t], [tc.quad_over_lin(x - c, t) <= t, t >= 0, tc.sum(x) >= 3],
+        parameters=[c], outputs={"x": x, "t": t}, backend=backend,
+        options=tc.OptimizeOptions(
+            verbose_level=0, gradient_tolerance=1e-8, equalities_tolerance=1e-8, gap_tolerance=1e-8
+        ),
+        classname="convex_cone", folder=_folder(backend, tmp_path),
+    )  # fmt: skip
+    assert solver_class.convexity.convex, solver_class.convexity.reasons
+    solver = solver_class()
+    for point, distance in ((np.zeros(3), np.sqrt(3)), (np.full(3, 2.0), 0.0)):
+        solver.set(c=point, x=np.full(3, 1.5), t=5.0)
+        assert solver.solve(max_iter=100).success
+        outputs = solver.get_outputs()
+        np.testing.assert_allclose(outputs["t"], distance, atol=1e-6)
+
+
 def test_reported_and_printed(tmp_path, capsys) -> None:
     """The outcome is in the dictionaries of the solver and of the result, and printed when the solver
     is built or loaded, with the progress of the build; silent below ``verbose_level`` 2."""
@@ -223,3 +271,52 @@ def test_declarations_and_options() -> None:
         options=tc.OptimizeOptions(verbose_level=0, convexity="assume"),
     )  # fmt: skip
     assert assumed.convexity.convex and not assumed.options.check_inertia
+
+
+def test_the_affine_step_is_the_default_of_convex_problems() -> None:
+    """``affine_step=None`` becomes ``True`` only where the problem is known to be convex and the
+    loop has the step; a value given is kept."""
+    x = tc.variable("x", 2)
+    convex, nonconvex = tc.sum_squares(x - 2), tc.sum(tc.cos(x))
+
+    def affine_step(
+        objective: tc.Expression, extra: Sequence[object] = (), **options: object
+    ) -> bool:
+        solver = tc.optimize(
+            objective,
+            [x],
+            [x >= 0, x <= 1, *extra],
+            outputs={"x": x},
+            options=tc.OptimizeOptions(verbose_level=0, **options),
+        )
+        return solver.options.affine_step
+
+    assert affine_step(convex) is True
+    assert affine_step(convex, affine_step=False) is False
+    assert affine_step(convex, convexity="ignore") is False
+    assert affine_step(convex, line_search="filter") is False
+    assert affine_step(nonconvex) is False
+    matrix = tc.matrix_ge(tc.diag(x), tc.eye(2, 2) * 0.1)
+    assert affine_step(convex, extra=[matrix]) is True
+    assert affine_step(nonconvex, affine_step=True) is True
+    assert affine_step(nonconvex, convexity="assume") is True
+    assert tc.MinmaxOptions().affine_step is False
+    assert tc.EquilibriumOptions().affine_step is False
+
+
+@pytest.mark.skipif(not find_spec("jax"), reason="needs JAX")
+def test_the_jax_backend_has_no_affine_step_by_default() -> None:
+    """Its loop has none, so a convex problem is solved without it."""
+    x = tc.variable("x", 2)
+    solver_class = tc.optimize(
+        tc.sum_squares(x - 2),
+        [x],
+        [x >= 0, x <= 1],
+        outputs={"x": x},
+        options=tc.OptimizeOptions(verbose_level=0),
+        backend="jax",
+    )
+    assert solver_class.options.affine_step is False
+    solver = solver_class()
+    solver.set(x=np.full(2, 0.5))
+    assert solver.solve().success

@@ -98,7 +98,8 @@ The arguments of :func:`~pytenscalc.solvers.optimize_solver.optimize` are:
 ``backend``
    The type of code to generate: ``"python"`` (the default), ``"python-sparse"``,
    ``"python-scipy"``, ``"c"`` or ``"c-blocks"`` (see `Types of code`_). Start with
-   ``"python"`` while the problem changes, and switch to ``"c"`` once it works and speed matters.
+   ``"python"`` while the problem changes, and switch to ``"c-blocks"`` once it works and speed
+   matters (on small problems, try ``"c"`` too).
 
 ``classname``
    The name of the class, and of the generated files (default ``"Optimizer"``).
@@ -190,7 +191,8 @@ methods (from :class:`~pytenscalc.solvers.optimize_solver.OptimizerMixin` and th
 
 ``get_parameters()``
    Everything that defines a run of the solver, as a dictionary of plain values, for logging: the
-   generator, backend and version, the options, the sizes, the shapes of the variables and
+   generator, backend and version, the options, with the values used where the solver chooses them
+   (``affine_step``, for example), the sizes, the shapes of the variables and
    parameters, the names of the outputs, the problem's expressions (by their structural hashes),
    how the C code was built, and the arguments of the last ``solve``. The values of the
    parameters are not included.
@@ -200,20 +202,22 @@ The method ``solve`` returns a :class:`~pytenscalc.solvers.result.SolveResult`. 
 and :ref:`optimization-when-a-solve-fails` what to do. The rest of this paragraph is the full list, for
 reference. The reason is one :class:`~pytenscalc.solvers.result.ExitReason`: ``SUCCESS``,
 ``VIOLATED_INEQUALITIES``, ``NEGATIVE_DUAL``, ``NAN``, ``MAX_ITERATIONS``, ``WRONG_INERTIA`` (the point
-found is stationary but not a minimum, see `Second-order conditions`_), ``ZERO_COST`` (the option
-``scale_cost`` with a cost that is 0 at the start) or ``LOCALLY_INFEASIBLE`` (the option
-``line_search="filter"``, at a point that violates the equalities, when none near it violates them
+found is stationary but not a minimum, see `Second-order conditions`_), ``CANNOT_SCALE_COST`` (the option
+``scale_cost`` divides by the cost at the start, which is 0; without the option, such a cost is no
+problem) or ``LOCALLY_INFEASIBLE`` (with
+``line_search="filter"``, the default on nonconvex problems, at a point that violates the equalities, when none near it violates them
 less). The other fields tell how far the
 solver got, at its last point:
 
 - ``iterations``, the number of Newton steps, and ``time``, in seconds;
 - ``gradient``, how far the point is from satisfying the :term:`optimality conditions <first-order
-  optimality conditions>`: above ``gradient_tolerance`` (the option, ``1e-4`` by default), it is not yet at
-  a minimum;
+  optimality conditions>`: above ``gradient_tolerance`` (the option, ``1e-4`` by default, or, with
+  ``scale_cost``, the field of that name, which is the option scaled as the cost), it is not yet at a
+  minimum;
 - ``equalities``, the largest violation of an equality, which must fall below ``equalities_tolerance``
   (``1e-4``);
 - ``gap``, the :term:`duality gap`, which tells how far the solver still is from the exact solution, and
-  ``gap_tolerance``, the value at which it stops;
+  ``gap_tolerance``, the value at which it stops (the option, unless the cost is very large);
 - ``mu``, the barrier parameter, and ``step``, the length of the last step: below about 0.1, the solver
   has stalled;
 - ``regularization``, the multiple of the identity added to the Hessian (and ``regularization_max``, the
@@ -290,7 +294,7 @@ stops when no nearby point is better.
      - What to try first
    * - ``VIOLATED_INEQUALITIES``, 0 iterations
      - The initial value violates an inequality or lies on its boundary.
-     - Start strictly inside every inequality, or move the inequality onto a slack variable
+     - Start strictly inside every inequality, or build the solver with ``slack_inequalities=True``
        (:ref:`optimization-slack-start`).
    * - ``VIOLATED_INEQUALITIES``, later
      - During the solve, a trial point reached or crossed the boundary of an inequality.
@@ -325,6 +329,13 @@ stops when no nearby point is better.
        still decreases in some direction from there.
      - Start from another point. If you minimize what you meant to maximize, change the sign of the
        cost. (More in `Second-order conditions`_.)
+   * - ``CANNOT_SCALE_COST``
+     - With the option ``scale_cost``, the cost is 0 at the start, so no factor can scale it.
+     - Start from another point, add a constant to the cost, or leave out ``scale_cost``.
+   * - ``LOCALLY_INFEASIBLE``
+     - With ``line_search="filter"``, no point near the last one violates the equalities less.
+     - Check whether the constraints can hold together, by solving with a cost of 0 from several
+       starts. If they can, solve from another start.
    * - ``SUCCESS``, but not the expected answer
      - On a nonconvex problem, the solver finds a local minimum near the start.
      - Solve from several starts far apart and keep the solution of lowest cost, or try a larger
@@ -366,7 +377,8 @@ When the first try does not help:
 6. Solve again with ``mu0`` over several decades (0.01 to 100). The argument ``mu0`` sets how
    cautiously the solver starts: a large ``mu0`` (10 to 100) first pushes the point far from every inequality's
    boundary, toward the middle of the allowed region, so the solve depends less on where it
-   started, which helps on nonconvex problems started far from the solution. A start taken from a
+   started, which helps on problems started far from the solution: on 62 small convex quadratic programs of a
+   standard collection, ``mu0=100`` takes 35% fewer Newton steps than the default 1. A start taken from a
    previous solution (a :term:`warm start`) needs a small ``mu0`` (0.01), or the solver first moves away
    from it.
 7. Look at the magnitudes of the variables, of the gradient of the cost and of the equalities at
@@ -460,12 +472,13 @@ of the TensCalc paper, with the changes listed in :doc:`../differences`.
 
 .. _optimization-affine-step:
 
-By default, :math:`\mu` decreases by a fixed rule after each step. With ``affine_step=True``, each
+The affine step is a second way to decrease :math:`\mu`, which the solver uses by default when it knows
+that the problem is convex. Without it, :math:`\mu` decreases by a fixed rule after each step. With it, each
 iteration first computes the *affine direction*, the Newton direction with :math:`\mu = 0`, and the
 duality gap that a step along it would reach; the less that step would close the gap, the less
-:math:`\mu` decreases. When that step is short (below half of ``max_step``), the gap it predicts
-is unreliable, and :math:`\mu` is updated after the step as without the :term:`affine step`; so it is
-while the equalities do not yet nearly hold. The step is then taken along the Newton direction for that :math:`\mu`, with
+:math:`\mu` decreases. When that step is short (below half of ``max_step``), or while the
+equalities do not yet nearly hold, the predicted gap can only raise :math:`\mu`, which moves the
+iterates away from the boundary, and :math:`\mu` is updated after the step as without the :term:`affine step`. The step is then taken along the Newton direction for that :math:`\mu`, with
 a second-order correction from the affine direction (Mehrotra's predictor-corrector method). On the
 examples and benchmarks of the repository, it usually takes 1.5 to 3 times fewer Newton steps on
 problems with scalar inequalities, each of which costs 1.1 to 2.1 times as much, so most of those
@@ -473,14 +486,21 @@ solves are faster, but not all; it helps less with matrix inequalities, and it f
 of a nonconvex game that the default solves
 (:ref:`the measurements <measurements-affine>`).
 
-The default is therefore the more robust choice, and ``affine_step=True`` is worth trying when a
-problem is solved many times (a closed loop, for example), after checking that it solves the same
-instances, and faster.
+On 62 small convex quadratic programs of a standard collection, the solvers with the affine step solve
+all 62, and those without it 58 (within 500 Newton steps). So ``tc.optimize`` takes the affine step by default when it proves that
+the problem is convex, or when ``convexity="assume"`` says so (:ref:`optimization-options`). The
+exceptions are the :term:`backend` ``"jax"`` and ``line_search="filter"``, which do not have it. Elsewhere it is
+off, the more robust choice. ``affine_step=True`` or ``affine_step=False`` overrules this: when a
+problem is solved many times (a closed loop, for example), try both, and check that they solve the
+same instances. The build says when the affine step is on, and so does
+``Solver.options.affine_step``. The options in ``solver.get_parameters()`` are those used too, so a log
+tells what each run did.
 
 .. _optimization-filter:
 
-By default, the step is the longest one that keeps the inequalities, whatever it does to the cost and to
-the equalities. With ``line_search="filter"``, the line search is that of Ipopt: a step must also
+The option ``line_search`` says how the solver chooses the length of a step. With ``"distance"``, the
+step is the longest one that keeps the inequalities, whatever it does to the cost and to
+the equalities. With ``"filter"``, the line search is that of Ipopt: a step must also
 reduce enough either the cost (with the barrier) or the violation of the equalities, and it is halved
 until it does. It also shortens the steps that leave the domain of a function, such as the logarithm
 of a variable that no inequality keeps positive.
@@ -492,12 +512,18 @@ problem may have no feasible point, or the solve may need another start. The gen
 computations of this second optimization too, which share the Newton system of the first: with
 equalities, it is up to 1.4 times as long.
 
-On 355 small nonconvex programs of MINLPLib, it solves 335, the default 298
-and Ipopt 332, and it takes about half the default's Newton steps where both succeed, each up to 1.3
-times as long. It is worth trying when a nonconvex problem
-does not converge or takes many steps. It runs only with the loop in Python (``loop="python"``,
-slower than the loop in C on small problems), without matrix inequalities and without
-``affine_step=True``.
+On 355 small nonconvex programs of MINLPLib, the filter solves 333 on ``"c-blocks"``, ``"distance"`` 296
+and Ipopt 332. So ``tc.optimize`` takes the filter by default, unless it recognizes the problem as
+convex, where every step already leads toward the solution. It keeps ``"distance"`` also where the filter
+cannot be used: with matrix inequalities, with ``affine_step=True`` or a ``regularization`` other than
+the default, and on the backend ``"jax"``, which runs the filter only on request
+(``line_search="filter"``) and with the loop in Python. The build says when the filter is on, and
+``Solver.options.line_search`` holds the choice made.
+
+``line_search="distance"`` is worth trying when a nonconvex problem that the filter solves must be
+solved faster, or built faster. The filter takes fewer Newton steps, or as many, but each
+costs more: on the nonconvex problems of the examples, its solves take from 0.7 to 3.1 times as long as
+those of ``"distance"``, and its builds up to 1.5 times.
 
 On a nonconvex problem, the solver seeks a local minimum but does not guarantee one. When the Hessian
 has zero or negative curvature in a direction that the constraints allow, it adds a larger multiple of the
@@ -545,7 +571,9 @@ The accuracy of the solution and what the solver prints.
    * - ``gap_tolerance``
      - ``1e-5``
      - How close to the exact solution to get when inequalities limit it: smaller is more accurate.
-       Precisely, the :term:`duality gap` below which the optimization ends.
+       Precisely, the :term:`duality gap` below which the optimization ends. With a very large cost
+       (above ``1e7``, by default), rounding can keep the gap above it, so a gap of ``1e-12`` times the
+       cost is accepted too.
    * - ``verbose_level``
      - ``2``
      - 0 and 1 silent (TensCalc's level 1 only adds the solve time, which pyTensCalc always
@@ -567,6 +595,10 @@ refer to `The method`_. This table can be skipped on a first read.
    * - ``scale_inequalities``
      - ``True``
      - Multiply each inequality by a constant so that it starts at :math:`1 \ge 0`.
+   * - ``slack_inequalities``
+     - ``False``
+     - Move each inequality onto a new variable, so that the initial value may violate it. Only in
+       ``tc.optimize`` (:ref:`how, and at what price <optimization-slack-start>`).
    * - ``scale_cost``
      - ``0.0``
      - When nonzero, multiply the cost by a constant so that it starts at this value (the cost
@@ -592,16 +624,19 @@ refer to `The method`_. This table can be skipped on a first read.
        solves; try it only when the default converges slowly
        (:ref:`the measurements <measurements-coupled>`).
    * - ``line_search``
-     - ``"distance"``
+     - ``None`` (``"distance"`` in ``tc.equilibrium`` and ``tc.minmax``)
      - How the length of a step is chosen: ``"distance"``, the longest that keeps the inequalities, or
-       ``"filter"``, as Ipopt, one that also improves the cost or the equalities. The second is only
+       ``"filter"``, as Ipopt, one that also improves the cost or the equalities. By default,
+       ``tc.optimize`` takes the filter, unless it recognizes the problem as convex or the filter
+       cannot be used; the second is only
        in ``tc.optimize`` (:ref:`what it does and needs <optimization-filter>`).
    * - ``affine_step``
-     - ``False``
+     - ``None`` (``False`` in ``tc.equilibrium`` and ``tc.minmax``)
      - When ``True``, each iteration first computes the *affine step*, along the Newton direction
        with :math:`\mu = 0`, without taking it, sets :math:`\mu` from the duality gap it would reach, and then steps
        along a corrected direction (Mehrotra's predictor-corrector method). It usually saves
-       Newton steps, but fails on some problems where the default succeeds
+       Newton steps, but fails on some nonconvex problems that are solved without it.
+       With ``None``, it is ``True`` only where the problem is known to be convex
        (:ref:`its effect <optimization-affine-step>`).
    * - ``affine_exponent``
      - ``3``
@@ -623,7 +658,7 @@ refer to `The method`_. This table can be skipped on a first read.
        programs, the affine step with neither option solved 158, with this one 198, and with
        ``weight_correction`` all 200.
    * - ``regularization``
-     - ``"inertia_refinement"`` (``"fixed"`` in ``tc.minmax``, ``"none"`` in ``tc.equilibrium``)
+     - ``"inertia_refinement"`` (``"none"`` in ``tc.equilibrium``)
      - Keeps each step computable and pointing downhill, by adding small numbers to the diagonal of
        the :term:`Newton matrix`: a multiple of the identity for the Hessian and one for the
        equalities. ``"none"`` adds none, and fails when the matrix then has a zero pivot; ``"fixed"``
@@ -639,10 +674,12 @@ refer to `The method`_. This table can be skipped on a first read.
        ``"curvature"`` on 57. On convex problems the three find the same
        solutions, and on those recognized as such (`Convex problems`_) each step takes about as long
        with either; elsewhere, ``"curvature"`` can save up to 30% of the time of each step.
-       ``tc.equilibrium`` takes only ``"none"``, and ``tc.minmax`` all but ``"curvature"``: both
-       ``"inertia_refinement"`` and ``"inertia"`` solve the min-max MPC-MHE examples, at about twice
-       the time per Newton step of ``"fixed"``, but ``"inertia"`` took 4 times as many steps on one
-       of them.
+       ``tc.equilibrium`` takes only ``"none"``, and ``tc.minmax`` all but ``"curvature"``. On
+       320 small random games, ``"inertia_refinement"`` solved all and ``"fixed"`` 274, which fails
+       on nonconvex costs. On the min-max MPC-MHE examples, where both solve every problem of the
+       closed loops, ``"fixed"`` takes 0.4 to 0.6 times the time per Newton step, so it is worth
+       trying in a controller that must be fast; ``"inertia"`` took 4 times as many steps on one of
+       them.
    * - ``check_inertia``
      - ``True``
      - At the exit, check the :term:`second-order conditions` from the inertia of the Newton matrix, and
@@ -651,9 +688,12 @@ refer to `The method`_. This table can be skipped on a first read.
    * - ``regularization_tolerance``
      - ``1e-6``
      - The solver only stops once the multiple added to the Hessian is below this value.
+   * - ``regularization_tolerance_max``
+     - ``1e-6``
+     - Only in ``tc.minmax``: the same for the multiple of the maximizer's Hessian.
    * - ``repel_wrong_inertia``
      - ``False``
-     - Only in ``tc.minmax``, with ``regularization="inertia_refinement"``: push the iterates away from a stationary point that
+     - Only in ``tc.minmax``, with ``regularization="inertia_refinement"``, its default: push the iterates away from a stationary point that
        is not a local min-max, where they could otherwise stay until ``max_iter``. The solver never
        reports such a point as a solution, with or without this option. It costs a few more
        factorizations in some steps, and found no more solutions in our tests: try it when a min-max
@@ -681,6 +721,10 @@ refer to `The method`_. This table can be skipped on a first read.
        ``"curvature"``, and the solver can then stop at a maximum or a saddle point of a problem that
        is not convex. On the C backends, see also ``lu_pivot_threshold`` and ``typical_instance`` in
        `Nash equilibria`_. ``tc.equilibrium`` has its own values.
+   * - ``lu_refinement_tolerance``
+     - ``1e-8``
+     - With ``factorization="lu"``: refine a direction only while its error, relative to the right-hand
+       side of the Newton system, is above this value (at most ``lu_refinement_steps`` times).
    * - ``convexity``
      - ``"detect"``
      - Whether to leave out the checks that only nonconvex problems need. With ``"detect"``, the
@@ -765,15 +809,16 @@ time per Newton step, not the steps the solver takes (except, by rounding, the r
        ``["graph"]["rewrites"]``, how many rounds ran, why they stopped and which round found
        the chosen forms.
    * - ``rewrite_objective``
-     - ``"operations"``
+     - ``"estimated_operations"``
      - What the choice among those forms minimizes. Three estimates, made before any code
-       exists: ``"operations"`` (arithmetic operations), ``"memory"`` (entries stored) and
-       ``"code"`` (nodes of the graph). They can disagree: a form
-       with fewer operations can need more memory. For speed, keep ``"operations"``: on 26 problems, the
-       two others took 0.93 to 1.16 times its time per Newton step on 22, and 3.5 to 14 times on four. ``"smallest_memory"`` and ``"shortest_code"``
-       instead generate the code with each estimate and keep the one with the fewest memory
-       slots (entries on the Python backends) or the shortest source, at the price of three more
-       code generations; ``code_statistics["rewrite_choice"]`` gives the numbers.
+       exists: ``"estimated_operations"`` (arithmetic operations), ``"estimated_memory"`` (entries
+       stored) and ``"estimated_code_size"`` (nodes of the graph). They can disagree: a form with
+       fewer operations can need more memory. For speed, keep the default: on 26 problems, the two
+       others took 0.93 to 1.16 times its time per Newton step on 22, and 3.5 to 14 times on four.
+       ``"measured_memory"`` and ``"measured_code_size"`` instead generate the code with each
+       estimate and keep the one with the fewest memory slots (entries on the Python backends) or
+       the shortest source, at the price of three more code generations;
+       ``code_statistics["rewrite_choice"]`` gives the numbers.
    * - ``precision``
      - ``"double"``
      - The number format of the generated computations: ``"double"`` (64-bit floating point,
@@ -787,7 +832,7 @@ time per Newton step, not the steps the solver takes (except, by rounding, the r
        and returns float64 arrays either way. With ``"mixed"``, only the most costly part of each
        iteration, the factorization of the Newton matrix and the solves with it, is in single
        precision, so the solver can reach tolerances that ``"single"`` does not. It suits
-       ``tc.optimize`` best with ``regularization="inertia_refinement"``, and ``tc.minmax`` without it. On
+       ``tc.optimize`` best with ``regularization="inertia_refinement"``, and ``tc.minmax`` with ``"fixed"``. On
        the processor tried it is at most 1.25 times faster than double, and problems that need
        the most accuracy still fail. With ``"single"`` and ``"mixed"``, the initial multiples of
        the identity are ``1e-6`` instead of ``1e-9``.
@@ -807,6 +852,9 @@ the ones most users need; the others serve to inspect the method.
 
 ``nu1_``, ``nu2_``, ...
    Dual variables of the equality constraints, in the same way.
+
+``slack1_``, ``slack2_``, ...
+   With ``slack_inequalities=True``, the slack variables of the inequality constraints, in the same way.
 
 ``Lambda1_``, ``Lambda2_``, ...
    Dual matrices of the matrix inequalities, in the same way, with the shapes of the matrices
@@ -876,18 +924,19 @@ move without breaking the active constraints, the cost curves upward.
 The solver stops at a point that satisfies the first-order conditions. On a nonconvex problem such a
 point can be a saddle point or a maximum, not a minimum, and the first-order conditions alone do not
 tell them apart. The adjustment of the multiples of the identity added to the Hessian steers the
-optimization solver toward local minima (see `The method`_), but the min-max solver
-does not adjust them by default, nor do solvers built with ``regularization="fixed"``. With
+optimization solver toward local minima, and the min-max solver toward local min-max points (see
+`The method`_), but not when they are built with ``regularization="fixed"``. With
 ``check_inertia=True``, the default of :func:`~pytenscalc.solvers.optimize_solver.optimize` and
 :func:`~pytenscalc.solvers.minmax_solver.minmax`, the solver also checks the second-order conditions when
 it exits (unless the problem was proved convex, see `Convex problems`_): the Hessian of the Lagrangian must be positive definite on the directions that keep the
 active constraints (for a min-max, also negative definite in the maximizer's variables). It reads
 them from the *inertia* of the last factorization of the Newton matrix: the numbers of positive and
 negative entries of the diagonal factor :math:`D` of its LDL factorization, which equal the numbers
-of positive and negative eigenvalues of the matrix. The solver has already computed them, so the
-check costs almost nothing when the solver runs; it adds 2 to 13% to the generated code. Entries of
-:math:`D` within :math:`10^{-9}` times the largest entry of the Newton matrix (for a min-max, of its
-rows of the primal variables) count as neither positive nor negative, so the flat directions of
+of positive and negative eigenvalues of the matrix. The check adds 2 to 13% to the generated code.
+With the default ``regularization``, it works whatever the scales of the cost and of
+the constraints, and takes more factorizations (up to three, or six with inequalities) only when the
+last one has the wrong inertia; so does ``"fixed"`` in ``tc.minmax``. With the other rules, it reads the last factorization. Entries of :math:`D` within :math:`10^{-9}` times the largest entry of the Newton matrix (for a min-max, of its
+rows of the primal variables) then count as neither positive nor negative, so the flat directions of
 convex problems pass; those that come from an equality, recognized by the huge entry of the
 opposite sign that each creates, do count. When the factorization itself fails (a zero pivot), the
 check cannot tell, and the solver says so in its printed summary instead of returning
@@ -896,7 +945,7 @@ instead of ``SUCCESS``, and the summary printed by the solver names the function
 the directions of wrong curvature, :func:`~pytenscalc.debugging.second_order.second_order_directions`
 (an example is in :doc:`debugging`).
 
-The check is local: a point that passes it is a local minimum (for a min-max, a local saddle point),
+The check is local: a point that passes it is a local minimum (for a min-max, a local min-max point),
 not necessarily a global one. In the example ``examples/disturbance_attenuation.py``, the min-max
 solution does not satisfy the first-order conditions in one region of the initial states, and there
 the check rejects the points where the solver stops; the example also compares each solution with the
@@ -920,8 +969,8 @@ minimum, so the solver needs no second-order conditions. When :func:`tc.optimize
 problem is convex, with the rules that CVXPY uses (*disciplined convex programming*): from the sign
 and the curvature of each operation, they find those of the whole expression. If it succeeds, the
 solver leaves out the check at the exit (`Second-order conditions`_) and the test, at each step, that
-it is heading to a minimum (the :term:`inertia`). On
-the benchmarks tried, this makes each Newton step 1.1 to 1.3 times faster and the code up to 19%
+it is heading to a minimum (the :term:`inertia`), and, with inequalities, takes the
+:term:`affine step` unless told otherwise (:ref:`its effect <optimization-affine-step>`). On the benchmarks tried, leaving out the inertia makes each Newton step 1.1 to 1.3 times faster and the code up to 19%
 smaller; the solution is the same.
 
 A weight whose value is not known when the code is generated may be negative, which would make a
@@ -959,6 +1008,9 @@ The attribute ``convexity`` of the class tells whether the proof succeeded and, 
    print(Shrink2.convexity.reasons)
    # ['weights of unknown sign; if nonnegative, declare them with nonneg=True: gain']
 
+A sum of squares divided by a variable, ``tc.quad_over_lin(z, t)``, is convex only where ``t`` is
+positive, so the rules accept it when the inequalities of the problem say so: add ``t >= 0``.
+
 The rules can miss a convex problem, never the opposite: for example, they do not know that ``z @ Q
 @ z`` is convex when ``Q`` is a parameter. The solver then keeps its checks, and works as well. If
 you know that the problem is convex, ``convexity="assume"`` leaves them out; if you are wrong, the
@@ -980,7 +1032,45 @@ Starting outside the inequalities
 
 The initial value must satisfy every inequality strictly, but the equalities need not hold at the
 start. So an inequality can be moved onto a new variable, a slack variable, tied to the original
-expression by an equality: the inequality :math:`F(x) > 0` becomes
+expression by an equality. The option ``slack_inequalities=True`` of ``tc.optimize`` does it for every
+inequality, and chooses the start of the new variables. The projection of a point on the simplex, the
+example above, then starts from a point with an entry on the boundary, from which the first
+formulation stops at once:
+
+.. code-block:: python
+
+   ProjectionAnyStart = tc.optimize(
+       objective=J,
+       variables=[x],
+       constraints=[tc.sum(x) == 1, x >= 0],
+       parameters=[c],
+       outputs={"x": x, "J": J},
+       options=tc.OptimizeOptions(slack_inequalities=True, verbose_level=0),
+       backend="python",
+       classname="ProjectionAnyStart",
+   )
+
+   solver = ProjectionAnyStart()
+   solver.set(c=np.array([0.8, 0.6, -0.5]))
+   solver.set(x=np.array([0.5, 0.5, 0.0]))  # the last entry on the boundary of x >= 0
+   result = solver.solve(mu0=1.0, max_iter=50)
+   print(result.success, result.iterations)  # True 4
+   print(np.round(solver.get_outputs()["x"], 4))  # [0.6 0.4 0. ]
+
+The price is a larger Newton matrix, with one more variable and one more equality per entry of the
+inequalities, and the start can be farther from the solution, so the solver may need more iterations.
+Three more things to know:
+
+- the inequalities hold only at the solution, up to ``equalities_tolerance``, and not at each
+  iteration. If the cost has, for example, the logarithm of a quantity that an inequality keeps
+  positive, that quantity must still be positive at the start, and stay so;
+- a curved inequality, such as :math:`\|y\|_2^2 \le 1`, becomes a curved equality, so a convex problem
+  is no longer treated as one (:ref:`why it matters <optimization-affine-step>`). With
+  ``convexity="assume"``, a curved inequality is therefore an error, explained below;
+- matrix inequalities do not change: the start must still satisfy them.
+
+To do it by hand, for some of the inequalities only, or to choose the start of the slacks, replace the
+inequality :math:`F(x) > 0` by
 
 .. math::
 
@@ -988,9 +1078,8 @@ expression by an equality: the inequality :math:`F(x) > 0` becomes
 
 and only :math:`s` must start inside its inequality. Start :math:`s` at :math:`F(x)`, the value it
 will take, wherever that is positive, so that the equality already holds there; elsewhere, where
-:math:`x` starts on the boundary or outside, any positive value will do. In the example of the
-simplex above, the slack ``s`` takes over the inequality :math:`x \ge 0`, and the solver now starts
-from a point with an entry on the boundary, from which the first formulation stops at once:
+:math:`x` starts on the boundary or outside, any positive value will do (the option takes 0.01). In
+the same example, the slack ``s`` takes over the inequality :math:`x \ge 0`:
 
 .. code-block:: python
 
@@ -1013,13 +1102,29 @@ from a point with an entry on the boundary, from which the first formulation sto
    solver.set(x=x0)
    solver.set(s=np.where(x0 > 0, x0, 0.1))  # s = x where x > 0, else a positive value
    result = solver.solve(mu0=1.0, max_iter=50)
-   print(result.success, result.iterations)  # True 8
+   print(result.success, result.iterations)  # True 4
    print(np.round(solver.get_outputs()["x"], 4))  # [0.6 0.4 0. ]
 
 The same works for a nonlinear inequality, such as :math:`\|y\|_2^2 \le 1`, written as
-``1 - tc.sum(y * y) == t`` and ``t >= 0`` with a scalar slack ``t``. The price is a larger Newton
-matrix, with one more variable and one more equality per slack, and the start can be farther from
-the solution, so the solver may need more iterations.
+``1 - tc.sum(y * y) == t`` and ``t >= 0`` with a scalar slack ``t``.
+
+**Slacks and** ``convexity="assume"``. This option tells the solver that the problem is
+:term:`convex`, so that it leaves out its checks. With ``slack_inequalities=True``, it is accepted only
+when every inequality is linear in the variables, as bounds are: a linear inequality becomes a
+linear equality, and the problem stays convex. A curved inequality becomes a curved equality. The set
+of points that satisfy it is a curved surface, not a convex set, and until the solver converges the
+:term:`dual variable` of that equality can have either sign, so that the solver can see a valley where
+there is a ridge, with no check to notice it. The solver generator then stops with an error, which
+gives the numbers of the inequalities that it did not recognize as linear. There are two ways out:
+
+- leave out ``convexity="assume"``: the solver keeps its checks, at the price of a longer iteration;
+- add the slacks by hand, as above, to the linear inequalities only, and keep each curved inequality as
+  it is. The start must then be strictly inside the curved ones, but not the linear ones, and the problem
+  stays convex. This is also the way out when a linear inequality is not recognized as such.
+
+Nothing prevents you from adding a slack to a curved inequality by hand and still writing
+``convexity="assume"``; the solver takes your word for it, and can then fail to converge or stop at a
+point that is not a minimum.
 
 .. _optimization-smoothness:
 
@@ -1050,8 +1155,11 @@ constraints make the problem smooth, without losing convexity:
 
   .. math::
 
-     \min \bigl\{ v + f(x) : v \in \mathbb{R}, x \in \mathbb{R}^n, v > 0, v^2 \ge \|x\|_2^2,
-     F(x) \ge 0, G(x) = 0 \bigr\};
+     \min \bigl\{ v + f(x) : v \in \mathbb{R}, x \in \mathbb{R}^n, v > 0, v \ge \|x\|_2^2 / v,
+     F(x) \ge 0, G(x) = 0 \bigr\},
+
+  with the constraints ``v >= 0`` and ``tc.quad_over_lin(x, v) <= v``. The form
+  :math:`v^2 \ge \|x\|_2^2` has the same solutions, but pyTensCalc does not recognize it as convex;
 
 - a minimization with a 1-norm,
 
@@ -1142,8 +1250,8 @@ wrote them (``x1[1, 29]``, ``the equality constraints[0] at [1, 29]``):
   some arguments that are always positive, such as ``1 + 2 * a * (a - b) + b**2``. For those, say
   that the argument is nonnegative, which prevents the warning and changes nothing else:
   ``tc.sqrt(1 + 2 * a * (a - b) + b**2, nonneg=True)``. The build does not look at divisions, nor
-  at arguments that depend only on parameters. With ``line_search="filter"``, a step that leaves
-  the domain is shortened, so the solve may succeed in spite of the warning.
+  at arguments that depend only on parameters. With ``line_search="filter"``, the default on nonconvex
+  problems, a step that leaves the domain is shortened, so the solve may succeed in spite of the warning.
 
 A removable entry often marks a horizon one step too long (see `Issues met with MPC and MHE`_).
 
@@ -1533,8 +1641,7 @@ constraints of the minimizer cannot depend on :math:`d`. The arguments are ``obj
 ``min_variables``, ``max_variables``, ``min_constraints``, ``max_constraints``, and
 ``parameters``, ``outputs``, ``options`` (a :class:`~pytenscalc.solvers.options.MinmaxOptions`),
 ``backend``, ``classname``, ``folder`` and ``cache`` as for
-:func:`~pytenscalc.solvers.optimize_solver.optimize`. With ``regularization="inertia_refinement"`` (the default
-is ``"fixed"`` here), the solver adjusts the :term:`multiples of the identity` it adds to the :term:`Hessian` from the
+:func:`~pytenscalc.solvers.optimize_solver.optimize`. The solver adjusts the :term:`multiples of the identity` it adds to the :term:`Hessian` from the
 :term:`inertia` of the :term:`Newton matrix`, so that the Hessian is positive definite in :math:`u` and negative
 definite in :math:`d`. This solver implements the min-max method of Chinchilla, Yang and Hespanha
 only in part; :doc:`../differences` lists what is missing.
@@ -1555,7 +1662,7 @@ For :math:`f(u, d) = (u + d)^2 - 2 (d + 2)^2` with :math:`-1 \le d \le 1`, the m
        max_variables=[d],
        max_constraints=[d >= -1, d <= 1],
        outputs={"u": u, "d": d, "f": f},
-       options=tc.MinmaxOptions(verbose_level=0, regularization="inertia_refinement"),
+       options=tc.MinmaxOptions(verbose_level=0),
        classname="Saddle",
    )
    solver = Saddle()
@@ -1637,7 +1744,7 @@ in the outputs`_) returns the dual matrix of the constraint, which at the soluti
    print(result.iterations, outputs["t"] - values[-1])
    print(np.abs(outputs["Lambda"] - np.outer(vectors[:, -1], vectors[:, -1])).max())
 
-The solver takes 10 :term:`Newton steps <Newton step>`; the error of the eigenvalue is about 1e-6 and that of the dual
+The solver takes 11 :term:`Newton steps <Newton step>`; the error of the eigenvalue is about 1e-6 and that of the dual
 matrix 3e-6, of the order of the solver's tolerances.
 
 How the solver handles them
@@ -1685,10 +1792,11 @@ A strictly feasible start
 
 Options
    With ``same_step=False``, the dual matrices take a step of their own, halved from the
-   duals' largest step until they are positive definite. The :term:`affine step`
-   (``affine_step=True``, :ref:`optimization-options`) works with them, as the HKM direction
-   with :math:`\mu = 0` and its Mehrotra correction. Both save Newton steps on some semidefinite
-   problems and fail on others (:ref:`the measurements <measurements-semidefinite>`).
+   duals' largest step until they are positive definite. This saves Newton steps on some semidefinite
+   problems and fails on others. The :term:`affine step` works with matrix inequalities too, as the
+   HKM direction with :math:`\mu = 0` and its Mehrotra correction, and is the default when the problem
+   is known to be convex (``affine_step``, :ref:`optimization-options`). It saves Newton steps on all
+   the problems tried (:ref:`the measurements <measurements-semidefinite>`).
 
 Log-determinants
    A cost or constraint with ``tc.logdet(tc.ldl(X))`` (such as the volume of an ellipsoid) is a
@@ -1756,9 +1864,10 @@ time to build the class (generate and, for C, compile the code) and the time to 
    problems (option ``c_ldl_ordering``). A node with no rule for its blocks is written as scalar
    instructions, as on ``"c"``: the results are right but the code is larger, and the build warns
    with :class:`~pytenscalc.codegen.core.block_instructions.ScalarNodesWarning`. A constant
-   keeps its zeros (its pattern of nonzeros) when they form at most 16 blocks; beyond (a zero
-   diagonal larger than 9, a triangle larger than 16), it is one dense block, and its zeros are
-   computed and stored as values. When such a constant reaches a :term:`factorization`, whose fixed :term:`pivot`
+   keeps its zeros (its pattern of nonzeros) when the nonzeros form at most 16 blocks, or are at
+   most 30% of its entries in at most 5000 blocks (as a list of scattered coefficients);
+   otherwise (a zero diagonal larger than 9, a triangle larger than 16), it is one dense block, and
+   its zeros are computed and stored as values. When such a constant reaches a :term:`factorization`, whose fixed :term:`pivot`
    order then treats its zeros as nonzeros, the build warns with
    :class:`~pytenscalc.symbolic.constructors.ConstantZerosWarning`: pass the matrix as a parameter
    instead.
@@ -1790,17 +1899,17 @@ Timing and the choice of backend
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 In short: start with ``"python"`` or ``"python-scipy"`` while the formulation changes; use
-``"python-sparse"`` for small and medium sparse problems without a C compiler; use ``"c"`` for the
-fastest solves of small and mid-size problems, and ``"c-blocks"`` for large structured ones (MPC
-and MHE over long horizons); use ``"python-scipy"`` for problems too large to scalarize.
+``"python-sparse"`` for small and medium sparse problems without a C compiler; use ``"c-blocks"`` for
+fast solves of any size, and try ``"c"`` on small and mid-size problems, where it can be up to 1.3
+times faster; use ``"python-scipy"`` for problems too large to scalarize.
 
 The table summarizes the benchmarks of the repository (``benchmarks/README.md``: least squares with
 1-norms, MPC and MPC-MHE problems, on one laptop with an Intel Core i7). The build is the code
 generation and, for C, the compilation, paid once per problem, since the cache keeps the solver.
-The solve times are relative to those of ``"c"``, on four small problems: a dense least squares
-with bounds, and three sparse smoothing problems, of 200 measurements without constraints and of 200
-and 1000 measurements with sums of absolute values. The introduction compares some of them with other
-tools (:doc:`intro`).
+The solve times are relative to those of ``"c-blocks"``, the backend that covers every size, on four
+small problems: a dense least squares with bounds, and three sparse smoothing problems, of 200
+measurements without constraints and of 200 and 1000 measurements with sums of absolute values. The
+introduction compares some of them with other tools (:doc:`intro`).
 
 .. list-table::
    :header-rows: 1
@@ -1810,26 +1919,28 @@ tools (:doc:`intro`).
      - Build (s)
      - Solve
      - Use it for
-   * - ``"c"``
-     - 1.5-94
-     - the reference: 0.04 to 5 ms on the four problems
-     - repeated solves (MPC, estimation): solves in milliseconds
    * - ``"c-blocks"``
-     - 1.1-20
-     - 0.96 to 1.3 times the time of ``"c"``; 0.15 to 0.37 times on the largest MPC problems, per
-       Newton step
-     - large structured problems, whose code on ``"c"`` takes long to build
+     - 0.9-18
+     - the reference: 0.02 to 5 ms on the four problems
+     - repeated solves (MPC, estimation), of any size
+   * - ``"c"``
+     - 1.7-95
+     - 0.76 to 1.2 times the time of ``"c-blocks"``, the MPC problems included; 2.7 to 6.5 times
+       on the three slowest MPC problems, per Newton step
+     - repeated solves of small and mid-size problems; its code and its build time grow with the
+       problem
    * - ``"python-sparse"``
-     - 0.10-2.6
-     - 26 to 53 times the time of ``"c"``
+     - 0.12-2.8
+     - 30 to 56 times the time of ``"c-blocks"``
      - sparse problems without a C compiler
    * - ``"python-scipy"``
-     - 0.08-1.7
-     - 36 to 72 times the time of ``"c"``
+     - 0.11-1.6
+     - 26 to 79 times the time of ``"c-blocks"``
      - quick builds, problems too large to scalarize
    * - ``"python"``
-     - 0.10-0.47
-     - about 30 times the time of ``"c"`` on the dense problem, 66 to 5600 times on the sparse ones
+     - 0.12-0.46
+     - about 36 times the time of ``"c-blocks"`` on the dense problem, 110 to 6500 times on the sparse
+       ones
      - small dense problems, debugging
 
 One case is not in the table: a large problem with a dense block, such as the least squares of 10000
@@ -1861,6 +1972,93 @@ the solver generated.
 
    statistics = Projection.code_statistics
    print(statistics["graph"]["nodes"], statistics["graph"]["groups"]["count"])
+
+.. _optimization-from-c:
+
+Calling a solver from C
+~~~~~~~~~~~~~~~~~~~~~~~
+
+The backends ``"c"`` and ``"c-blocks"`` write the whole solver as two files, a C source and its
+header, which need neither Python nor any library besides C's own. A C or C++ program can therefore
+call the solver directly, for example the controller of a robot, or a program that solves a small
+problem many times: a call from Python costs a few microseconds more, which only matter when the
+solve itself is that short. If you only use solvers from Python, skip this section.
+
+First generate the files, with ``folder`` to choose where they go. The class name is the name of the
+files and the prefix of every function:
+
+.. code-block:: python
+
+   Closest = tc.optimize(
+       objective=tc.sum_squares(x - c),
+       variables=[x],
+       constraints=[tc.sum(x) == 1, x >= 0],
+       parameters=[c],
+       outputs={"x": x, "J": tc.sum_squares(x - c)},
+       options=tc.OptimizeOptions(verbose_level=0),
+       backend="c-blocks",
+       classname="closest",
+       folder="closest_files",
+   )  # writes closest_files/closest.c and closest_files/closest.h
+
+The program does what ``set``, ``solve`` and ``get_outputs`` do in Python. Save this one as
+``main.c`` in the same folder:
+
+.. code-block:: c
+
+   #include <stdio.h>
+   #include "closest.h"
+
+   static closest_state solver; /* everything the solver stores; no other memory is used */
+
+   int main(void)
+   {
+     double c[3] = {0.8, 0.6, -0.5}; /* the parameter */
+     double x[3] = {0.3, 0.3, 0.4};  /* where to start */
+     double J;
+     closest_result result;
+
+     closest_init(&solver); /* once, before anything else */
+     closest_set_c(&solver, c);
+     closest_set_x(&solver, x);
+     if (closest_solve(&solver, 1.0, 200, 1e-9, 1e-9, &result) != closest_SUCCESS) {
+       printf("not solved: reason %d\n", result.reason);
+       return 1;
+     }
+     closest__get_outputs(&solver, x, &J);
+     printf("x = %.4f %.4f %.4f, J = %.4f\n", x[0], x[1], x[2], J);
+     return 0;
+   }
+
+Compile the two C files together, here with ``cc`` on macOS or Linux, and run the program:
+
+.. code-block:: console
+
+   $ cc -O1 -o closest main.c closest.c -lm
+   $ ./closest
+   x = 0.6000 0.4000 0.0000, J = 0.3300
+
+What to know to write your own:
+
+- **Values** are arrays of ``double``. A matrix is stored row by row, as numpy does, with all its
+  entries, and a scalar is an array of one entry (pass its address).
+- **Parameters and variables** each have a function ``<classname>_set_<name>``. As in Python, set all
+  the parameters and a starting point before the first solve. The values stay, so before the next
+  solve set only what changes; the variables stay at the last solution, a good start for a similar
+  problem.
+- **The arguments of** ``<classname>_solve`` are those of ``solve`` in Python: ``mu0``, ``max_iter``
+  and the two values of ``initial_regularization``, whose defaults in Python are ``1.0``, ``200`` and
+  ``1e-9`` twice (C has no default values). It returns why it stopped, which is 0
+  (``<classname>_SUCCESS``) for a solution; the header lists the other reasons, and the fields of the
+  result (`The solver class`_ explains them).
+- **The outputs** are all written by one call, ``<classname>__get_outputs`` (with two underscores),
+  one argument per output, in the order of ``outputs``.
+- **Several solvers, or several threads.** All the values are in the ``<classname>_state``, so each
+  one is a solver of its own, and each thread can use its own. It can be large: make it ``static``, as
+  above, or let ``<classname>_create()`` allocate and initialize it, and ``<classname>_free`` release
+  it. The solves allocate no memory.
+- **Progress messages.** Compile with ``-D<CLASSNAME>_VERBOSE=2`` (the class name in capitals) to
+  print a summary of each solve, as in Python.
 
 The cache of generated solvers
 ------------------------------

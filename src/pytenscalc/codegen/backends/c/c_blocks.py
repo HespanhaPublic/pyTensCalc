@@ -834,7 +834,7 @@ def _folded_lines(fold: Fold | None, lines: list[tuple]) -> list[tuple]:
         dr, dc = (step[0], step[-1]) if two else (step[0], step[0])
         if count == 1:
             dr = dc = 0
-        for k, line in fold.lines(Line(r0, c0, dr, dc, count)):
+        for k, line in fold.lines(Line(r0, c0, dr, dc, count), limit=None):
             result.append(
                 (
                     (line.r0, line.c0) if two else (line.r0,),

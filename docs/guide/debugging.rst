@@ -20,7 +20,8 @@ that run its experiments.
 For experts, more on the second cause: solving linear equations by elimination divides by one number
 per unknown, the :term:`pivot`, and fails when a pivot is zero or nearly zero. The C
 :term:`backends <backend>` choose the order of the elimination when the code is generated, and the LDL
-of ``python-sparse`` does not change its order to avoid a small pivot, so some data can lead to one.
+of ``python-sparse`` does not change its order to avoid a small pivot, though it solves again in
+another order when the error is large, so some data can lead to one.
 On ``c-blocks``, a dense constant that contains zeros can also hide them from the choice of the
 order.
 

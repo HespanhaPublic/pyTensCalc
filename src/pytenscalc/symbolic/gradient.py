@@ -233,20 +233,22 @@ def _gradient_rule(
         a, b = operands
         ga = grad(a)
         gb = grad(b)
+        # a / b**2 is written (a / b) / b: the square of a large b overflows, and infinity over
+        # infinity is NaN; the quotient a / b is already computed
         if a.ndim == 0 and b.ndim == 0:
             k_labels = tuple(range(1, len(x_shape) + 1))
-            return ga / b - tprod(a, (), gb, k_labels) / (b * b)
+            return ga / b - tprod(a / b, (), gb, k_labels) / b
         if b.ndim == 0:
             i_labels = tuple(range(1, a.ndim + 1))
             k_labels = tuple(range(a.ndim + 1, a.ndim + len(x_shape) + 1))
-            return ga / b - tprod(a, i_labels, gb, k_labels) / (b * b)
+            return ga / b - tprod(a / b, i_labels, gb, k_labels) / b
         i_labels = tuple(range(1, b.ndim + 1))
         k_labels = tuple(range(b.ndim + 1, b.ndim + len(x_shape) + 1))
         if a.ndim == 0:
             return tprod(ga, k_labels, 1 / b, i_labels) - tprod(
-                gb, i_labels + k_labels, a / (b * b), i_labels
+                gb, i_labels + k_labels, a / b / b, i_labels
             )
         return tprod(ga, i_labels + k_labels, 1 / b, i_labels) - tprod(
-            a / (b * b), i_labels, gb, i_labels + k_labels
+            a / b / b, i_labels, gb, i_labels + k_labels
         )
     raise NotImplementedError(f"gradient of {kind} is not implemented")

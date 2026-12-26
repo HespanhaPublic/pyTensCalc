@@ -53,8 +53,9 @@ and the Hessian symbolically and solves with an interior-point method (described
   :ref:`optimization-smoothness`).
 
 **Convexity is not required.** pyTensCalc accepts nonconvex problems, as CasADi. It tries to prove a
-minimization convex, with CVXPY's rules, only to leave out checks that a convex problem does not need
-(:doc:`guide/optimization`, "Convex problems"). With its default options,
+minimization convex, with CVXPY's rules, to leave out checks that a convex problem does not need
+and to take the affine step, which usually saves Newton steps (:doc:`guide/optimization`, "Convex
+problems"). With its default options,
 the optimization solver seeks a local minimum, a point that satisfies the second-order conditions:
 whenever the Hessian has zero or negative curvature in a direction that the constraints allow, it
 adds a larger multiple of the identity to it (the option ``regularization``), so that its steps go
@@ -203,7 +204,8 @@ and the last control affect nothing in the cost; this is harmless here:
    outputs = solver.get_outputs()
    print(np.round(outputs["u"][:3], 4))  # [-1. -1. -1.]
 
-The class takes ``backend="c"`` for compiled code, the choice for repeated solves (see
+The class takes ``backend="c-blocks"`` (or ``"c"``, for small problems) for compiled code, the choice
+for repeated solves (see
 :doc:`guide/optimization`, "Types of code"); the default, ``"python"``, needs no compiler.
 
 **Warm starts.** The solver never changes the values it was given, so each ``solve`` starts from
@@ -266,6 +268,8 @@ none of this rewriting: the problem is solved as written, with its derivatives.
        :doc:`guide/optimization`, "Special variables in the outputs")
    * - ``cp.sum_squares(e)``, ``cp.quad_form(x, P)``
      - ``tc.sum_squares(e)``, ``tc.quad_form(x, P)`` (``tc.sum_squares(x, P)``)
+   * - ``cp.quad_over_lin(e, t)``
+     - ``tc.quad_over_lin(e, t)``, with the constraint ``t >= 0``, which CVXPY adds by itself
    * - ``cp.multiply(a, b)``, ``cp.square(e)``, ``a @ b``, ``cp.sum(e)``
      - ``tc.multiply(a, b)`` (``a * b``), ``tc.square(e)``, ``a @ b``, ``tc.sum(e)``
    * - ``cp.hstack``, ``cp.vstack``

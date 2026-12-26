@@ -359,6 +359,75 @@ class _Ranges:
         return [(node.operands[i], ends if scale > 0 else ends[::-1])]
 
 
+def _ranges_inside(
+    nodes: Sequence[Expression],
+    expressions: Sequence[Expression],
+    variables: Sequence[Expression],
+    inequalities: Sequence[Expression],
+    matrix_inequalities: Sequence[Expression],
+) -> _Ranges:
+    """The ranges of the nodes of a problem at the points that satisfy its inequalities.
+
+    Args:
+        nodes (Sequence[Expression]): the nodes, each after its operands.
+        expressions (Sequence[Expression]): as for :func:`unsafe_arguments`.
+        variables (Sequence[Expression]): as for :func:`unsafe_arguments`.
+        inequalities (Sequence[Expression]): as for :func:`unsafe_arguments`.
+        matrix_inequalities (Sequence[Expression]): as for :func:`unsafe_arguments`.
+
+    Returns:
+        _Ranges: the ranges, in its attribute ``known``.
+    """
+    ranges = _Ranges(variables)
+    # an inequality protects the functions in it: where it is NaN, the line search takes the point
+    # as outside, and shortens the step
+    protected = [
+        n.operands[0] for n in _nodes([*inequalities, *matrix_inequalities]) if _restricted(n)
+    ]
+    protected += _declared([*expressions, *inequalities, *matrix_inequalities])
+    with np.errstate(all="ignore"):
+        for _ in range(2):  # the second time, with the bounds of the first
+            ranges.compute(nodes)
+            for expression in [*inequalities, *protected]:
+                ranges.learn(expression, 0.0, np.inf)
+            for matrix in matrix_inequalities:
+                diagonal = np.where(np.eye(matrix.shape[0], dtype=bool), 0.0, -np.inf)
+                ranges.learn(matrix, diagonal, np.inf)
+        ranges.compute(nodes)
+    return ranges
+
+
+class NonnegativeExpressions:
+    """Tells which expressions of a problem its inequalities keep nonnegative. The ranges are
+    computed at the first question: most problems ask none.
+
+    Attributes:
+        problem (tuple[Sequence[Expression], ...]): the arguments of :func:`unsafe_arguments`.
+        ranges (_Ranges | None): the ranges, once computed.
+    """
+
+    problem: tuple[Sequence[Expression], ...]
+    ranges: _Ranges | None
+
+    def __init__(
+        self,
+        expressions: Sequence[Expression],
+        variables: Sequence[Expression],
+        inequalities: Sequence[Expression],
+        matrix_inequalities: Sequence[Expression] = (),
+    ) -> None:
+        self.problem = (expressions, variables, inequalities, matrix_inequalities)
+        self.ranges = None
+
+    def __call__(self, expression: Expression) -> bool:
+        """Whether every entry of an expression in the problem is nonnegative."""
+        if self.ranges is None:
+            expressions, _, inequalities, matrix_inequalities = self.problem
+            nodes = _nodes([*expressions, *inequalities, *matrix_inequalities])
+            self.ranges = _ranges_inside(nodes, *self.problem)
+        return bool((self.ranges.known[expression.key][0] >= 0).all())
+
+
 def unsafe_arguments(
     expressions: Sequence[Expression],
     variables: Sequence[Expression],
@@ -381,22 +450,7 @@ def unsafe_arguments(
     restricted = [node for node in nodes if _restricted(node)]
     if not restricted:
         return []
-    ranges = _Ranges(variables)
-    # an inequality protects the functions in it: where it is NaN, the line search takes the point
-    # as outside, and shortens the step
-    protected = [
-        n.operands[0] for n in _nodes([*inequalities, *matrix_inequalities]) if _restricted(n)
-    ]
-    protected += _declared([*expressions, *inequalities, *matrix_inequalities])
-    with np.errstate(all="ignore"):
-        for _ in range(2):  # the second time, with the bounds of the first
-            ranges.compute(nodes)
-            for expression in [*inequalities, *protected]:
-                ranges.learn(expression, 0.0, np.inf)
-            for matrix in matrix_inequalities:
-                diagonal = np.where(np.eye(matrix.shape[0], dtype=bool), 0.0, -np.inf)
-                ranges.learn(matrix, diagonal, np.inf)
-        ranges.compute(nodes)
+    ranges = _ranges_inside(nodes, expressions, variables, inequalities, matrix_inequalities)
     found = []
     for node in restricted:
         argument = node.operands[0]

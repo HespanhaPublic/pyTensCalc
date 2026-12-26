@@ -48,8 +48,8 @@ from sdp_common import plotting, run, solve
 import pytenscalc as tc
 
 DIMENSION = 3
-# the affine (predictor) step lowers the barrier parameter much faster than the default, which
-# takes over 100 Newton steps on this problem
+# the affine (predictor) step lowers the barrier parameter faster: 17 Newton steps instead of 25 on
+# the 50 points of the default size
 OPTIONS = tc.OptimizeOptions(verbose_level=0, affine_step=True)
 
 

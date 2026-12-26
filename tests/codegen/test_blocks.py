@@ -18,6 +18,7 @@ from pytenscalc.codegen.core.blocks import (
     BlockSparsity,
     block_sparsities,
     blocks_from_indices,
+    merge,
     union,
 )
 from pytenscalc.codegen.core.computation import Computation
@@ -229,8 +230,8 @@ def test_blocks_do_not_grow_with_the_sizes(name: str) -> None:
 
 
 def test_constants_scanned_when_few_blocks():
-    # a constant's nonzeros are its pattern when they form at most MAX_CONSTANT_BLOCKS blocks,
-    # else it is one dense block; True and False force either
+    # a constant's nonzeros are its pattern when they form at most MAX_CONSTANT_BLOCKS blocks (or
+    # are few: next test), else it is one dense block; True and False force either
     from pytenscalc.codegen.core.blocks import MAX_CONSTANT_BLOCKS
 
     x = tc.variable("x", 30, 30)
@@ -250,6 +251,111 @@ def test_constants_scanned_when_few_blocks():
         assert listed.nnz == np.count_nonzero(value)
         assert (len(listed.blocks) <= MAX_CONSTANT_BLOCKS) == scanned
         assert default.blocks == (listed.blocks if scanned else dense.blocks)
+
+
+def test_constants_with_few_nonzeros_keep_their_zeros(monkeypatch):
+    # scattered nonzeros, in many blocks: the pattern when they are few, in not too many blocks
+    from pytenscalc.codegen.core import blocks
+
+    rng = np.random.default_rng(0)
+    few = (rng.random((40, 50)) < 0.04) * 1.5
+    many = (rng.random((40, 50)) < 0.5) * 1.5
+
+    def nonzeros(value: np.ndarray) -> tuple[int, int]:
+        code = Computation()
+        x = tc.variable("x", 50)
+        code.declare_set(x)
+        code.declare_get([tc.constant(value) @ x], "get_all")
+        graph = code.graph()
+        k = next(i for i, node in enumerate(graph.nodes) if node.kind == "constant")
+        sparsity = block_sparsities(graph).sparsities[k]
+        return sparsity.nnz, len(sparsity.blocks)
+
+    nnz, count = nonzeros(few)
+    assert nnz == np.count_nonzero(few) and count > blocks.MAX_CONSTANT_BLOCKS
+    assert nonzeros(many) == (many.size, 1)
+    monkeypatch.setattr(blocks, "MAX_SPARSE_BLOCKS", count - 1)
+    assert nonzeros(few) == (few.size, 1)
+
+
+def test_merge_does_not_depend_on_the_order_of_the_blocks():
+    # single entries of a grid, shuffled, merge into the grid
+    rng = np.random.default_rng(0)
+    entries = [AffineBlock((2 * i, 3 * j)) for i in range(6) for j in range(8)]
+    expected = merge(entries)
+    assert len(expected) == 1 and expected[0].size == 48
+    for _ in range(3):
+        assert merge([entries[k] for k in rng.permutation(48)]) == expected
+
+
+def _random_blocks(rng: np.random.Generator, count: int) -> list[AffineBlock]:
+    """Disjoint blocks of a matrix of 12 x 12: runs along a row, a column or a diagonal."""
+    blocks: list[AffineBlock] = []
+    taken: set[tuple[int, ...]] = set()
+    for _ in range(count):
+        step = [(0, 1), (0, 2), (1, 0), (3, 0), (1, 1), (1, -1)][rng.integers(6)]
+        start = tuple(int(v) for v in rng.integers(0, 12, 2))
+        length = int(rng.integers(1, 6))
+        entries = [tuple(s + k * d for s, d in zip(start, step)) for k in range(length)]
+        if any(not (0 <= v < 12) for e in entries for v in e) or taken.intersection(entries):
+            continue
+        taken.update(entries)
+        blocks.append(AffineBlock(start, (step,), (length,)).normalized())
+    return blocks
+
+
+def _entries(blocks: list[AffineBlock]) -> list[tuple[int, ...]]:
+    return sorted(tuple(entry) for block in blocks for entry in block.subscripts().T.tolist())
+
+
+def test_union_and_merge_keep_the_entries_of_irregular_blocks():
+    # each entry of the operands once
+    rng = np.random.default_rng(0)
+    for _ in range(200):
+        groups = [_random_blocks(rng, 12) for _ in range(3)]
+        assert _entries(merge(groups[0])) == _entries(groups[0])
+        expected = sorted({entry for group in groups for entry in _entries(group)})
+        assert _entries(union(groups)) == expected
+
+
+def test_runs_that_share_a_value():
+    # the test that skips pairs of blocks with interleaved subscripts, against the listed values
+    from pytenscalc.codegen.core.blocks import Run, _share_value
+
+    rng = np.random.default_rng(0)
+
+    def values(run: Run) -> set[int]:
+        if isinstance(run, frozenset):
+            return set(run)
+        return {run[0] + k * run[1] for k in range(run[2])}
+
+    def random_run() -> Run:
+        if rng.random() < 0.3:
+            return frozenset(rng.integers(-20, 20, 4).tolist())
+        count = int(rng.integers(1, 9))
+        step = int(rng.choice([-7, -4, -3, -1, 1, 2, 3, 6, 8])) if count > 1 else 0
+        return int(rng.integers(-20, 20)), step, count
+
+    for _ in range(5000):
+        a, b = random_run(), random_run()
+        assert _share_value(a, b) == bool(values(a) & values(b)), (a, b)
+
+
+def test_meeting_finds_every_combination_with_a_common_entry():
+    # of the blocks of A[i, j] and B[j, k], those with a value of j in common
+    from pytenscalc.codegen.core.blocks import meeting
+
+    rng = np.random.default_rng(0)
+    for _ in range(50):
+        a, b = _random_blocks(rng, 10), _random_blocks(rng, 10)
+        found = list(meeting([a, b], [(0, 1), (1, 2)]))
+        assert found == sorted(found)
+        for i, first in enumerate(a):
+            columns = {j for _, j in _entries([first])}
+            for k, second in enumerate(b):
+                if columns & {j for j, _ in _entries([second])}:
+                    assert (i, k) in found
+    assert list(meeting([a, []], [(0, 1), (1, 2)])) == []
 
 
 def test_dense_constant_with_zeros_warns_before_a_factorization():

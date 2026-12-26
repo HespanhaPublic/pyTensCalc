@@ -104,8 +104,7 @@ def _substitute(
 def _rebuild(expression: Expression, operands: tuple[Expression, ...]) -> Expression:
     """Same operation as ``expression`` with new operands.
 
-    tprod and plus are rebuilt through their constructors, so their simplifications apply to the
-    new operands (e.g. a variable replaced by zeros).
+    The rules of tprod and plus apply to the new operands (e.g. a variable replaced by zeros).
 
     Args:
         expression (Expression): the original node.
@@ -114,18 +113,16 @@ def _rebuild(expression: Expression, operands: tuple[Expression, ...]) -> Expres
     Returns:
         Expression: the new node.
     """
-    from .arithmetic import _plus
-    from .tprod import _simplify
+    from .simplify import simplified
 
-    if expression.kind == "tprod":
-        return _simplify(
-            list(operands),
-            [list(labels) for labels in expression.op_parameters],
-            list(expression.shape),
-            list(expression.parameters),
+    if expression.kind in ("tprod", "plus"):
+        return simplified(
+            expression.kind,
+            expression.shape,
+            expression.parameters,
+            operands,
+            expression.op_parameters,
         )
-    if expression.kind == "plus":
-        return _plus(list(zip(operands, expression.op_parameters)), expression.shape)
     rebuilt = Expression(
         expression.kind,
         expression.shape,

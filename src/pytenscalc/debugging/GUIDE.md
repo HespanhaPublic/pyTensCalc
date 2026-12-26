@@ -55,16 +55,16 @@ print(result.as_dict())  # success, reason, iterations, time, the final values, 
 
 Its `reason` says why the solver stopped:
 
-| Reason                  | Meaning                                                                              | Next experiment                                                                                      |
-| ----------------------- | ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
-| `SUCCESS`               | the exit tests passed: a stationary point                                            | if it must be a minimum (or saddle), Step 4                                                          |
-| `VIOLATED_INEQUALITIES` | the inequalities are violated                                                        | with 0 iterations, the start is infeasible: fix it; later, Step 2 (where they became violated)       |
-| `NEGATIVE_DUAL`         | a dual variable became negative                                                      | Step 2, then Step 3 (a wrong direction makes the step overshoot)                                     |
-| `NAN`                   | NaN in the gradient or the Newton direction                                          | a NaN in the data or a function's value at the start; else a zero pivot: Step 3, then Step 5         |
-| `MAX_ITERATIONS`        | the iteration limit; `unmet` says what was left                                      | Step 2                                                                                               |
-| `WRONG_INERTIA`         | with `check_inertia`: stationary, not a local solution                               | Step 4: a saddle of a minimization, or a player who could still improve                              |
-| `ZERO_COST`             | with `scale_cost`: the cost is 0 at the start                                        | another start, a constant added to the cost, or no `scale_cost`                                      |
-| `LOCALLY_INFEASIBLE`    | with `line_search="filter"`: no point near the last one violates the equalities less | check with a cost of 0 and other starts whether the constraints can hold; if they can, another start |
+| Reason                  | Meaning                                                                              | Next experiment                                                                                                              |
+| ----------------------- | ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| `SUCCESS`               | the exit tests passed: a stationary point                                            | if it must be a minimum (or saddle), Step 4                                                                                  |
+| `VIOLATED_INEQUALITIES` | the inequalities are violated                                                        | with 0 iterations, the start is infeasible: fix it, or `slack_inequalities=True`; later, Step 2 (where they became violated) |
+| `NEGATIVE_DUAL`         | a dual variable became negative                                                      | Step 2, then Step 3 (a wrong direction makes the step overshoot)                                                             |
+| `NAN`                   | NaN in the gradient or the Newton direction                                          | a NaN in the data or a function's value at the start; else a zero pivot: Step 3, then Step 5                                 |
+| `MAX_ITERATIONS`        | the iteration limit; `unmet` says what was left                                      | Step 2                                                                                                                       |
+| `WRONG_INERTIA`         | with `check_inertia`: stationary, not a local solution                               | Step 4: a saddle of a minimization, or a player who could still improve                                                      |
+| `CANNOT_SCALE_COST`     | with `scale_cost`: the cost is 0 at the start                                        | another start, a constant added to the cost, or no `scale_cost`                                                              |
+| `LOCALLY_INFEASIBLE`    | with `line_search="filter"`: no point near the last one violates the equalities less | check with a cost of 0 and other starts whether the constraints can hold; if they can, another start                         |
 
 With `MAX_ITERATIONS`, `unmet` names the values that were still too large, and the values themselves
 (`result.gradient`, ...) say by how much:
@@ -124,7 +124,9 @@ Build the same problem on several backends, with the same data and start
 
 - `python`: dense numpy, factorizations solved with a pivoted LU (`np.linalg.solve`), chosen at run
   time. The reference for the linear algebra (`ldl_d`, for inertia, is LDL without pivoting).
-- `python-sparse`: QDLDL with its own ordering, no numerical pivoting; `splu` for LU.
+- `python-sparse`: QDLDL with its own ordering, without pivoting (after a zero pivot, a fixed
+  ordering); `splu` for LU. A solution with a large residual is computed again by an LU with
+  pivoting, here and in `python-scipy`.
 - `python-scipy`: SciPy's sparse matrices, QDLDL for LDL and `splu` for LU, chosen at run time; no
   scalarization, so it also builds problems too large for the others.
 - `c` and `c-blocks`: the pivot order fixed when the code is generated.
@@ -169,16 +171,18 @@ bit-identical from run to run.
   to 100) from the same starts; see "The barrier parameter's start" below.
 - **Scaling.** Variables, equalities or a cost of very different magnitudes can make the solve fail
   where a rescaled problem converges; see "Scaling" below.
-- `line_search="filter"` (only `tc.optimize`, with the loop in Python): the steps must also improve
-  the cost or the equalities, and stay in the domain of the functions, as in Ipopt. Try it when the
-  violation of the equalities grows on a nonconvex problem, or when the reason is `NAN` after a step
-  that leaves the domain of a logarithm or a square root. If it solves the problem and the default
-  does not, the steps are the cause, not the formulas.
+- `line_search` (only `tc.optimize`): with `"filter"`, the default unless the problem is recognized
+  as convex or the filter cannot be used, the steps must also improve the cost or the equalities,
+  and stay in the domain of the functions, as in Ipopt. With `"distance"`, they only keep the
+  inequalities. `solver.options.line_search` says which one was used; try the other. If the filter
+  solves the problem and `"distance"` does not (the violation of the equalities grows, or the reason
+  is `NAN` after a step that leaves the domain of a logarithm or a square root), the steps are the
+  cause, not the formulas.
 - `max_iter`: if the iterations converge slowly but steadily, a larger limit may be right. If they
   cycle, it will not help.
-- **The defaults differ by solver.** The optimization solver adjusts its multiples of the identity;
-  the min-max solver keeps them fixed by default (`regularization="fixed"`); the equilibrium solver
-  has none, and factors W with LU by default (`factorization="lu"`).
+- **The defaults differ by solver.** The optimization and min-max solvers adjust their multiples of
+  the identity (`regularization="inertia_refinement"`); the equilibrium solver has none, and factors
+  W with LU by default (`factorization="lu"`).
 
 ### The barrier parameter's start
 
@@ -203,13 +207,13 @@ along the central path the solve starts.
   `u0` (use it only when positive); compare it with the `mu0` that fails.
 - **Ipopt** starts at `mu_init = 0.1` and, by default (`mu_strategy=monotone`), decreases `mu` by
   `min(0.2 mu, mu^1.5)` once the barrier problem is solved to within a multiple of `mu`, the rule of
-  `tc.optimize`'s fast decrease (`tc.minmax` and `tc.equilibrium` compare the errors with fixed
-  thresholds). Its `mu_strategy=adaptive` chooses `mu` anew at each iteration (by default, by
-  minimizing a quality function of the linearized optimality conditions; or Mehrotra's probing, or
-  LOQO's rule from the spread of the products `lambda_i F_i`), falling back to the monotone rule
-  when progress stalls. It removes most of the dependence on `mu_init`. Ipopt also pushes the start
-  inside its bounds (`bound_push`, `bound_frac`) and starts the bound multipliers at 1, not at
-  `mu / F`.
+  `tc.optimize`'s fast decrease (`tc.minmax` has the same rule with its default `regularization`;
+  with the others, and in `tc.equilibrium`, the errors are compared with fixed thresholds). Its
+  `mu_strategy=adaptive` chooses `mu` anew at each iteration (by default, by minimizing a quality
+  function of the linearized optimality conditions; or Mehrotra's probing, or LOQO's rule from the
+  spread of the products `lambda_i F_i`), falling back to the monotone rule when progress stalls. It
+  removes most of the dependence on `mu_init`. Ipopt also pushes the start inside its bounds
+  (`bound_push`, `bound_frac`) and starts the bound multipliers at 1, not at `mu / F`.
 - **What was measured.** No single `mu0` suits every problem: a min-max MPC-MHE converged from all
   its cold starts only at 10, a minimum-volume ellipsoid most often at 0.01, an H-infinity norm at
   0.1 to 1; where every value converges, each decade of `mu0` costs about 3 more Newton steps. The
@@ -263,13 +267,13 @@ Variables and equalities are not scaled.
 - **The relative error** (`relative_direction_error=True`, with `regularization="curvature"` or
   `"inertia"`; the default rule does not use it) tests the direction's error relative to `|W| |dx|`
   and `|b|`. Try it when the absolute test raises the multiples although the direction is accurate.
-- **The default rule**, `regularization="inertia_refinement"` (the default of `tc.optimize`;
-  `tc.minmax` accepts it, but its default is `"fixed"`), does not raise the Hessian's multiple when
-  the direction is inaccurate: it scales the equalities' multiple per row, lowers it with the
-  barrier parameter, and refines the direction. On the information trajectory
-  (`examples/semidefinite/information_trajectory.py`), it converges with positions in km and in m
-  (40 and 42 Newton steps); `"curvature"` fails on `c` in m. If the solver was built with another
-  rule, try this one when `l(Hp)` blocks the exit or when only a rescaled problem converges.
+- **The default rule**, `regularization="inertia_refinement"` (of `tc.optimize` and `tc.minmax`),
+  does not raise the Hessian's multiple when the direction is inaccurate: it scales the equalities'
+  multiple per row, lowers it with the barrier parameter, and refines the direction. On the
+  information trajectory (`examples/semidefinite/information_trajectory.py`), it converges with
+  positions in km and in m (40 and 42 Newton steps); `"curvature"` fails on `c` in m. If the solver
+  was built with another rule, try this one when `l(Hp)` blocks the exit or when only a rescaled
+  problem converges.
 - **The fix.** Rescaling changes the problem's formulation, so it is the user's decision; so is
   turning on the relative error or changing the rule. Report the magnitudes, the rescaling or
   options that worked and the experiment that located the cause.
@@ -353,18 +357,19 @@ Variables and equalities are not scaled.
   by default) instead of `lu_pivot_threshold`.
 - **Fixed-order LDL** (optimization, min-max, equilibrium with `factorization="normal_equations"`)
   has no perturbed pivots yet: an exactly zero pivot gives NaN, and can occur at particular values
-  of the multiples of the identity. A solver that adjusts its multiples (the optimization solver by
-  default) then raises them and factors again, so the reason `NAN` there means that no multiple
-  helped; the others stop with `NAN`. To test this cause (not in the equilibrium solver, which has
-  no multiples), build with `regularization="fixed"` and start the multiples at a nearby value
-  (`solve(initial_regularization=...)`, default 1e-9, or 1e-6 with `precision="single"` or
-  `"mixed"`; a tuple `(u, eq)`, or `(u, d, eq)` for a min-max): if the zero pivot goes away, it was
-  this.
+  of the multiples of the identity. A solver that adjusts its multiples (the optimization and
+  min-max solvers by default) then raises them and factors again, so the reason `NAN` there means
+  that no multiple helped; the others stop with `NAN`. To test this cause (not in the equilibrium
+  solver, which has no multiples), build with `regularization="fixed"` and start the multiples at a
+  nearby value (`solve(initial_regularization=...)`, default 1e-9, or 1e-6 with `precision="single"`
+  or `"mixed"`; a tuple `(u, eq)`, or `(u, d, eq)` for a min-max): if the zero pivot goes away, it
+  was this.
 - **On `c-blocks`,** compare with `c_ldl_ordering="minimum_degree"` (the default is `"stages"`).
 - **Constants with zeros.** On `c-blocks`, a constant whose nonzeros form more than 16 blocks (a
-  zero diagonal beyond size 9, a triangle beyond 16) is one dense block, so the fixed pivot order
-  treats its zeros as nonzeros. The warning `ConstantZerosWarning` flags it when it reaches a
-  factorization; pass such a matrix as a parameter, or build it with fewer blocks of nonzeros.
+  zero diagonal beyond size 9, a triangle beyond 16), and are more than a tenth of its entries or
+  form more than 700 blocks, is one dense block, so the fixed pivot order treats its zeros as
+  nonzeros. The warning `ConstantZerosWarning` flags it when it reaches a factorization; pass such a
+  matrix as a parameter, or build it with fewer blocks of nonzeros.
 - **The factorization itself on random values.** `python -m pytenscalc.debugging factors PROBLEM`
   prints, for each factorization of the solver, the matrix's structure, the stage LDL of `c-blocks`
   against a dense LDL on random values (relative error about 1e-16 when right, else the first wrong
@@ -403,7 +408,7 @@ here.
 | `c-blocks` with and without a code-generation change: controls differ by 0.14 (`mpc_unicycle_200`)                                         | iterates step by step (agree to 6e-13, then split); `c` from 7 starts perturbed by 1e-14 (6 reach the other point)                                                                                                                                                                                    | rounding on a problem with nearby local minima (costs within 8e-7)                                                                                                                                                                                                              | none needed                                                                                                                                                                             |
 | `mpcmhe_unicycle_160_60` on `c-blocks` with minimum degree: 500 steps, nothing converged                                                   | the same build converged at an earlier commit; the stage LDL converges                                                                                                                                                                                                                                | a guess: rounding changes the path (not located)                                                                                                                                                                                                                                | open (low priority)                                                                                                                                                                     |
 | Information along a trajectory (semidefinite, nonconvex): no convergence with positions in m, information unscaled and turn rates in rad/s | each scaling on or off (only the positions matter); `python` (converges unscaled, same optimum); the direction's error from `Hess_`, `b_`, `dx_` (5% on `c` in m, 2e-7 in km); QDLDL on the saved matrices with equilibration, refinement, a multiple per block; `MAX_DIRECTION_ERROR` loosened       | a fixed-order LDL loses the direction in m unless the equalities' multiple is about 1e-6 to 1e-4 (absolute multiples are a million times weaker there); the absolute test of the direction's error then raises both multiples, and the Hessian's stays above its exit tolerance | rescaled by hand in the example; the default rule `"inertia_refinement"` now converges in m too                                                                                         |
-| `robustRegressL1` with `affine_step=True`: the cost grows to 1e8                                                                           | `python` (the same); the iteration table (affine step 0.016 at iteration 1, cost up 6 times); `mu0` from 0.001 to 1 (the same); `weight_correction=True` (converges in 10)                                                                                                                            | Mehrotra's correction, computed from a long affine direction, added whole although the affine step is short: the direction goes uphill                                                                                                                                          | `weight_correction=True`, or the default `affine_step=False`                                                                                                                            |
+| `robustRegressL1` with `affine_step=True`: the cost grows to 1e8                                                                           | `python` (the same); the iteration table (affine step 0.016 at iteration 1, cost up 6 times); `mu0` from 0.001 to 1 (the same); `weight_correction=True` (converges in 10)                                                                                                                            | Mehrotra's correction, computed from a long affine direction, added whole although the affine step is short: the direction goes uphill                                                                                                                                          | `weight_correction=True` (the default), or `affine_step=False`                                                                                                                          |
 | Matrix game LP on `c-blocks` with stages: no convergence                                                                                   | minimum degree converges; `L D L'` on random values: error 0.08; first wrong pivot                                                                                                                                                                                                                    | stage LDL bug: a border pivot ignored fill made in place                                                                                                                                                                                                                        | fixed, with a regression test                                                                                                                                                           |
 | ARX MPC (TensCalc paper) on `c-blocks` with stages: NaN at iteration 0 from horizon 32                                                     | `c` and `c-blocks` with minimum degree or grouped solve; the smallest failing horizon; the start step by step (the least-squares estimate of the equality multipliers is NaN); the stage program run in Python from memory filled with NaN                                                            | stage LDL bug: a loop body built from its first iteration read an earlier pivot (a row off the chains) whose column holds that iteration's row only, so later iterations read an entry that nothing writes (NaN in C, 0 in a zeroed memory, which hid it)                       | fixed (each iteration compared with the first), with a regression test                                                                                                                  |
 | Linear programs with `precision="single"`: `NAN` on `c-blocks`, not on `c` or with `c_ldl_ordering="minimum_degree"`                       | the pivots at the failure; the LDL emulated in float32 in both pivot orders, with the terms subtracted one by one or summed first; the multiples' start                                                                                                                                               | rounding left the last pivots without a correct digit on every backend; the stage LDL sums the terms before subtracting them, which made such a pivot exactly 0 in 156 of 200 starts (7 one by one), and the loop took the NaN step without raising the multiples               | the loop raises the multiples while the curvature is NaN; they start at 1e-6 in single precision                                                                                        |

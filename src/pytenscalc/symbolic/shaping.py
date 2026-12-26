@@ -17,8 +17,9 @@ from .affine import (
     subscript_count,
     subscript_list,
 )
-from .constructors import as_expression, ones, zeros
+from .constructors import as_expression, zeros
 from .node import Expression, Shape
+from .simplify import simplified
 
 
 def reshape(x: Any, shape: int | Sequence[int]) -> Expression:
@@ -38,16 +39,7 @@ def reshape(x: Any, shape: int | Sequence[int]) -> Expression:
     shape = tuple(int(n) for n in shape)
     if int(np.prod(shape, dtype=int)) != x.size:
         raise ValueError(f"reshape cannot change the number of entries ({x.shape} -> {shape})")
-    if x.kind == "reshape":
-        # for nested reshapes, only the last one counts
-        x = x.operands[0]
-    if x.kind == "zeros":
-        return zeros(shape)
-    if x.kind == "ones":
-        return ones(shape)
-    if x.shape == shape:
-        return x
-    return Expression("reshape", shape, None, (x,))
+    return simplified("reshape", shape, None, (x,))
 
 
 def subsref(x: Any, subscripts: Sequence[Any]) -> Expression:
@@ -69,15 +61,8 @@ def subsref(x: Any, subscripts: Sequence[Any]) -> Expression:
             f"subsref: {len(subscripts)} subscripts for a tensor with {x.ndim} dimensions"
         )
     subs = tuple(index_set(sub, n, axis) for axis, (sub, n) in enumerate(zip(subscripts, x.shape)))
-    whole = all(sub == AffineBlock.run(0, 1, n) for sub, n in zip(subs, x.shape))
     shape = tuple(index_size(sub) for sub in subs)
-    if x.kind == "zeros":
-        return zeros(shape)
-    if x.kind == "ones":
-        return ones(shape)
-    if whole:
-        return x
-    return Expression("subsref", shape, subs, (x,))
+    return simplified("subsref", shape, subs, (x,))
 
 
 def getitem(x: Expression, index: Any) -> Expression:
@@ -149,11 +134,6 @@ def repmat(x: Any, repetitions: Sequence[int]) -> Expression:
         x = reshape(x, shape)
     if len(shape) != len(repetitions):
         raise ValueError(f"repmat: {len(repetitions)} repetitions for a tensor with shape {shape}")
-    new_shape = tuple(n * r for n, r in zip(shape, repetitions))
-    if x.kind == "zeros":
-        return zeros(new_shape)
-    if x.kind == "ones":
-        return ones(new_shape)
     # each axis: its subscripts 0, ..., n - 1, repeated r times
     subscripts = [AffineBlock((0,), ((1,), (0,)), (n, r)) for n, r in zip(shape, repetitions)]
     return subsref(x, subscripts)
@@ -200,9 +180,7 @@ def vec2tensor(x: Any, shape: Sequence[int], subscripts: Any, axis: int = 0) -> 
         if np.any(array < 0) or np.any(array >= np.asarray(shape)):
             raise IndexError("vec2tensor: subscript out of range")
     new_shape = x.shape[:axis] + shape + x.shape[axis + 1 :]
-    if x.kind == "zeros":
-        return zeros(new_shape)
-    return Expression("vec2tensor", new_shape, (axis, shape, subs), (x,))
+    return simplified("vec2tensor", new_shape, (axis, shape, subs), (x,))
 
 
 def subsasgn(x: Any, index: Any, value: Any) -> Expression:
@@ -304,18 +282,12 @@ def concatenate(tensors: Sequence[Any], axis: int = 0) -> Expression:
         if t.ndim < ndim:
             t = reshape(t, t.shape + (1,) * (ndim - t.ndim))
         extended.append(t)
-    if len(extended) == 1:
-        return extended[0]
     shape = list(extended[0].shape)
     for t in extended[1:]:
         if t.shape[:axis] + t.shape[axis + 1 :] != tuple(shape[:axis] + shape[axis + 1 :]):
             raise ValueError(f"incompatible shapes for concatenation along dimension {axis}")
         shape[axis] += t.shape[axis]
-    if all(t.kind == "zeros" for t in extended):
-        return zeros(shape)
-    if all(t.kind == "ones" for t in extended):
-        return ones(shape)
-    return Expression("cat", shape, axis, extended)
+    return simplified("cat", shape, axis, extended)
 
 
 def tile(x: Any, repetitions: int | Sequence[int]) -> Expression:
@@ -399,10 +371,6 @@ def _grow_scalar(x: Expression, shape: Shape) -> Expression:
     Returns:
         Expression: the tensor.
     """
-    if x.kind == "zeros":
-        return zeros(shape)
-    if x.kind == "ones":
-        return ones(shape)
     x = reshape(x, (1,) * len(shape))
     return subsref(x, [AffineBlock.run(0, 0, n) for n in shape])
 
@@ -458,12 +426,4 @@ def transpose(x: Any, axes: Sequence[int] | None = None) -> Expression:
         return x
     if x.ndim > 2:
         raise ValueError("transpose of a tensor needs axes (use transpose(x, axes))")
-    if x.kind == "ctranspose":
-        return x.operands[0]
-    if x.kind == "eye":
-        return x
-    if x.kind == "zeros":
-        return zeros(x.shape[::-1])
-    if x.kind == "ones":
-        return ones(x.shape[::-1])
-    return Expression("ctranspose", x.shape[::-1], None, (x,))
+    return simplified("ctranspose", x.shape[::-1], None, (x,))

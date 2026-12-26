@@ -11,10 +11,11 @@ import numpy as np
 from .constructors import as_expression, zeros
 from .node import Expression, Shape
 from .shaping import _grow_scalar, reshape
+from .simplify import simplified
 
 
 def _plus(terms: list[tuple[Expression, int]], shape: Shape) -> Expression:
-    """Signed sum of tensors of the same shape, merging nested sums and removing zeros.
+    """Signed sum of tensors of the same shape.
 
     Args:
         terms (list[tuple[Expression, int]]): pairs (tensor, sign +1 or -1).
@@ -23,21 +24,7 @@ def _plus(terms: list[tuple[Expression, int]], shape: Shape) -> Expression:
     Returns:
         Expression: the sum.
     """
-    flat: list[tuple[Expression, int]] = []
-    for term, sign in terms:
-        if term.kind == "zeros":
-            continue
-        if term.kind == "plus":
-            flat.extend((op, sign * s) for op, s in zip(term.operands, term.op_parameters))
-        else:
-            flat.append((term, sign))
-    # plus before minus, then by hash (deterministic order helps to find identical sums)
-    flat.sort(key=lambda pair: (-pair[1], pair[0].order_hash, pair[0].structural_hash))
-    if not flat:
-        return zeros(shape)
-    if len(flat) == 1 and flat[0][1] > 0:
-        return flat[0][0]
-    return Expression("plus", shape, None, [term for term, _ in flat], [sign for _, sign in flat])
+    return simplified("plus", shape, None, [term for term, _ in terms], [s for _, s in terms])
 
 
 def _match_scalars(x: Expression, y: Expression) -> tuple[Expression, Expression]:
@@ -128,9 +115,7 @@ def rdivide(x: Any, y: Any) -> Expression:
     if x.shape != y.shape and x.ndim > 0 and y.ndim > 0:
         raise ValueError(f"rdivide: operands of different shapes {x.shape} and {y.shape}")
     shape = x.shape if x.ndim > 0 else y.shape
-    if x.kind == "zeros":
-        return zeros(shape)
-    return Expression("rdivide", shape, None, (x, y))
+    return simplified("rdivide", shape, None, (x, y))
 
 
 def _normalize_axes(axis: int | Sequence[int] | None, ndim: int) -> tuple[int, ...]:
@@ -257,11 +242,7 @@ def where(condition: Any, x: Any, y: Any = 0.0) -> Expression:
         raise ValueError(f"the condition must be a scalar (not shape {condition.shape})")
     x, y = _match_scalars(as_expression(x), as_expression(y))
     chosen = [
-        (
-            zeros(x.shape)
-            if e.kind == "zeros"
-            else Expression("where", x.shape, nonzero, (condition, e))
-        )
+        simplified("where", x.shape, nonzero, (condition, e))
         for nonzero, e in ((True, x), (False, y))
     ]
     return _plus([(e, 1) for e in chosen], x.shape)
@@ -281,15 +262,41 @@ def sum_squares(x: Any, weight: Any = None) -> Expression:
 
     x = as_expression(x)
     if weight is None:
-        if x.kind == "zeros":
-            return zeros(())
-        return Expression("sum_squares", (), None, (x,))
+        return simplified("sum_squares", (), None, (x,))
     weight = as_expression(weight)
     if x.ndim != 1 or weight.shape != (x.shape[0], x.shape[0]):
         raise ValueError(
             f"sum_squares(x, S) needs a vector and a square matrix: {x.shape}, {weight.shape}"
         )
     return tprod(x, (-1,), tprod(weight, (1, -1), x, (-1,)), (-1,))
+
+
+def quad_over_lin(x: Any, t: Any, axis: int | Sequence[int] | None = None) -> Expression:
+    """Sum of the squares of ``x``, divided by ``t`` (CVXPY's ``quad_over_lin``).
+
+    It is convex where ``t > 0``. ``quad_over_lin(x, t) <= t`` is a smooth way to write
+    ``norm(x) <= t``, also where ``x`` is 0. Unlike CVXPY's, it does not add the constraint
+    ``t >= 0``: include it in the problem, which is not convex without it.
+
+    Args:
+        x (Any): the tensor.
+        t (Any): a scalar, or a tensor with the shape of the sum.
+        axis (int | Sequence[int] | None): dimensions of ``x`` to sum over; ``None`` for all.
+
+    Returns:
+        Expression: a tensor without the summed dimensions.
+
+    Raises:
+        ValueError: if the shape of ``t`` is neither that of the sum nor that of a scalar.
+    """
+    x, t = as_expression(x), as_expression(t)
+    squares = sum_squares(x) if axis is None else tensor_sum(power(x, 2), axis)
+    if t.shape not in ((), squares.shape):
+        raise ValueError(
+            f"quad_over_lin: t must be a scalar or have the shape {squares.shape} of the sum"
+            f" (not {t.shape})"
+        )
+    return rdivide(squares, t)
 
 
 def norm1(x: Any) -> Expression:
@@ -305,9 +312,7 @@ def norm1(x: Any) -> Expression:
 def norminf(x: Any) -> Expression:
     """Largest absolute value of the entries (no gradient)."""
     x = as_expression(x)
-    if x.kind == "zeros":
-        return zeros(())
-    return Expression("norminf", (), None, (x,))
+    return simplified("norminf", (), None, (x,))
 
 
 def norm(x: Any, order: Any = 2) -> Expression:
@@ -382,6 +387,4 @@ def largest_step(x: Any, dx: Any) -> Expression:
 def as_dense(x: Any) -> Expression:
     """Mark a tensor to be stored as a full (not sparse) array; same values."""
     x = as_expression(x)
-    if x.kind == "as_dense":
-        return x
-    return Expression("as_dense", x.shape, None, (x,))
+    return simplified("as_dense", x.shape, None, (x,))

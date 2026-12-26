@@ -54,16 +54,21 @@ from .ipm_solver import ADD_EYE_DEFAULT, ADD_EYE_DEFAULT_SINGLE, ipm_solve
 from .ipm_solver_c import generate_ipm_loop, make_c_solve, verbose_flags
 from .options import MEASURED_OBJECTIVES, OptimizeOptions
 from .problem import (
+    add_slacks,
     pack_expressions,
     pack_variables,
     parse_constraints,
     unpack,
     variables_in,
 )
-from .progress import current_build, end_build, start_build
+from .progress import AFFINE_STEP, FILTER, current_build, end_build, start_build
 from .restoration import declare_restoration
 from .result import SolveResult
 from .structure import Player, check_structure
+
+SLACK_GUIDE = (
+    "https://pytenscalc.readthedocs.io/en/latest/guide/optimization.html#optimization-slack-start"
+)
 
 # the Python backend's value formats, the JAX backend (the Python backend's class with JAX arrays,
 # see the developer notes) and the C backends: scalar instructions (``c``) and loop nests
@@ -106,6 +111,8 @@ class OptimizerMixin:
         nonnegative_parameters (tuple[str, ...]): the parameters declared with ``nonneg=True``.
         value_names (tuple[str, ...]): the variables and parameters, whose values must be set
             before a solve.
+        slacks (dict[str, list[int]]): shapes of the slacks that ``slack_inequalities`` adds after
+            the variables, by name; empty without that option.
         code_statistics (dict[str, Any]): what the code generation did
             (:mod:`pytenscalc.codegen.core.statistics`): the graph (nodes by operation, entries,
             dependency groups, the rules of the e-graph used), on the C backends the instructions
@@ -126,6 +133,7 @@ class OptimizerMixin:
     convexity: Convexity | None = None
     nonnegative_parameters: tuple[str, ...] = ()
     value_names: tuple[str, ...] = ()
+    slacks: dict[str, list[int]]
     code_statistics: dict[str, Any]
     variant: str = "optimize"
     _last_solve: dict[str, Any] | None = None
@@ -157,6 +165,8 @@ class OptimizerMixin:
             ValueError: if a value was never set, with the names.
         """
         names_set = self.__dict__.get("_names_set", ())
+        if len(names_set) == len(self.value_names):
+            return  # every one was set (the common case, in the time of each solve)
         missing = [n for n in self.value_names if n not in names_set and n not in given]
         if missing:
             calls = ", ".join(f"{name}=..." for name in missing)
@@ -191,8 +201,8 @@ class OptimizerMixin:
                 function (JAX backend only; :mod:`pytenscalc.solvers.ipm_solver_jax`, compiled at
                 the class's first solve, with no table at ``verbose_level`` 3); ``"python"`` runs
                 the loop in Python, calling the generated methods (any backend). Default ``"c"`` on
-                the C backend, ``"jax"`` on the JAX backend, ``"python"`` on the others. The loops
-                take the same steps (on the JAX backend, up to rounding).
+                the C backend, ``"jax"`` on the JAX backend (``"python"`` with
+                ``line_search="filter"``), ``"python"`` on the others. The loops take the same steps (on the JAX backend, up to rounding).
 
         Returns:
             SolveResult: why the solver stopped (``success``, ``reason``), the iterations, the
@@ -205,17 +215,17 @@ class OptimizerMixin:
         """
         has_c_loop = hasattr(self, "_solve_c")
         if loop is None:
-            loop = "c" if has_c_loop else "jax" if self.backend == "jax" else "python"
-            if self.options.line_search == "filter":
-                loop = "python"
+            loop = "c" if has_c_loop else "python"
+            if self.backend == "jax" and self.options.line_search != "filter":
+                loop = "jax"
         if loop not in LOOPS:
             raise ValueError(f"loop must be one of {LOOPS} (not {loop!r})")
         if loop == "c" and not has_c_loop:
             raise ValueError('loop="c" needs the C backend')
         if loop == "jax" and self.backend != "jax":
             raise ValueError('loop="jax" needs the JAX backend')
-        if self.options.line_search == "filter" and loop != "python":
-            raise ValueError('line_search="filter" needs loop="python"')
+        if self.options.line_search == "filter" and loop == "jax":
+            raise ValueError('line_search="filter" has no loop in JAX')
         self._check_all_set()
         if initial_regularization is None:
             initial_regularization = self._add_eye_default()
@@ -229,9 +239,7 @@ class OptimizerMixin:
             ),
             "loop": loop,
         }
-        result = self._run_loop(loop, mu0, max_iter, initial_regularization)
-        convex = None if self.convexity is None else self.convexity.convex
-        return dataclasses.replace(result, convex=convex)
+        return self._run_loop(loop, mu0, max_iter, initial_regularization)
 
     def _run_loop(
         self,
@@ -306,8 +314,8 @@ class OptimizerMixin:
 
     def get_parameters(self) -> dict[str, Any]:
         """Everything that defines a run of this solver, as a dictionary of plain values (for
-        logging, e.g. with ``track_results``): the generator, backend and version, the options, the
-        sizes, the shapes of the variables and parameters, the names of the outputs, what was found
+        logging, e.g. with ``track_results``): the generator, backend and version, the options, with
+        the values used where the solver chooses them (``affine_step``, for example), the sizes, the shapes of the variables and parameters, the names of the outputs, what was found
         about the problem's convexity, the problem's expressions (by their structural hashes, so
         that two problems with the same shapes differ), how the C code was built, and the arguments
         of the last ``solve``, its defaults included (``None`` before the first). The values of the
@@ -492,9 +500,10 @@ def load_solver(
     info = json.loads((folder / SOLVER_FILE).read_text())
     options = arguments["options"]
     convexity = None if info.get("convexity") is None else Convexity(**info["convexity"])
-    if convexity is not None and convexity.convex:
-        options = convex_options(options)
     backend = arguments["backend"]
+    inequalities = info["sizes"][2] > 0
+    matrix_inequalities = info.get("matrix_inequalities", 0) > 0
+    options = settled_options(options, convexity, backend, inequalities, matrix_inequalities)
     classname = arguments["classname"]
     generated = load_code(folder, backend, classname, variant, options)
     namespace = {
@@ -514,6 +523,7 @@ def load_solver(
     namespace["nonnegative_parameters"] = nonnegative
     names = tuple(name for shapes in info["problem"].values() for name in shapes)
     namespace["value_names"] = names
+    namespace["slacks"] = info.get("slacks", {})
     for name in names:
         namespace[f"set_{name}"] = _recording_setter(generated, name, name in nonnegative)
     if info.get("inertia_desired") is not None:
@@ -530,9 +540,50 @@ def load_solver(
     return type(classname, (mixin, generated), namespace)
 
 
-def convex_options(options: OptimizeOptions) -> OptimizeOptions:
-    """The options of the solver of a convex problem, which leaves out the inertia."""
-    return dataclasses.replace(options, convexity="assume", check_inertia=False)
+def settled_options(
+    options: OptimizeOptions,
+    convexity: Convexity | None,
+    backend: str,
+    inequalities: bool,
+    matrix_inequalities: bool,
+) -> OptimizeOptions:
+    """The options of a solver once it is known whether its problem is convex: that of a convex
+    problem leaves out the inertia and, unless ``affine_step`` says otherwise, takes the affine step;
+    that of another problem takes the filter, unless ``line_search`` says otherwise or the filter
+    does not accept the problem, the other options or the backend's loop.
+
+    Args:
+        options (OptimizeOptions): the options given.
+        convexity (Convexity | None): what is known of the problem, ``None`` when it was not asked.
+        backend (str): the backend.
+        inequalities (bool): whether the problem has inequalities, scalar or matrix ones.
+        matrix_inequalities (bool): whether it has matrix inequalities.
+
+    Returns:
+        OptimizeOptions: the options, with a value of ``affine_step`` and of ``line_search``.
+    """
+    convex = convexity is not None and convexity.convex
+    line_search = options.line_search
+    if line_search is None:
+        accepted = (
+            not options.affine_step
+            and options.inertia_refinement
+            and not matrix_inequalities
+            and backend != "jax"
+        )
+        line_search = "filter" if accepted and not convex else "distance"
+    options = dataclasses.replace(options, line_search=line_search)
+    affine_step = options.affine_step
+    if affine_step is None:
+        # the JAX loop and the filter have no affine step
+        affine_step = (
+            convex and inequalities and backend != "jax" and options.line_search != "filter"
+        )
+    if not convex:
+        return dataclasses.replace(options, affine_step=affine_step)
+    return dataclasses.replace(
+        options, affine_step=affine_step, convexity="assume", check_inertia=False
+    )
 
 
 def check_nonnegative(name: str, value: Any) -> None:
@@ -555,6 +606,35 @@ def _recording_setter(generated: type, name: str, nonnegative: bool) -> Callable
         self.__dict__.setdefault("_names_set", set()).add(name)
 
     return recorded
+
+
+def refuse_curved_inequalities(
+    variables: Sequence[Expression], inequalities: Sequence[Expression]
+) -> None:
+    """Check that slacks keep a problem convex: that every inequality is linear.
+
+    Args:
+        variables (Sequence[Expression]): the optimization variables.
+        inequalities (Sequence[Expression]): expressions that must be nonnegative.
+
+    Raises:
+        ValueError: when the rules cannot prove that an inequality is linear.
+    """
+    curved = [
+        str(k)
+        for k, F in enumerate(inequalities, start=1)
+        if not prove_convex(zeros(()), variables, [F], [], []).convex
+    ]
+    if curved:
+        raise ValueError(
+            'slack_inequalities=True and convexity="assume" need linear inequalities, and these '
+            f"were not recognized as linear: {', '.join(curved)} (counting only the inequalities, "
+            "from 1, in the order given). A slack turns a curved inequality F >= 0 into the curved "
+            "equality F == s: the problem is then no longer convex, and the solver would not check it. "
+            'Either leave out convexity="assume", or add slacks by hand to the linear '
+            "inequalities only and start strictly inside the others. See "
+            f"{SLACK_GUIDE}"
+        )
 
 
 @solver_generator("optimize", OptimizerMixin)
@@ -583,7 +663,8 @@ def optimize(
     Output expressions may use, besides the variables and parameters, these variables, which the
     solver replaces by its own values at the last iterate (create them with ``tc.variable`` and the
     right shape): ``lambda1_``, ``lambda2_``, ... (duals of the inequality constraints, in order,
-    with their shapes), ``nu1_``, ``nu2_``, ... (duals of the equalities), ``Lambda1_``,
+    with their shapes), ``slack1_``, ``slack2_``, ... (with ``slack_inequalities``, the slacks of the
+    inequality constraints), ``nu1_``, ``nu2_``, ... (duals of the equalities), ``Lambda1_``,
     ``Lambda2_``, ... (dual matrices of the matrix inequalities), ``u_`` (all primal
     variables, packed), ``F_``, ``G_``, ``lambda_``, ``nu_`` (all inequalities, equalities and
     their duals, packed), ``mu_`` (barrier parameter), ``Hess_`` (Newton matrix), ``dHess_`` and
@@ -639,26 +720,41 @@ def optimize(
         {"constraints": list(constraints)},
         [Player(objective, ["variables"], ["constraints"])],
     )
+    starts = list(variables)
+    slacks: list[Expression] = []
+    if options.slack_inequalities:
+        # checked here, since the options of a problem proved convex also say "assume"
+        if options.convexity == "assume":
+            refuse_curved_inequalities(variables, parsed.inequalities)
+        slacks, slack_starts = add_slacks(parsed)
+        starts += slack_starts
+    primal = variables + slacks
     convexity = None  # with convexity="ignore"
     if options.convexity == "assume":
         convexity = Convexity(True, proved=False)
     elif options.convexity == "detect":
         convexity = prove_convex(
-            objective, variables, parsed.equalities, parsed.inequalities, parsed.matrix_inequalities
+            objective, primal, parsed.equalities, parsed.inequalities, parsed.matrix_inequalities
         )
     if convexity is not None:
         progress.info(convexity.describe())
-        if convexity.convex:
-            options = convex_options(options)
+    inequalities = bool(parsed.inequalities or parsed.matrix_inequalities)
+    options = settled_options(
+        options, convexity, backend, inequalities, bool(parsed.matrix_inequalities)
+    )
+    if options.affine_step:
+        progress.info(AFFINE_STEP)
+    if options.line_search == "filter":
+        progress.info(FILTER)
     G = pack_expressions(parsed.equalities)
     F = pack_expressions(parsed.inequalities)
 
     # pack the primal variables
     expressions: list[Any] = [objective, G, F, parsed.matrix_inequalities, output_expressions]
-    u = pack_variables(variables, "u__", expressions)
+    u = pack_variables(primal, "u__", expressions)
     objective, G, F, matrix_inequalities, output_expressions = expressions
     code.declare_set(u, "_set_u")
-    code.declare_copy(u, pack_expressions(variables), "_init_primal")
+    code.declare_copy(u, pack_expressions(starts), "_init_primal")
 
     # dual variables
     nu = dual_vector("nu__", parsed.equalities, parsed.nu_placeholders, code, output_expressions)
@@ -680,6 +776,7 @@ def optimize(
         # the solver loop counts an n by n matrix inequality as n inequalities
         "sizes": [nU, nG, nF + nM],
         "problem": describe(variables=variables, parameters=parameters),
+        "slacks": describe(slacks=slacks)["slacks"],
         "output_names": list(outputs),
         "convexity": None if convexity is None else dataclasses.asdict(convexity),
         "doc": (
@@ -921,6 +1018,8 @@ def typical_inputs(
     for name in ("_set_add_eye_u", "_set_add_eye_d", "_set_add_eye_eq"):
         if name in sets:
             values[sets[name].name] = np.asarray(initial_regularization)
+    if "_set_add_eye_ineq" in sets:
+        values[sets["_set_add_eye_ineq"].name] = np.asarray(0.0)
     return values
 
 
@@ -1001,9 +1100,9 @@ def choose_rewrite_objective(
     """Generate the code of a computation with each estimate the e-graph can minimize
     (:data:`~pytenscalc.codegen.core.rewrites.OBJECTIVES`), and set ``code.rewrite_objective`` to
     the one whose code is best by the measure of ``options.rewrite_objective``:
-    ``"smallest_memory"`` (memory slots on the C backends, entries of the graph on the Python
-    ones) or ``"shortest_code"`` (bytes of the source). Ties go to the first estimate
-    (``"operations"``).
+    ``"measured_memory"`` (memory slots on the C backends, entries of the graph on the Python
+    ones) or ``"measured_code_size"`` (bytes of the source). Ties go to the first estimate
+    (``"estimated_operations"``).
 
     Args:
         code (Computation): the declarations; its ``rewrite_objective`` is set.
@@ -1031,7 +1130,7 @@ def choose_rewrite_objective(
             source = generated.source
             memory = int(generated.slot_count + generated.single_count)
         candidates[objective] = {"memory": memory, "source_bytes": len(source.encode())}
-    key = "memory" if options.rewrite_objective == "smallest_memory" else "source_bytes"
+    key = "memory" if options.rewrite_objective == "measured_memory" else "source_bytes"
     chosen = min(OBJECTIVES, key=lambda objective: candidates[objective][key])
     code.rewrite_objective = chosen
     return {"measure": options.rewrite_objective, "candidates": candidates, "chosen": chosen}

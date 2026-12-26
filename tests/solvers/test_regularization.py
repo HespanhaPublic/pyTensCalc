@@ -298,6 +298,32 @@ def test_minmax_inertia_zero_pivot(backend, tmp_path):
     np.testing.assert_allclose(outputs["d"], 1, atol=1e-4)
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_minmax_zero_pivot_of_a_matrix_game(backend, tmp_path):
+    """A zero pivot, and the NaN after it, does not tell a wrong curvature: with the default pivot
+    order of ``python-scipy``, raising the minimizer's multiple up to 1e20 did not remove the one
+    that ``"inertia_refinement"`` meets close to the solution of some of these games."""
+    u, d = tc.variable("u", 5), tc.variable("d", 4)
+    R = tc.variable("R", 5, 4)
+    solver = tc.minmax(
+        u @ (R @ d), [u], [d], [tc.sum(u) == 1, u >= 0], [tc.sum(d) == 1, d >= 0],
+        parameters=[R], outputs={"u": u, "d": d},
+        options=tc.MinmaxOptions(verbose_level=0, regularization="inertia_refinement"),
+        backend=backend, classname="matrix_game", folder=_folder(backend, tmp_path),
+    )()  # fmt: skip
+    for seed in range(20):
+        rng = np.random.default_rng(seed)
+        matrix = rng.standard_normal((5, 4))
+        rng.uniform(-1, 1, 9)  # as benchmarks/bench_games.py, where 6 of the 20 failed
+        solver.set(R=matrix, u=rng.dirichlet(np.ones(5)), d=rng.dirichlet(np.ones(4)))
+        assert solver.solve(max_iter=50).success
+        outputs = solver.get_outputs()
+        u_value, d_value = np.asarray(outputs["u"]), np.asarray(outputs["d"])
+        # neither player gains with another policy
+        gap = np.max(u_value @ matrix) - np.min(matrix @ d_value)
+        assert abs(gap) < 1e-4
+
+
 @pytest.mark.parametrize("player", ["optimize", "minimizer", "maximizer"])
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_check_inertia_with_equalities(backend, player, tmp_path):
@@ -318,12 +344,12 @@ def test_check_inertia_with_equalities(backend, player, tmp_path):
     elif player == "minimizer":
         solver_class = tc.minmax(
             x @ Q @ x - tc.sum_squares(y), [x], [y], [E @ x == e], [],
-            options=tc.MinmaxOptions(verbose_level=0), **common,
+            options=tc.MinmaxOptions(verbose_level=0, regularization="fixed"), **common,
         )  # fmt: skip
     else:
         solver_class = tc.minmax(
             tc.sum_squares(y) - x @ Q @ x, [y], [x], [], [E @ x == e],
-            options=tc.MinmaxOptions(verbose_level=0), **common,
+            options=tc.MinmaxOptions(verbose_level=0, regularization="fixed"), **common,
         )  # fmt: skip
     reasons = {True: set(), False: set()}
     for seed in range(12):
@@ -341,6 +367,34 @@ def test_check_inertia_with_equalities(backend, player, tmp_path):
     assert reasons == {True: {tc.ExitReason.SUCCESS}, False: {tc.ExitReason.WRONG_INERTIA}}
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_check_inertia_with_a_large_hessian(backend, tmp_path):
+    """From a stationary start, quadratic costs with one direction of negative, zero or positive
+    curvature on the equalities, and a Hessian 1, 1e3 and 1e6 times their Jacobian. Comparing the
+    pivots with the scale of the matrix, the check accepted 23 of 60 saddles at 1e3 and all at 1e6."""
+    n, k = 8, 3
+    x = tc.variable("x", n)
+    Q, E = tc.variable("Q", n, n), tc.variable("E", k, n)
+    solver = tc.optimize(
+        0.5 * (x @ (Q @ x)), [x], [E @ x == 0], parameters=[Q, E], outputs={"x": x},
+        options=OPTIONS, backend=backend, classname="large_hessian",
+        folder=_folder(backend, tmp_path),
+    )()  # fmt: skip
+    rng = np.random.default_rng(0)
+    for scale in (1.0, 1e3, 1e6):
+        for curvature in (-0.1, 0.0, 0.1):
+            expected = tc.ExitReason.WRONG_INERTIA if curvature < 0 else tc.ExitReason.SUCCESS
+            for _ in range(10):
+                E0 = rng.standard_normal((k, n))
+                direction = np.linalg.svd(E0)[2][k:].T @ rng.standard_normal(n - k)  # shape: (n,)
+                direction /= np.linalg.norm(direction)
+                others = np.eye(n) - np.outer(direction, direction)
+                root = others @ rng.standard_normal((n, n))
+                hessian = root @ root.T + 0.1 * others + curvature * np.outer(direction, direction)
+                solver.set(Q=scale * hessian, E=E0, x=np.zeros(n))
+                assert solver.solve().reason == expected, (scale, curvature)
+
+
 @pytest.mark.parametrize("bounds", [False, True])
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_stops_at_the_minimum_with_flat_directions(backend, bounds, tmp_path):
@@ -349,8 +403,6 @@ def test_stops_at_the_minimum_with_flat_directions(backend, bounds, tmp_path):
     multiple stays above its tolerance at the solution (3 of 4 such solves reached the iteration
     limit). With bounds, the default rule stops, but ``check_inertia`` took the rounding errors for a
     wrong inertia in 1 of 20 solves."""
-    if bounds and backend in ("jax", "python"):
-        pytest.skip("eliminates the variables first, where rounding can also change the first step")
     n, k, rank = 8, 2, 4
     x = tc.variable("x", n)
     Q, q = tc.variable("Q", n, n), tc.variable("q", n)
@@ -373,6 +425,72 @@ def test_stops_at_the_minimum_with_flat_directions(backend, bounds, tmp_path):
         gradient = root.T @ (root @ solver.get_outputs()["x"]) + q0
         null_space = np.linalg.svd(E0)[2][k:]  # shape: (n - k, n)
         np.testing.assert_allclose(null_space @ gradient, 0, atol=1e-3)
+
+
+TIGHT = {"gradient_tolerance": 1e-8, "equalities_tolerance": 1e-8, "gap_tolerance": 1e-8}
+
+
+@pytest.mark.parametrize("curvature", [-1e-1, -1e-5])
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_refuses_a_saddle_at_tight_tolerances(backend, curvature, tmp_path):
+    """A small negative curvature next to active inequalities: the check at the exit, which removes
+    their rounding errors, still finds it. The start is at the saddle along ``x[3]``, where the
+    gradient is 0. The other variables are rotated, for rounding errors."""
+    rotation = np.eye(4)
+    rotation[:3, :3] = np.linalg.qr(np.random.default_rng(5).standard_normal((3, 3)))[0]
+    x = tc.variable("x", 4)
+    z = tc.constant(rotation) @ x
+    solver_class = tc.optimize(
+        z[0] + 2 * z[1] + z[2] ** 2 + curvature * x[3] ** 2, [x],
+        [z[:2] >= 0, x[3] <= 1, x[3] >= -1],
+        outputs={"z": z}, backend=backend, options=tc.OptimizeOptions(verbose_level=0, **TIGHT),
+        classname=f"tight_saddle_{round(-1 / curvature)}", folder=_folder(backend, tmp_path),
+    )  # fmt: skip
+    solver = solver_class()
+    solver.set(x=rotation.T @ np.array([0.5, 0.5, 0.3, 0.0]))
+    result = solver.solve(mu0=0.1, max_iter=60)
+    # rounding errors may take the iterates away from the saddle, to a minimum at a bound
+    distance = abs(solver.get_outputs()["z"][3])
+    assert not result.success or distance == pytest.approx(1, abs=1e-3)
+
+
+@pytest.mark.parametrize("rule", ["inertia_refinement", "fixed"])
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_minmax_stops_with_flat_directions(backend, rule, tmp_path):
+    """Convex-concave games with equalities, flat for both players: at the saddle, rounding can give
+    a pivot of a flat direction the wrong sign (on ``c``, half of these solves failed)."""
+    n, m, k = 5, 4, 2
+    u, d = tc.variable("u", n), tc.variable("d", m)
+    P, Q, R = tc.variable("P", n, n), tc.variable("Q", m, m), tc.variable("R", n, m)
+    p, q = tc.variable("p", n), tc.variable("q", m)
+    E, e, H, h = (
+        tc.variable("E", k, n),
+        tc.variable("e", k),
+        tc.variable("H", k, m),
+        tc.variable("h", k),
+    )
+    cost = 0.5 * (u @ (P @ u)) - 0.5 * (d @ (Q @ d)) + u @ (R @ d) + p @ u + q @ d
+    solver = tc.minmax(
+        cost, [u], [d], [E @ u == e], [H @ d == h], parameters=[P, Q, R, p, q, E, e, H, h],
+        outputs={"u": u, "d": d}, options=tc.MinmaxOptions(verbose_level=0, regularization=rule),
+        backend=backend, classname=f"flat_games_{rule}", folder=_folder(backend, tmp_path),
+    )()  # fmt: skip
+    for seed in range(20):
+        rng = np.random.default_rng(seed)
+        root_p, root_q = rng.standard_normal((2, n)), rng.standard_normal((2, m))
+        P0, Q0 = root_p.T @ root_p / n, root_q.T @ root_q / m  # of rank 2
+        R0 = P0 @ rng.standard_normal((n, m)) @ Q0
+        p0, q0 = P0 @ rng.standard_normal(n), Q0 @ rng.standard_normal(m)
+        E0, H0 = rng.standard_normal((k, n)), rng.standard_normal((k, m))
+        e0, h0 = E0 @ rng.uniform(-1, 1, n), H0 @ rng.uniform(-1, 1, m)
+        solver.set(P=P0, Q=Q0, R=R0, p=p0, q=q0, E=E0, e=e0, H=H0, h=h0)
+        solver.set(u=np.zeros(n), d=np.zeros(m))
+        assert solver.solve(max_iter=50).success, seed
+        outputs = solver.get_outputs()
+        u0, d0 = np.asarray(outputs["u"]), np.asarray(outputs["d"])
+        null_u, null_d = np.linalg.svd(E0)[2][k:], np.linalg.svd(H0)[2][k:]
+        np.testing.assert_allclose(null_u @ (P0 @ u0 + R0 @ d0 + p0), 0, atol=1e-3)
+        np.testing.assert_allclose(null_d @ (R0.T @ u0 - Q0 @ d0 + q0), 0, atol=1e-3)
 
 
 @pytest.mark.parametrize("case", list(MINMAX_CASES))
@@ -533,14 +651,13 @@ def test_refusals():
     assert tc.OptimizeOptions().inertia_refinement
     assert not tc.OptimizeOptions(regularization="fixed").inertia_refinement
     with pytest.raises(ValueError, match="repel_wrong_inertia=True needs"):
-        tc.MinmaxOptions(repel_wrong_inertia=True)
+        tc.MinmaxOptions(repel_wrong_inertia=True, regularization="fixed")
     with pytest.raises(ValueError, match="refinement_steps"):
         tc.OptimizeOptions(refinement_steps=-1)
     with pytest.raises(ValueError, match="refinement_tolerance"):
         tc.OptimizeOptions(refinement_tolerance=-1.0)
-    # tc.minmax adds multiples but does not adjust them by default; tc.equilibrium has none
-    assert tc.MinmaxOptions().regularization == "fixed"
-    assert tc.MinmaxOptions(regularization="inertia_refinement").inertia_refinement
+    # tc.minmax adjusts them by default too; tc.equilibrium has none
+    assert tc.MinmaxOptions().inertia_refinement
     with pytest.raises(ValueError, match="regularization must be one of"):
         tc.MinmaxOptions(regularization="curvature")
     assert tc.EquilibriumOptions().regularization == "none"

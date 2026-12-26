@@ -95,7 +95,7 @@ a small initial :term:`barrier parameter`, ``mu0=1e-3``, as suits a warm start
    uv run python examples/mpc_dcmotor.py [mpc_dcmotor_tenscalc.mat] [--plot [FOLDER]] [--show]
 
 **Results.** The closed loop runs 150 steps, and stops with an error if a solve fails. The first
-solve, from a random start, takes 13 Newton steps (see `Timings`_). The summary ends with the cost at
+solve, from a random start, takes 9 Newton steps (see `Timings`_). The summary ends with the cost at
 the last step and the range of the angle.
 
 .. figure:: figures/mpc_dcmotor_closed_loop.png
@@ -186,7 +186,7 @@ it.
        [--show]
 
 **Results.** The closed loop runs 150 steps. A failed solve is reported and the loop goes on. The
-first solve takes 27 :term:`Newton steps <Newton step>` (see `Timings`_). The summary gives the number
+first solve takes 22 :term:`Newton steps <Newton step>` (27 with ``line_search="distance"``, see `Timings`_). The summary gives the number
 of failures, the cost at the last step and the final position.
 
 .. figure:: figures/mpc_quadcopter_closed_loop_3d.png
@@ -282,8 +282,8 @@ which steers the solver to a minimum. With ``"inertia"``, the closed loop stops 
    uv run python examples/mpc_unicycle.py [mpc_unicycle_tenscalc.mat] [--plot [FOLDER]] [--show]
 
 **Results.** The closed loop runs 100 steps, from a random start, and stops with an error if a solve
-fails. The first solve takes 22 :term:`Newton steps <Newton step>`, with either value of
-``regularization`` (see `Timings`_). The summary ends with the cost at the last step and the final
+fails. The first solve takes 17 :term:`Newton steps <Newton step>` (22 with ``line_search="distance"``,
+with either value of ``regularization``, see `Timings`_). The summary ends with the cost at the last step and the final
 distance to the target.
 
 .. figure:: figures/mpc_unicycle_closed_loop.png
@@ -470,9 +470,9 @@ when the code is generated, the Newton directions are too inaccurate to converge
 
 The two versions solve different games, and their costs differ, because the min-max version
 weighs the disturbance by :math:`\lambda_d = 50`, not 1. With :math:`\lambda_d = 1`, the evader's problem over
-the 8 s horizon is not concave in the disturbance (it is for :math:`\lambda_d` above about 26). Its
-solutions are then stationary points but not local saddles (see :term:`saddle point`): the equilibrium
-solver, with no second-order condition, finds them, and the min-max solver rejects them.
+the 8 s horizon is not concave in the disturbance (it is for :math:`\lambda_d` above about 26). The
+equilibrium solver, with no second-order condition, then finds stationary points where the
+evader could still do better; the min-max solver moves away from them.
 
 **Run it.** The script is ``examples/mpcmhe_unicycle.py``:
 
@@ -489,11 +489,11 @@ evader moves with the velocity that the maximizer chose for time 0. When a solve
 applies the last solution shifted by one sample and goes on. The summary gives the number of failed
 solves and the pursuer-evader distance at the first solve and its minimum.
 
-- With the min-max solver, the first solve takes 30 :term:`Newton steps <Newton step>`; with the
+- With the min-max solver, the first solve takes 21 :term:`Newton steps <Newton step>`; with the
   equilibrium solver, 40, and the backend ``"c-blocks"`` is 5 times faster than ``"c"`` (see `Timings`_).
-- With the min-max solver, 0 to 20 of the 370 solves fail: the game is nonconvex, and differences as small as
-  rounding lead the closed loop along another path, with other problems to solve. A few failures do not stop
-  the controller, since the script then applies the last solution, shifted. In your own loop, also test
+- With the min-max solver, all 370 solves succeed. The game is nonconvex, though, and differences as small
+  as rounding can lead the closed loop along another path, with other problems to solve. A few failures
+  would not stop the controller, since the script then applies the last solution, shifted. In your own loop, also test
   ``result.success`` and keep such a fallback.
 - From cold starts, the min-max solver is more fragile than the equilibrium solver (:ref:`the
   measurements <measurements-discretization>`). The script therefore starts its
@@ -514,7 +514,7 @@ original's formulation is the one of ``--equilibrium``. TensCalc's example also 
 code is generated, and asks to regenerate its solver with pivots chosen from a saved Newton matrix.
 Given TensCalc's results, the closed loop uses its first starting point and noises. The tests check
 the first solve, with horizons :math:`T = 12` and :math:`L = 8` and :math:`\lambda_d = 1`, from two
-random starts, with both formulations: the min-max solver must reach the point and reject it. The
+random starts, with both formulations: the min-max solver finds another point, a local min-max. The
 benchmark is ``mpcmhe_unicycle_80_30``.
 
 .. _example-disturbance-attenuation:
@@ -645,11 +645,13 @@ Timings
 The table gives the time of the first solve of each example, at its horizon and from its starting
 point: the median of repeated solves, in milliseconds, on a MacBook Pro with an Intel Core i7-8850H
 (from ``benchmarks/README.md``). The MPC-MHE rows are for ``tc.equilibrium`` (the scripts'
-``--equilibrium``), not for the scripts' default, ``tc.minmax``, which takes 9 and 30 Newton steps on these
+``--equilibrium``), not for the scripts' default, ``tc.minmax``, which takes 9 and 21 Newton steps on these
 first solves. The MPC
 problems use other values of ``regularization`` than the scripts, ``"inertia"`` for the unicycle and
-``"curvature"`` for the other two; the default takes 1.0 to 1.4 times their time
-per :term:`Newton step`.
+``"curvature"`` for the other two, and so the line search ``"distance"``; with the default
+``regularization`` and that line search, a :term:`Newton step` takes 1.0 to 1.4 times as long. The
+default line search of the two nonconvex problems, those of the quadcopter and of the unicycle, is
+the filter (:ref:`its effect <optimization-filter>`).
 
 .. list-table::
    :header-rows: 1
@@ -664,42 +666,42 @@ per :term:`Newton step`.
      - ``"python-sparse"``
    * - :ref:`MPC of a DC motor <example-mpc-dcmotor>`
      - 30
-     - 13
+     - 9
      - 0.15
-     - 0.011
-     - 0.16
-     - 19.0
+     - 0.017
+     - 0.15
+     - 19.7
    * - :ref:`MPC of a quadcopter <example-mpc-quadcopter>`
      - 100
      - 27
-     - 2.22
-     - 0.082
-     - 2.19
-     - 84.6
+     - 2.30
+     - 0.085
+     - 1.94
+     - 143
    * - :ref:`MPC of a unicycle <example-mpc-unicycle>`
      - 200
      - 22
-     - 1.86
-     - 0.085
-     - 2.09
-     - 122
+     - 1.89
+     - 0.086
+     - 1.98
+     - 133
    * - :ref:`MPC-MHE of a DC motor <example-mpcmhe-dcmotor>`
      - 60 future, 40 past
      - 9
-     - 0.35
-     - 0.039
-     - 0.43
-     - 44.7
+     - 0.32
+     - 0.036
+     - 0.41
+     - 51.3
    * - :ref:`MPC-MHE of a unicycle <example-mpcmhe-unicycle>`
      - 80 future, 30 past
      - 40
-     - 28.7
-     - 0.72
-     - 5.87
-     - 306
+     - 29.3
+     - 0.73
+     - 5.91
+     - 285
 
 TensCalc's solvers were not timed on these first solves. On the closed loop of the MPC-MHE of the DC
-motor, the median time per solve is 0.155 ms on ``"c"`` against TensCalc's 0.35 ms, with the same
+motor, the median time per solve of ``tc.equilibrium`` is 0.155 ms on ``"c"`` against TensCalc's 0.35 ms, with the same
 Newton steps (:doc:`/changes`).
 
 Notes on the ports and the tests

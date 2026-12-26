@@ -19,7 +19,7 @@ from ..codegen.core.computation import PRECISIONS
 from ..codegen.core.orderings import LDL_ORDERINGS
 from ..codegen.core.rewrites import DEFAULT_ROUNDS, DEFAULT_RULES, OBJECTIVES, check_rules
 
-MEASURED_OBJECTIVES: tuple[str, ...] = ("smallest_memory", "shortest_code")
+MEASURED_OBJECTIVES: tuple[str, ...] = ("measured_memory", "measured_code_size")
 """The values of ``rewrite_objective`` that measure the generated code."""
 
 REWRITE_OBJECTIVES: tuple[str, ...] = (*OBJECTIVES, *MEASURED_OBJECTIVES)
@@ -83,26 +83,37 @@ class OptimizeOptions:
         equalities_tolerance (float): largest infinity norm of the equality constraints at which they
             hold (``equalTolerance``).
         gap_tolerance (float): duality gap that ends the optimization
-            (``desiredDualityGap``).
+            (``desiredDualityGap``). When the cost is so large that rounding keeps the gap above it,
+            a gap of 1e-12 times the cost ends it too.
         scale_inequalities (bool): multiply each inequality by a constant so that it starts as
             ``1 >= 0`` (``scaleInequalities``).
+        slack_inequalities (bool): give each inequality ``F >= 0`` a new variable, its slack ``s``,
+            and solve with ``s >= 0`` and ``F == s`` instead, so that the starting point may violate
+            the inequalities (as in Ipopt; not in TensCalc). Each solve starts the slacks at ``F``,
+            or at 0.01 where ``F`` is smaller. Only in ``tc.optimize``, not for matrix inequalities.
+            The Newton matrix is larger. ``F >= 0`` holds only at the solution, up to
+            ``equalities_tolerance``: a cost with ``log(F)`` still needs a start with ``F > 0``. A
+            nonlinear inequality becomes a nonlinear equality, so a convex problem is no longer one,
+            and ``convexity="assume"`` is an error unless every inequality is linear.
         scale_cost (float): when nonzero, multiply the cost by a constant so that it starts at this
             value; the cost must not start at zero, or the solver stops with the reason
-            ``ZERO_COST`` (``scaleCost``). ``gradient_tolerance`` and ``gap_tolerance``, and the
+            ``CANNOT_SCALE_COST`` (``scaleCost``). ``gradient_tolerance`` and ``gap_tolerance``, and the
             smallest multiple of the Hessian, are multiplied by the same constant.
         mu_factor_fast (float): factor of the barrier parameter after good progress, with
             the equalities satisfied and a small gradient (``muFactorAggressive``).
         mu_factor_slow (float): factor of the barrier parameter after good progress with a
             large gradient (``muFactorConservative``).
-        affine_step (bool): compute, without taking it, a step along the affine direction (the
-            Newton direction with ``mu = 0``) before the step of each iteration (the opposite of
-            ``skipAffine``; default ``False``, as ``ipmPD_CStimesLambda``). The affine step sets
+        affine_step (bool | None): compute, without taking it, a step along the affine direction
+            (the Newton direction with ``mu = 0``) before the step of each iteration (the opposite
+            of ``skipAffine``). By default (``None``), only where ``tc.optimize`` proves that the
+            problem is convex or takes it as such (``convexity``), except on the JAX backend and with
+            ``line_search="filter"``; the solver's class has the choice made, ``True`` or ``False``. ``False`` by default in ``tc.equilibrium`` and ``tc.minmax``. The affine step sets
             ``mu`` to ``sigma * gap / nF`` with ``sigma`` the gap it would reach relative to the
             current one, raised to ``affine_exponent``, and the step that follows is along the
             direction with Mehrotra's correction, as ``ipmPD_CS.m``; the update of ``lambda`` stays
             multiplicative. An iteration whose affine step is too short to set ``mu`` from ``sigma``
-            updates ``mu`` as with ``affine_step=False`` (not in TensCalc, which keeps ``mu``). Not
-            on the JAX backend.
+            first raises ``mu`` to ``sigma * gap / nF`` when it is below, and after the step updates it
+            as with ``affine_step=False`` (not in TensCalc, which keeps ``mu``). Not in the JAX loop.
         affine_exponent (int): exponent of the barrier update after an affine step, 2 or 3
             (``delta``); unused without ``affine_step``.
         weight_correction (bool): multiply Mehrotra's correction by the affine step ``alpha_a``
@@ -113,35 +124,43 @@ class OptimizeOptions:
             weighs the correction less. ``True`` by default, but ``False`` in ``tc.equilibrium``;
             unused without ``affine_step``.
         affine_gradient_condition (bool): set ``mu`` from ``sigma`` only when the gradient is
-            also small (the test of the fast decrease of ``mu`` with ``affine_step=False``,
-            ``mu_factor_fast``), and otherwise update ``mu`` as with ``affine_step=False`` (not
-            in TensCalc, whose choice from ``sigma`` looks at the complementarity alone); unused
-            without ``affine_step``.
+            also small (at most ``gradient_tolerance``, or 1e-4 when larger, 1e-3 in the games),
+            and otherwise update ``mu`` as with ``affine_step=False`` (not in TensCalc, whose choice
+            from ``sigma`` looks at the complementarity alone); unused without ``affine_step``.
         min_step (float): smallest step of the line search (``alphaMin``).
         max_step (float): largest step of the line search (``alphaMax``).
         same_step (bool): same step for the primal and dual variables
             (``coupledAlphas``). With ``False``, the duals of the inequalities take the largest
             step that keeps them positive (for the dual matrices of matrix inequalities, not in
             TensCalc, a step halved until they are positive definite).
-        line_search (str): how the solver chooses the length of a step. ``"distance"`` (default)
+        line_search (str | None): how the solver chooses the length of a step. ``"distance"``
             takes the longest step that keeps the inequalities positive. ``"filter"``, only in
             ``tc.optimize``, also asks the step to reduce the cost (with the barrier) or the
             violation of the equalities, as Ipopt does (Wächter and Biegler, 2006), and decreases
             ``mu`` by Ipopt's rule (:mod:`pytenscalc.solvers.filter_search`). When no step does,
             it looks for a nearby point that violates the equalities less
             (:mod:`pytenscalc.solvers.restoration`), which adds up to 40% to the generated code of
-            problems with equalities. It needs ``loop="python"``, the default on the Python
-            backends, and neither ``affine_step`` nor matrix inequalities; ``same_step`` and
-            ``mu_factor_slow`` are then not used.
+            problems with equalities. It accepts neither ``affine_step`` nor matrix inequalities,
+            and the backend ``jax`` runs it with ``loop="python"``; ``same_step`` and
+            ``mu_factor_slow`` are then not used. By default (``None``), ``tc.optimize`` takes
+            ``"filter"`` for a problem that it does not recognize as convex, and ``"distance"`` for
+            the others and wherever the filter is not accepted: with matrix inequalities,
+            ``affine_step=True`` or another ``regularization``, and on the backend ``jax``; the
+            solver's class has the choice made. ``"distance"`` in ``tc.equilibrium`` and
+            ``tc.minmax``.
         check_inertia (bool): when the exit tests pass, check that the Newton matrix (and, for a
             min-max, the maximizer's block) has the inertia of a local solution, and return
             ``WRONG_INERTIA`` instead of ``SUCCESS`` when it does not (default ``True``, ``False``
             for the equilibrium solver; not in TensCalc, whose solvers return success at any
-            stationary point). It costs almost nothing: it counts the signs of the pivots of the
-            last factorization. Pivots within ``1e-9`` times the largest entry of the
-            matrix (for a min-max, of its rows of the primal variables) count as neither positive
-            nor negative, so the flat directions of convex problems do not fail the check, except those
-            that come from an equality. When the factorization failed, the check is skipped, and the
+            stationary point). It counts the signs of the pivots. With the default
+            ``regularization`` of ``tc.optimize``, and with ``"inertia_refinement"`` or ``"fixed"`` in
+            ``tc.minmax``, those of the last factorization, and if they are wrong, of up to three
+            more (six with inequalities) with other multiples of the identity: the check then holds whatever the scale of
+            the problem, and rounding in flat directions does not fail it. With
+            the others, those of the last factorization: pivots within ``1e-9`` times the largest
+            entry of the matrix (for a min-max, of its rows of the primal variables) then count as neither
+            positive nor negative, so the flat directions of convex problems do not fail the check,
+            except those that come from an equality. When the factorization failed, the check is skipped, and the
             printed summary says so. Left out when the problem is taken as convex (``convexity``).
             The equilibrium solver has no such inertia and refuses it.
         regularization_tolerance (float): the solver only stops once the multiple added to the
@@ -252,10 +271,11 @@ class OptimizeOptions:
         rewrite_rounds (int): the most rounds of the rules: with more, a rule applies to the forms
             other rules added (a round adds at most one level of nested rewrites).
         rewrite_objective (str): what the choice among the forms minimizes: an estimate made
-            before any code exists (``"operations"``, the arithmetic operations; ``"memory"``,
-            the entries stored; ``"code"``, the nodes), or a measure of the generated code:
-            ``"smallest_memory"`` (memory slots on the C backends, entries on the Python ones) or
-            ``"shortest_code"`` (bytes of the source) generates the code with each estimate and
+            before any code exists (``"estimated_operations"``, the arithmetic operations;
+            ``"estimated_memory"``, the entries stored; ``"estimated_code_size"``, the nodes), or
+            a measure of the generated code:
+            ``"measured_memory"`` (memory slots on the C backends, entries on the Python ones) or
+            ``"measured_code_size"`` (bytes of the source) generates the code with each estimate and
             keeps the best, which costs one more code generation per estimate.
         precision (str): the floating-point type of the generated computations: ``"double"``
             (the default, 64 bits) or ``"single"`` (32 bits, machine epsilon ``1.2e-7``; not in
@@ -280,17 +300,18 @@ class OptimizeOptions:
     equalities_tolerance: float = 1e-4
     gap_tolerance: float = 1e-5
     scale_inequalities: bool = True
+    slack_inequalities: bool = False
     scale_cost: float = 0.0
     mu_factor_fast: float = 0.2
     mu_factor_slow: float = 0.95
-    affine_step: bool = False
+    affine_step: bool | None = None
     affine_exponent: int = 3
     weight_correction: bool = True
     affine_gradient_condition: bool = False
     min_step: float = 1e-7
     max_step: float = 1.0
     same_step: bool = True
-    line_search: str = "distance"
+    line_search: str | None = None
     check_inertia: bool = True
     regularization_tolerance: float = 1e-6
     relative_direction_error: bool = False
@@ -314,7 +335,7 @@ class OptimizeOptions:
     c_unroll_loops: int | None = None
     rewrite_rules: tuple[str, ...] = DEFAULT_RULES
     rewrite_rounds: int = DEFAULT_ROUNDS
-    rewrite_objective: str = "operations"
+    rewrite_objective: str = "estimated_operations"
     precision: str = "double"
 
     def __post_init__(self) -> None:
@@ -348,7 +369,7 @@ class OptimizeOptions:
             )
         if self.rewrite_rounds < 1:
             raise ValueError(f"rewrite_rounds must be at least 1 (not {self.rewrite_rounds})")
-        if self.line_search not in LINE_SEARCHES:
+        if self.line_search is not None and self.line_search not in LINE_SEARCHES:
             raise ValueError(
                 f"line_search must be one of {LINE_SEARCHES} (not {self.line_search!r})"
             )
@@ -360,6 +381,8 @@ class OptimizeOptions:
                     'line_search="filter" needs affine_step=False and '
                     'regularization="inertia_refinement"'
                 )
+        if self.slack_inequalities and isinstance(self, (EquilibriumOptions, MinmaxOptions)):
+            raise ValueError("slack_inequalities is only for tc.optimize")
         if self.affine_exponent not in (2, 3):
             raise ValueError(f"affine_exponent must be 2 or 3 (not {self.affine_exponent})")
         if self.c_ldl_ordering not in LDL_ORDERINGS:
@@ -460,10 +483,12 @@ class EquilibriumOptions(OptimizeOptions):
     changed.
 
     Attributes:
+        affine_step (bool | None): ``False``.
+        line_search (str | None): ``"distance"``.
         regularization (str): ``"none"``, the only value: the Newton matrix of an equilibrium is not
             symmetric, and TensCalc's multiples of the identity do not enter it either.
         weight_correction (bool): ``False``: with ``True``, more solves of the unicycle's MPC-MHE
-            fail (49 of 370 instead of 30).
+            fail (48 of 370 instead of 24).
         factorization (str): ``"lu"`` (the default) factors the (non-symmetric) Newton matrix ``W``;
             ``"normal_equations"`` solves ``W'W dx = W'b`` with LDL (``useLDL``).
             Advised for sparse games: faster on ``python-sparse``, as fast on ``python-scipy``;
@@ -472,6 +497,8 @@ class EquilibriumOptions(OptimizeOptions):
             as in :class:`OptimizeOptions`.
     """
 
+    affine_step: bool | None = False
+    line_search: str | None = "distance"
     check_inertia: bool = False  # the equilibrium solver has no such inertia
     regularization: str = "none"
     weight_correction: bool = False
@@ -491,11 +518,14 @@ class MinmaxOptions(OptimizeOptions):
     ``parameters4minmax.m``): the fields of :class:`OptimizeOptions`, with these defaults changed.
 
     Attributes:
+        affine_step (bool | None): ``False``.
+        line_search (str | None): ``"distance"``.
         regularization (str): the multiples of the identity added to the Hessians in the minimizer's
-            and the maximizer's variables and to the equality block: ``"fixed"`` (the default),
-            ``"none"``, or adjusted from the inertia of the Newton matrix and of the maximizer's
-            block, with ``"inertia_refinement"`` or ``"inertia"`` (TensCalc's rule), as in
-            :class:`OptimizeOptions`; there is no ``"curvature"``.
+            and the maximizer's variables and to the equality block: adjusted from the inertia of
+            the Newton matrix and of the maximizer's block, with ``"inertia_refinement"`` (the
+            default) or ``"inertia"`` (TensCalc's rule), as in :class:`OptimizeOptions`;
+            ``"fixed"``, which keeps their initial values; or ``"none"``. There is no
+            ``"curvature"``.
         regularization_tolerance (float): the solver only stops once the multiple added for
             the minimizer is below this value (``addEye2HessianUtolerance``).
         regularization_tolerance_max (float): same for the maximizer
@@ -512,7 +542,8 @@ class MinmaxOptions(OptimizeOptions):
             Not in TensCalc.
     """
 
-    regularization: str = "fixed"
+    affine_step: bool | None = False
+    line_search: str | None = "distance"
     repel_wrong_inertia: bool = False
     relative_direction_error: bool = True
     regularization_tolerance_max: float = 1e-6
@@ -522,3 +553,23 @@ class MinmaxOptions(OptimizeOptions):
         self._check_choice("regularization", ("none", "fixed", "inertia", "inertia_refinement"))
         if self.repel_wrong_inertia and not self.inertia_refinement:
             raise ValueError('repel_wrong_inertia=True needs regularization="inertia_refinement"')
+
+
+def checks_signs_at_exit(variant: str, options: OptimizeOptions) -> bool:
+    """Whether the inertia at a solution is that of the signs of the pivots
+    (``ipm_solver._right_inertia_at_exit``): with ``regularization="inertia_refinement"``, and with the fixed
+    multiples of a min-max.
+
+    Args:
+        variant (str): ``"optimize"``, ``"equilibrium"`` or ``"minmax"``.
+        options (OptimizeOptions): the options.
+
+    Returns:
+        bool: whether it is.
+    """
+    if variant == "equilibrium" or options.skips_inertia:
+        return False
+    fixed = variant == "minmax" and options.regularization == "fixed"
+    return options.inertia_refinement or (
+        fixed and options.check_inertia and options.factorization == "ldl"
+    )

@@ -16,6 +16,9 @@ The paper times it against ``N``. As in its MATLAB script ``smsvm_ex.m``:
 - it adds no multiple of the identity to the Hessian, and takes an affine step
   (``affine_step=True``).
 
+Unlike that script, it keeps the default ``weight_correction=True``: with ``False``, as in TensCalc,
+some solves fail at large ``N``.
+
 Run from the repository root with (``N`` defaults to 100)::
 
     uv run python examples/tenscalc_paper/svm.py [N] [--backend c] [--repeats 1000]
@@ -35,7 +38,6 @@ FEATURES = 20  # K
 LAMBDA = 1.0  # the weight of |beta|^2
 OPTIONS = tc.OptimizeOptions(
     affine_step=True,
-    weight_correction=False,  # as TensCalc
     regularization="none",
     verbose_level=0,
 )

@@ -56,6 +56,12 @@ Interior-point method: the loop
 
 .. automodule:: pytenscalc.solvers.ipm_solver_c
 
+.. automodule:: pytenscalc.solvers.filter_search
+
+.. automodule:: pytenscalc.solvers.restoration
+
+.. automodule:: pytenscalc.solvers.filter_search_c
+
 Cache of generated solvers
 --------------------------
 

@@ -43,6 +43,14 @@ def _is_scalar(ts: Times) -> bool:
     return np.ndim(ts) == 0 if not isinstance(ts, Expression) else ts.shape == ()
 
 
+def _time_vector(ts: Times, N: int) -> Series:
+    """The vector of times ``ts``, once checked that it has shape ``(N,)``."""
+    if not isinstance(ts, Expression | np.ndarray) or ts.shape != (N,):
+        shape = getattr(ts, "shape", ())
+        raise ValueError(f"the vector of times has shape {shape}, not ({N},)")
+    return ts
+
+
 def _is_numeric(*values: Any) -> bool:
     """Whether none of ``values`` is a symbolic expression."""
     return not any(isinstance(value, Expression) for value in values)
@@ -60,7 +68,7 @@ def _join_columns(first: Series, middle: Series, last: Series) -> Series:
         Series: the matrix, shape (n, N).
     """
     if _is_numeric(first, middle, last):
-        return np.column_stack([first, middle, last])
+        return np.column_stack([np.asarray(first), np.asarray(middle), np.asarray(last)])
     return concatenate([first, middle, last], axis=1)
 
 
@@ -85,9 +93,8 @@ def _steps(ts: Times, N: int) -> Times:
     """The lengths of the ``N - 1`` steps between ``N`` times: ``ts`` itself when it is a scalar."""
     if _is_scalar(ts):
         return ts
-    if ts.shape != (N,):
-        raise ValueError(f"the vector of times has shape {ts.shape}, not ({N},)")
-    return ts[1:] - ts[:-1]
+    times = _time_vector(ts, N)
+    return times[1:] - times[:-1]
 
 
 def integral(x: Series, ts: Times) -> Series:
@@ -103,18 +110,19 @@ def integral(x: Series, ts: Times) -> Series:
     N = x.shape[-1]
     if _is_scalar(ts):
         if _is_numeric(x, ts):
-            weights = np.full(N, float(ts))  # shape: (N,)
+            weights = np.full(N, float(np.asarray(ts)))  # shape: (N,)
             weights[[0, -1]] *= 0.5
         else:
             weights = concatenate([0.5 * ts, ts * ones(N - 2), 0.5 * ts])  # shape: (N,)
     else:
-        if ts.shape != (N,):
-            raise ValueError(f"the vector of times has shape {ts.shape}, not ({N},)")
-        first = ts[1:2] - ts[0:1]  # shape: (1,)
-        middle = ts[2:] - ts[:-2]  # shape: (N - 2,)
-        last = ts[-1:] - ts[-2:-1]  # shape: (1,)
+        times = _time_vector(ts, N)
+        first = times[1:2] - times[0:1]  # shape: (1,)
+        middle = times[2:] - times[:-2]  # shape: (N - 2,)
+        last = times[-1:] - times[-2:-1]  # shape: (1,)
         if _is_numeric(x, ts):
-            weights = 0.5 * np.concatenate([first, middle, last])
+            weights = 0.5 * np.concatenate(
+                [np.asarray(first), np.asarray(middle), np.asarray(last)]
+            )
         else:
             weights = 0.5 * concatenate([first, middle, last])
     return x @ weights
@@ -141,20 +149,21 @@ def derivative(x: Series, ts: Times) -> Series:
         last = (0.5 * x[:, -3] - 2 * x[:, -2] + 1.5 * x[:, -1]) / ts  # shape: (n,)
         return _join_columns(first, middle, last)
     # the derivative at t_k of the parabola through three neighboring samples, as TensCalc
-    t0, t1, t2 = ts[:-2], ts[1:-1], ts[2:]  # shape: (N - 2,) each
+    times = _time_vector(ts, x.shape[1])
+    t0, t1, t2 = times[:-2], times[1:-1], times[2:]  # shape: (N - 2,) each
     # weights of x[k-1], x[k], x[k+1] for the derivative at the middle time t1
     middle = (
         _scale_columns(x[:, :-2], (t1 - t2) / ((t0 - t2) * (t0 - t1)))
         + _scale_columns(x[:, 1:-1], (t0 + t2 - 2 * t1) / ((t1 - t2) * (t0 - t1)))
         + _scale_columns(x[:, 2:], (t0 - t1) / ((t0 - t2) * (t2 - t1)))
     )  # shape: (n, N - 2)
-    a, b, c = ts[0], ts[1], ts[2]
+    a, b, c = times[0], times[1], times[2]
     first = (
         (2 * a - b - c) / ((a - c) * (a - b)) * x[:, 0]
         + (c - a) / ((b - c) * (a - b)) * x[:, 1]
         + (a - b) / ((a - c) * (b - c)) * x[:, 2]
     )  # shape: (n,)
-    a, b, c = ts[-3], ts[-2], ts[-1]
+    a, b, c = times[-3], times[-2], times[-1]
     last = (
         (c - b) / ((a - b) * (a - c)) * x[:, -3]
         + (a - c) / ((a - b) * (b - c)) * x[:, -2]
@@ -231,7 +240,7 @@ def _rows_times(row: Series, x: Series) -> Series:
 def _stack_rows(first: Series, rest: Series) -> Series:
     """The matrix with the row ``first`` (shape (N,)) above ``rest`` (shape (3, N))."""
     if _is_numeric(first, rest):
-        return np.vstack([first, rest])
+        return np.vstack([np.asarray(first), np.asarray(rest)])
     return concatenate([first.reshape(1, first.shape[0]), rest], axis=0)
 
 
@@ -244,14 +253,20 @@ def _quaternion_parts(q: Series) -> tuple[Series | None, Series]:
     raise ValueError(f"a quaternion has 4 rows, or 3 for a pure one, not {q.shape[0]}")
 
 
+def _full_quaternion_parts(q: Series) -> tuple[Series, Series]:
+    """The scalar part and the vector part of ``q``, which must have 4 rows."""
+    scalar, vector = _quaternion_parts(q)
+    if scalar is None:
+        raise ValueError("the first quaternion must have 4 rows")
+    return scalar, vector
+
+
 def _quaternion_product(p: Series, q: Series, conjugate_p: bool) -> Series:
     """The products ``p q`` (or ``p* q``) of two time series of quaternions."""
-    p0, pv = _quaternion_parts(p)
+    p0, pv = _full_quaternion_parts(p)
     q0, qv = _quaternion_parts(q)
     if conjugate_p:
         pv = -pv
-    if p0 is None:
-        raise ValueError("the first quaternion must have 4 rows")
     if q0 is None:  # full times pure: (-pv . qv, p0 qv + pv x qv)
         return _stack_rows(-dot(pv, qv), _rows_times(p0, qv) + cross(pv, qv))
     scalar = p0 * q0 - dot(pv, qv)  # shape: (N,)
@@ -300,7 +315,7 @@ def rotation(q: Series, x: Series) -> Series:
     Returns:
         Series: the rotated vectors, shape (3, N).
     """
-    q0, qv = _quaternion_parts(q)
+    q0, qv = _full_quaternion_parts(q)
     # q x = (-qv . x, q0 x + qv x x), then (q x) q* keeps the vector part
     minus_scalar = dot(qv, x)  # shape: (N,)
     vector = _rows_times(q0, x) + cross(qv, x)  # shape: (3, N)
@@ -318,7 +333,7 @@ def rotation_t(q: Series, x: Series) -> Series:
     Returns:
         Series: the rotated vectors, shape (3, N).
     """
-    q0, qv = _quaternion_parts(q)
+    q0, qv = _full_quaternion_parts(q)
     scalar = dot(qv, x)  # shape: (N,)
     vector = _rows_times(q0, x) + cross(x, qv)  # shape: (3, N)
     return _rows_times(scalar, qv) + _rows_times(q0, vector) + cross(vector, qv)
@@ -397,8 +412,10 @@ def step(f: Callable[..., Series], method: str = "forward_euler") -> Callable[..
 
     def F(x: Series, u: Series | None, h: Times, x_next: Series | None = None) -> Series:
         inputs = [] if u is None else [u]
-        if method in IMPLICIT and x_next is None:
-            raise ValueError(f"the method {method!r} is implicit: give x_next")
+        if x_next is None:
+            if method in IMPLICIT:
+                raise ValueError(f"the method {method!r} is implicit: give x_next")
+            x_next = x  # the explicit methods do not use it
         if method == "forward_euler":
             return x + _scale_columns(_call(f, x, inputs), h)
         if method == "backward_euler":
@@ -456,9 +473,11 @@ def ode(
         raise ValueError(f"unknown method {method!r}: one of {', '.join(METHODS)}")
     N = x.shape[1]
     h = _steps(ts, N)
-    times = ts
+    times: Series | None = None  # shape: (N,), when f takes the times
     if with_time and _is_scalar(ts):
-        times = ts * as_expression(np.arange(N, dtype=float))  # shape: (N,)
+        times = ts * as_expression(np.arange(N, dtype=float))
+    elif with_time:
+        times = _time_vector(ts, N)
     held = [] if u_zoh is None else [u_zoh[:, : N - 1]]
     if u_zoh is not None and u_zoh.shape[1] not in (N - 1, N):
         raise ValueError(f"u_zoh has {u_zoh.shape[1]} columns, not {N - 1} or {N}")
@@ -467,11 +486,11 @@ def ode(
 
     def inputs_at(where: str) -> list[Series]:
         """The inputs of ``f`` at the start, middle or end of each step."""
-        values = list(held)
+        values: list[Series] = list(held)
         if u_continuous is not None:
             start, end = u_continuous[:, : N - 1], u_continuous[:, 1:]
             values.append({"start": start, "end": end, "middle": 0.5 * (start + end)}[where])
-        if with_time:
+        if times is not None:
             start, end = times[: N - 1], times[1:]
             values.append({"start": start, "end": end, "middle": 0.5 * (start + end)}[where])
         return values

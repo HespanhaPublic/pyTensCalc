@@ -148,7 +148,7 @@ class Computation:
         self.copies = []
         self.rewrite_rules = DEFAULT_RULES
         self.rewrite_rounds = DEFAULT_ROUNDS
-        self.rewrite_objective = "operations"
+        self.rewrite_objective = "estimated_operations"
         self.rewrite_report = {}
         self.statistics = {}
 

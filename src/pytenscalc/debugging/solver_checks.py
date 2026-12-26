@@ -51,7 +51,7 @@ def load_problem(spec: str) -> Any:
     if not (BENCHMARKS / "compare_c_blocks.py").exists():
         raise SystemExit(f"{spec!r}: give the problem as path/to/module.py:function")
     sys.path.insert(0, str(BENCHMARKS))
-    import compare_c_blocks
+    import compare_c_blocks  # pyright: ignore[reportMissingImports]
 
     if spec not in compare_c_blocks.PROBLEMS:
         names = ", ".join(compare_c_blocks.PROBLEMS)

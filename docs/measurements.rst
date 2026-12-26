@@ -9,7 +9,8 @@ solve times grow with the size of a problem and how they compare with Ipopt's. T
 expect, not a guarantee: another problem can behave differently, so check a change of option on
 the problems at hand, from several starts. The counts of ``tc.optimize`` were made with
 ``regularization="curvature"``, the default at the time, unless noted, and can differ with today's
-default; those of the affine step and of the weighted correction were made with today's defaults.
+default; those of the affine step and of the weighted correction were made with today's defaults, but without
+the affine step where they say "the default": it was then off for every problem.
 
 .. _measurements-affine:
 
@@ -144,7 +145,7 @@ The data memory (the doubles that the generated code stores) and the nonzeros of
 grow as :math:`N` on every example but the lasso, whose Newton matrix depends only on its 20
 features, as in the paper (:math:`N^2`
 for the dense LQR). pyTensCalc builds in seconds where TensCalc took minutes (lasso: 7 against 2,023
-seconds at :math:`N = 1000`; SVM: 5 against 3,991).
+seconds at :math:`N = 1000`; SVM: 18 against 3,991).
 
 .. figure:: examples/figures/scaling_mpcmhe_arx.png
    :width: 100%

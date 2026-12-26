@@ -10,7 +10,9 @@ Method:
    longest coordinate (the others enumerated); the diagonal lines are dropped (the diagonal is
    always in the factor). The matrix is symmetrized by adding each line transposed.
 2. Atoms. The rows are cut into arithmetic runs (atoms) so that every line's rows are a union of
-   whole atoms, and the lines into pieces between one row atom and one column atom.
+   whole atoms, and the lines into pieces between one row atom and one column atom. When the stages
+   come out coupled across many of them, the atoms that hold several chains one after the other
+   are cut too (:func:`narrow_stages`).
 3. Stages. Long atoms (at least ``LONG`` rows) are chains whose rows follow the stages: a piece
    that moves along two chains together ties their stages (the least shift wins); the rows of short
    atoms take the last stage of their neighbours, unless they touch a long piece (a row coupled to
@@ -36,6 +38,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import warnings
 from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -47,6 +50,8 @@ from ...symbolic.affine import AffineBlock
 LONG = 8  # rows of a chain (atoms shorter than this are short); counts of a long coordinate
 SHORT_LIMIT = 512  # most lines of one block, and most pieces of one line
 ATOM_LIMIT = 4096  # most atoms
+WIDE = 0.9  # stages coupled across more than this fraction of them are refused, for an LDL
+COSTLIER = 1.5  # and so are those whose factor takes this many times minimum degree's operations
 
 
 class NoStages(Exception):
@@ -208,7 +213,12 @@ def atoms_of(n: int, lines: list[Line]) -> list[Atom]:
         Atom(line.r0, line.dr if line.dr else 1, line.count if line.dr else 1) for line in lines
     }
     for run in sorted(runs, key=lambda run: (run.start, run.step, run.count)):
-        atoms = [part for atom in atoms for part in _split(atom, run)]
+        start, last = run.start, run.last()
+        atoms = [
+            part
+            for atom in atoms
+            for part in ((atom,) if atom.start > last or atom.last() < start else _split(atom, run))
+        ]
         if len(atoms) > ATOM_LIMIT:
             raise NoStages("too many atoms")
     return sorted(atoms, key=lambda atom: atom.start)
@@ -222,14 +232,14 @@ class Rows:
     located: dict[int, tuple[int, int]]  # (atom, position) of rows already located
     diagonal: list[Atom]  # rows with a diagonal entry
 
-    def __init__(self, n: int, blocks: list[AffineBlock]) -> None:
+    def __init__(self, n: int, blocks: list[AffineBlock], separate: bool = False) -> None:
+        """With ``separate``, atoms that hold several chains one after the other are cut
+        (:meth:`_separate_chains`)."""
         lines = matrix_lines(blocks)
         self.atoms = atoms_of(n, lines)
-        self.pieces = [[] for _ in self.atoms]
-        self.located = {}
-        for line in lines:
-            for piece in self.pieces_of(line):
-                self.pieces[piece.a].append(piece)
+        self._cut_lines(lines)
+        while separate and self._separate_chains(lines):
+            self._cut_lines(lines)
         self.diagonal = []
         for block in blocks:
             for line in block_lines(block):
@@ -241,6 +251,42 @@ class Rows:
                     k, remainder = divmod(line.c0 - line.r0, line.dr - line.dc)
                     if remainder == 0 and 0 <= k < line.count:
                         self.diagonal.append(Atom(line.r0 + k * line.dr, 1, 1))
+
+    def _cut_lines(self, lines: list[Line]) -> None:
+        """The pieces of the lines between the atoms."""
+        self.pieces = [[] for _ in self.atoms]
+        self.located = {}
+        for line in lines:
+            for piece in self.pieces_of(line):
+                self.pieces[piece.a].append(piece)
+
+    def _separate_chains(self, lines: list[Line]) -> bool:
+        """Cut each atom that one line couples with several long atoms, where the line passes
+        from one to the next: the atom holds several chains one after the other (as the
+        multipliers of the bounds of several variables, stored together), whose stages would
+        otherwise differ by a chain's length. Returns whether an atom was cut."""
+        cuts: dict[int, set[int]] = {}  # atom -> positions where a part starts
+        for line in lines:
+            along: dict[int, list[Piece]] = {}
+            for piece in self.pieces_of(line):
+                along.setdefault(piece.a, []).append(piece)
+            for a, pieces in along.items():
+                if len({piece.b for piece in pieces if piece.db and piece.count >= LONG}) < 2:
+                    continue
+                for piece in pieces:
+                    if piece.da in (1, -1) or piece.count == 1:
+                        ends = piece.pa, piece.pa + (piece.count - 1) * piece.da
+                        cuts.setdefault(a, set()).update((min(ends), max(ends) + 1))
+        atoms = []
+        for a, atom in enumerate(self.atoms):
+            starts = sorted({0, atom.count} | cuts.get(a, set()))
+            for begin, end in itertools.pairwise(starts):
+                atoms.append(Atom(atom.start + begin * atom.step, atom.step, end - begin))
+        if len(atoms) > ATOM_LIMIT:
+            raise NoStages("too many atoms")
+        changed = len(atoms) > len(self.atoms)
+        self.atoms = atoms
+        return changed
 
     def has_entry(self, i: int, j: int) -> bool:
         """Whether the matrix has a structural nonzero at (i, j)."""
@@ -274,8 +320,12 @@ class Rows:
         remaining = (atom.count - 1 - i) // step if step > 0 else i // (-step)
         return step, remaining + 1
 
-    def pieces_of(self, line: Line) -> list[Piece]:
-        """The pieces of a line, in order along it."""
+    def pieces_of(self, line: Line, limit: int | None = SHORT_LIMIT) -> list[Piece]:
+        """The pieces of a line, in order along it.
+
+        Raises:
+            NoStages: if there are more than ``limit`` (``None``: no limit).
+        """
         result = []
         k = 0
         while k < line.count:
@@ -288,7 +338,7 @@ class Rows:
                 count = 1
             result.append(Piece(a, i, da, b, j, db, count))
             k += count
-            if len(result) > SHORT_LIMIT:
+            if limit is not None and len(result) > limit:
                 raise NoStages("a line cut into too many pieces")
         return result
 
@@ -455,6 +505,29 @@ def find_stages(rows: Rows) -> Stages:
     return stages
 
 
+def narrow_stages(n: int, blocks: list[AffineBlock]) -> Stages:
+    """The stages of a symmetric matrix; when they are coupled across ``LONG`` or more of them,
+    the stages with the chains stored one after the other separated (:class:`Rows`), if these
+    are coupled across fewer."""
+    stages, reason = None, None
+    try:
+        stages = find_stages(Rows(n, blocks))
+        if stages.width < LONG:
+            return stages
+    except NoStages as error:
+        reason = error
+    try:
+        separated = find_stages(Rows(n, blocks, separate=True))
+        if stages is None or separated.width < stages.width:
+            return separated
+    except NoStages:
+        pass
+    if stages is None:
+        assert reason is not None
+        raise reason
+    return stages
+
+
 # ----------------------------------------------------------------------------------------------
 # 3b. the fold: the second half of the stages reversed, to eliminate from both ends
 # ----------------------------------------------------------------------------------------------
@@ -492,12 +565,13 @@ class Fold:
         run = self.runs.get(a)
         return run is not None and i >= run[0]
 
-    def lines(self, line: Line) -> list[tuple[int, Line]]:
+    def lines(self, line: Line, limit: int | None = SHORT_LIMIT) -> list[tuple[int, Line]]:
         """The line's entries, folded: lines, each with the position ``k`` along ``line`` of its
-        first entry."""
+        first entry. ``limit`` is that of :meth:`Rows.pieces_of`: ``None`` once the stages are
+        chosen, when many pieces only make the code longer."""
         result = []
         k = 0
-        for piece in self.rows.pieces_of(line):
+        for piece in self.rows.pieces_of(line, limit):
             cuts = {0, piece.count}
             for atom, position, step in (
                 (piece.a, piece.pa, piece.da),
@@ -962,6 +1036,31 @@ def _schedule_stages(factor: StageFactor) -> None:
 OPTIONS = ((1, True), (1, False), (0, True), (0, False))  # (lookahead, sweeps) tried
 
 
+def minimum_degree_operations(n: int, blocks: list[AffineBlock]) -> int:
+    """The operations of the numeric LDL (:func:`operations`) ordered by minimum degree on the
+    matrix's entries: a cost that grows with the size, unlike that of the stages."""
+    from .factorizations import _symmetric_ordering
+
+    rows: list[dict[int, int]] = [{} for _ in range(n)]
+    for block in blocks:
+        for i, j in zip(*(axis.tolist() for axis in block.subscripts())):
+            rows[i][j] = rows[j][i] = min(i, j) * n + max(i, j)
+    with warnings.catch_warnings():  # the factorization itself warns, when it uses this ordering
+        warnings.simplefilter("ignore")
+        permutation = _symmetric_ordering(rows)
+    position = np.argsort(permutation).tolist()
+    columns: list[set[int]] = [set() for _ in range(n)]  # rows of each column of L, by position
+    for i, row in enumerate(rows):
+        for j in row:
+            if position[i] < position[j]:
+                columns[position[i]].add(position[j])
+    for k in range(n):  # a column's rows are also those of its first row's column
+        if columns[k]:
+            first = min(columns[k])
+            columns[first] |= columns[k] - {first}
+    return operations([len(column) for column in columns])
+
+
 def stage_factor(
     n: int, blocks: list[AffineBlock], options=OPTIONS, folds: bool = True, ldl: bool = False
 ) -> StageFactor:
@@ -974,13 +1073,16 @@ def stage_factor(
     diagonal may have structural zeros, where the LU's rows are matched to put a nonzero on every
     diagonal entry), an elimination with a pivot that vanishes whatever the values
     (:func:`vanishing_pivot`) is no candidate, and the one that postpones the rows of these zeros
-    replaces it."""
-    stages = find_stages(Rows(n, blocks))
+    replaces it, and stages coupled across ``LONG`` or more of them are refused when they take more
+    than ``COSTLIER`` times the operations of minimum degree."""
+    stages = narrow_stages(n, blocks)
+    if ldl and stages.count >= 2 * LONG and stages.width > WIDE * stages.count:
+        raise NoStages("stages coupled with nearly all the others, which cannot repeat")
     variants: list[tuple[Stages, Fold | None]] = [(stages, None)]
     fold = fold_of(stages) if folds else None
     if fold is not None:
         try:
-            folded = find_stages(Rows(n, fold.blocks(blocks)))
+            folded = narrow_stages(n, fold.blocks(blocks))
             # a fold whose stages are not the pairs (k, count - 1 - k), as when the chains start
             # at different stages, leaves irregular stages throughout: nothing would repeat
             if folded.count <= stages.count - fold.middle + 2 * stages.width + 2:
@@ -1015,6 +1117,10 @@ def stage_factor(
         )
     if best is None:
         raise NoStages("no elimination by stages")
+    # stages coupled across few of them, as along a horizon, cost about the same as minimum degree
+    wide = ldl and stages.width >= LONG
+    if wide and best[1] > COSTLIER * minimum_degree_operations(n, blocks):
+        raise NoStages("many more operations than with minimum degree")
     _schedule_stages(best[3])
     return best[3]
 

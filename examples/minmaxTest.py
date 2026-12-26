@@ -84,7 +84,6 @@ def build_solver(case: str) -> tuple[type, bool]:
         },
         options=tc.MinmaxOptions(
             scale_cost=0,
-            regularization="inertia_refinement",
             scale_inequalities=False,
             verbose_level=3,  # TensCalc's level 4; pytenscalc's most verbose level is 3
         ),

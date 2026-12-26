@@ -31,9 +31,9 @@ The generated solver is then called many times with new parameter values, which 
 optimizations need, such as model predictive control (MPC: choosing the next control of a system by
 optimizing its predicted behavior, again at every time step) and moving-horizon estimation
 (estimating the state of a system from its last measurements). On the minimizations of the
-benchmarks, the C solver takes from 0.04 ms per solve (200 variables, no constraints) to 41 ms (MPC
+benchmarks, the C solver takes from 0.02 ms per solve (200 variables, no constraints) to 42 ms (MPC
 of a quadcopter over 500 time steps); a second kind of C code, `"c-blocks"` (see
-[Backends](#backends)), takes 19 ms on the latter.
+[Backends](#backends)), takes 18 ms on the latter.
 
 Three kinds of problems are supported:
 
@@ -96,13 +96,13 @@ problem, options, backend and class name loads it without generating or compilin
 Structural zeros are the entries known to be zero for any data; scalarized code writes one
 instruction per remaining entry (structural nonzero).
 
-| Backend           | What it generates                                                                                                                                                                                                                                            | Use it for                                                |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
-| `"c"`             | scalarized C: one instruction per structural nonzero, the sparse LDL and LU factorizations unrolled, runs of similar instructions written as loops, the solver loop in C too (a solve is one call); no library dependencies, compiled with the system's `cc` | repeated solves: the fastest solves, builds in seconds    |
-| `"c-blocks"`      | C with one loop nest per block of each sparse tensor, so the code does not grow with the sizes (outside the factorizations)                                                                                                                                  | problems whose scalarized C would be too large to compile |
-| `"python-sparse"` | numpy on the vectors of structural nonzeros, LDL by QDLDL                                                                                                                                                                                                    | sparse problems without a C compiler                      |
-| `"python-scipy"`  | SciPy sparse matrices, whole-matrix operations, no scalarization                                                                                                                                                                                             | quick builds, and problems too large to scalarize         |
-| `"python"`        | dense numpy                                                                                                                                                                                                                                                  | small dense problems, debugging                           |
+| Backend           | What it generates                                                                                                                                                                                                                                            | Use it for                                        |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------- |
+| `"c"`             | scalarized C: one instruction per structural nonzero, the sparse LDL and LU factorizations unrolled, runs of similar instructions written as loops, the solver loop in C too (a solve is one call); no library dependencies, compiled with the system's `cc` | repeated solves of small and mid-size problems    |
+| `"c-blocks"`      | C with one loop nest per block of each sparse tensor, so the code does not grow with the sizes (outside the factorizations)                                                                                                                                  | repeated solves, of any size                      |
+| `"python-sparse"` | numpy on the vectors of structural nonzeros, LDL by QDLDL                                                                                                                                                                                                    | sparse problems without a C compiler              |
+| `"python-scipy"`  | SciPy sparse matrices, whole-matrix operations, no scalarization                                                                                                                                                                                             | quick builds, and problems too large to scalarize |
+| `"python"`        | dense numpy                                                                                                                                                                                                                                                  | small dense problems, debugging                   |
 
 ## Installation
 
@@ -133,13 +133,45 @@ Codex, GitHub Copilot, Cursor, Gemini CLI and other agents that read skills, fol
 
 ## Comparison with other tools
 
-On the benchmark problems, the C solver solves 20 to 71 times faster than CasADi (a package for
-writing formulas and their derivatives) with the general-purpose solver IPOPT, on all problems but
-one, where it is 1.8 to 2.1 times faster. It is 5 to 56 times faster than CVXPY (a package for
-writing convex problems) with the solver Clarabel, on the convex ones; CVXPYgen's generated QOCO
-solver, the closest to it, is 1.5 to 3.8 times slower where it builds (it did not build in 15
-minutes on two of the six); its builds take longer than CVXPY's and than CasADi's interpreted
-solver's (details in [benchmarks/README.md](benchmarks/README.md)).
+**pyTensCalc pays off when the same problem is solved many times with new data**, as in control and
+estimation. It first generates and compiles a solver for the problem, which takes from seconds to
+minutes and is done once. Each solve is then usually faster than with the other tools:
+
+| Compared with                            | Which solves                 | A solve with pyTensCalc is                                                                                                        |
+| ---------------------------------------- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| Ipopt                                    | minimizations, convex or not | 71 times faster in the median, and 17 times on control problems                                                                   |
+| Clarabel                                 | convex minimizations         | 2.3 times faster in the median, and 5.3 times on control problems; about as fast on the smallest problems                         |
+| CVXPYgen, with its generated solver QOCO | convex minimizations         | as fast in the median (1.1 times): 1.7 times faster on control problems, slower on many of the smallest and of the irregular ones |
+
+Ipopt and Clarabel solve a problem directly. CVXPYgen, as pyTensCalc, first generates a solver in C.
+None of the three solves min-max problems or Nash equilibria, which pyTensCalc also solves.
+
+Figure 1 shows the comparison, problem by problem. Each point is a problem that both solvers solve
+to the same cost, with similar tolerances; below the thick dashed line, pyTensCalc is faster. The
+times are those of the compiled solvers: they leave out the generation of the code, the call from
+Python and the setup of Clarabel's solver, but Ipopt's include its setup. Called from Python,
+pyTensCalc is 37 times faster than Ipopt in the median, 2.2 times faster than Clarabel and 2.3 times
+faster than CVXPYgen.
+
+![Solve times of pyTensCalc against those of Ipopt, Clarabel and CVXPYgen](docs/guide/figures/solver_times.png)
+
+_Figure 1: time of a solve, against Ipopt (left), Clarabel (center) and CVXPYgen (right)._
+
+**Another solver is a better choice** for a problem solved only a few times, and for a large sparse
+problem with no repeated structure, whose code may take too long to generate: Clarabel if the
+problem is convex, Ipopt otherwise. Figure 2 shows how often this happens: the light bars are the
+problems that were not built within the limits of time and memory, most of them in the
+Maros-Meszaros collection, where CVXPYgen builds even fewer. On the other collections, pyTensCalc
+solves about as many problems as Ipopt.
+
+![Share of the problems that each solver solves](docs/guide/figures/solver_robustness.png)
+
+_Figure 2: share of the problems of each collection that each solver solves, with its default
+options._
+
+The documentation
+[describes the problems and the conditions](https://pytenscalc.readthedocs.io/en/latest/guide/intro.html#how-does-it-compare-with-other-solvers),
+and [benchmarks/README.md](benchmarks/README.md) compares pyTensCalc with CasADi and CVXPY too.
 
 ## Relation to TensCalc
 
@@ -157,8 +189,8 @@ What differs:
 - **New backends.** `python-sparse`, `python-scipy` and `c-blocks` have no counterpart in TensCalc,
   whose code generators write MATLAB code (`class2optimizeCS`) or scalarized C (`cmex2optimizeCS`).
 - **The C solver.** The whole solver loop is generated in C and called through ctypes, with no MEX
-  gateway; it solves 1.2 to 3.2 times faster than TensCalc's C solver on three benchmark problems,
-  about as fast on the dense one, and builds 4.2 to 41 times faster.
+  gateway; it solves 1.4 to 3.5 times faster than TensCalc's C solver on four benchmark problems,
+  the least on the dense one, and builds 3.8 to 39 times faster.
 - **A cache of solvers by default**, keyed by the problem's structure (package
   `packages/pedigrees`), instead of FunParTools' pedigrees, which TensCalc uses only on request.
 - **Matrix inequalities.** `tc.optimize`, `tc.equilibrium` and `tc.minmax` accept `matrix_ge` and

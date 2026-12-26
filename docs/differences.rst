@@ -115,7 +115,10 @@ These apply to minimization and equilibrium; the min-max solver has its own sect
   the cost (``scale_cost``); [TC]_ leaves these out. *(TensCalc)* The outputs are returned
   unscaled, and with ``scale_cost`` the tolerance on the gradient is scaled as the cost, where TensCalc
   scales only the one on the gap and can stop far from the optimum; a cost that is 0 at the start stops
-  the solver with the reason ``ZERO_COST``. *(pyTensCalc)*
+  the solver with the reason ``CANNOT_SCALE_COST``. *(pyTensCalc)*
+- **Starts outside the inequalities.** With ``slack_inequalities=True`` (off by default), ``tc.optimize``
+  replaces each inequality :math:`F \ge 0` by :math:`s \ge 0` and :math:`F = s`, with the new variable
+  :math:`s` starting at :math:`\max(F, 0.01)`, as Ipopt does. *(pyTensCalc)*
 - **Step size.** The largest step allowed by the linearization of :math:`F`, times 0.99, then
   checked on the true :math:`F`, halving the step as needed, and set to 0 below ``min_step``;
   [TC]_ computes the largest step from :math:`F` itself. *(TensCalc)* The first step tried can end on
@@ -127,10 +130,10 @@ These apply to minimization and equilibrium; the min-max solver has its own sect
   ``mu_factor_slow`` (0.95) after a step above 0.99 with small equalities (after every
   other step, in equilibria), and left unchanged otherwise; it is divided by 0.95 when no variable
   moves; it never goes below the desired gap divided by twice the number of
-  inequalities. [TC]_ uses the factors 1/3 and 0.75. *(TensCalc)* In ``tc.optimize``, "close" and
-  "small" are relative to :math:`\mu`: the gradient and the equalities may be as large as
-  :math:`10\mu`, where TensCalc (and ``tc.minmax`` and ``tc.equilibrium``) compares them with fixed
-  thresholds. *(pyTensCalc)*
+  inequalities. [TC]_ uses the factors 1/3 and 0.75. *(TensCalc)* In ``tc.optimize``, and in
+  ``tc.minmax`` with its default ``regularization``, "close" and "small" are relative to :math:`\mu`: the gradient and the equalities may be as large as
+  :math:`10\mu`, where TensCalc (and ``tc.equilibrium``, and ``tc.minmax`` with the other rules)
+  compares them with fixed thresholds. *(pyTensCalc)*
 - **Regularization.** The multiples of the identity added to the Newton matrix are adjusted while
   solving. With ``regularization="curvature"``, the default in TensCalc but not here, they are
   multiplied by 0.75 or 10 (at most :math:`10^2`), from the curvature and the error of the Newton
@@ -140,7 +143,7 @@ These apply to minimization and equilibrium; the min-max solver has its own sect
   Newton direction is tested relative to the sizes of the system's terms,
   :math:`\|W\,dx - b\|_\infty / (\|\,|W|\,|dx|\,\|_\infty + \|b\|_\infty)` (off by default, on in
   ``tc.minmax``). *(pyTensCalc)*
-  ``regularization="inertia_refinement"``, the default of ``tc.optimize`` (also available in ``tc.minmax``), adjusts each multiple for
+  ``regularization="inertia_refinement"``, the default of ``tc.optimize`` and ``tc.minmax``, adjusts each multiple for
   its own purpose: the Hessian's :math:`\delta_u` from the inertia alone, 0 when it is that of a
   minimum; the equalities' :math:`\delta_G = \max(10^{-9}\mu, 10^{-12})` (:math:`10^{-6}\mu` in ``tc.minmax``), scaled by the sum
   of the squares of each equality's row of the Jacobian (taken as 1 for a row of nearly zero, so that
@@ -150,7 +153,7 @@ These apply to minimization and equilibrium; the min-max solver has its own sect
   (option ``convexity``), the inertia is neither counted nor checked, and the Hessian's multiple
   starts at :math:`10^{-10}` instead of 0. *(pyTensCalc)*
 - **Stopping.** When the multiple added to the Hessian is adjusted, the solver also waits for it to
-  fall below ``regularization_tolerance`` (:math:`10^{-6}`). In ``tc.optimize`` with the default
+  fall below ``regularization_tolerance`` (:math:`10^{-6}`). In ``tc.optimize`` and ``tc.minmax`` with the default
   ``regularization``, when only this test fails, the :term:`inertia` is computed again with that multiple and a
   larger one for the equalities, since rounding can choose the sign of a pivot in a direction where the
   cost is flat *(pyTensCalc)*; TensCalc returns its status as a bit mask, where pyTensCalc returns one reason and the values of the
@@ -163,24 +166,27 @@ These apply to minimization and equilibrium; the min-max solver has its own sect
   inequalities, and the step is shortened; TensCalc stops with status 4. The reason ``NAN`` remains for a
   NaN at the smallest step. *(pyTensCalc)*
 - **NaN in the Newton direction.** When a pivot of the Newton matrix is exactly 0, the direction is
-  NaN; ``tc.optimize`` then raises the multiples of the identity (by 10 with ``"curvature"`` and
-  ``"inertia"``, as for a wrong inertia with the default rule) and factors again, until the direction is finite, where TensCalc takes the step and stops
+  NaN; ``tc.optimize`` and ``tc.minmax`` then raise the multiples of the identity (by 10 with ``"curvature"`` and
+  ``"inertia"``, as for a wrong inertia with the default rule) and factor again, until the direction is finite, where TensCalc takes the step and stops
   with status 4. *(pyTensCalc)*
-- **Filter line search.** With ``line_search="filter"``, ``tc.optimize`` chooses the step and
+- **Filter line search.** With ``line_search="filter"``, the default where the problem is not
+  recognized as convex and the filter can be used, ``tc.optimize`` chooses the step and
   :math:`\mu` as Ipopt does, and has its restoration phase (:ref:`the explanation <optimization-filter>`).
   *(pyTensCalc)*
-- **Affine step.** With ``affine_step=True``, each iteration first computes, without taking it, a step along the
+- **Affine step.** With ``affine_step=True``, the default where the problem is known to be convex, each
+  iteration first computes, without taking it, a step along the
   affine direction (the Newton direction with :math:`\mu = 0`), sets :math:`\mu` to
   :math:`\sigma \lambda'F / n_F` with :math:`\sigma` the gap the step would reach relative to the
   current one, raised to ``affine_exponent`` (2 or 3), and then steps along the direction with Mehrotra's
   correction, as TensCalc's ``ipmPD_CS.m``. After an affine step too short to set :math:`\mu`
   (shorter than half of ``max_step``, or taken while the equalities are not yet nearly satisfied), TensCalc leaves :math:`\mu` unchanged for the iteration,
-  which stalls the solver when every affine step is short; pyTensCalc then updates :math:`\mu` by
-  the rules used without the affine step. The default, ``affine_step=False``, is that of TensCalc
-  since 2022 (``ipmPD_CStimesLambda.m``). In minimization, the update of :math:`\lambda` stays
+  which stalls the solver when every affine step is short; pyTensCalc then raises :math:`\mu` to the value above
+  when it is smaller, for the iterates to leave the boundary, and updates it after the step by
+  the rules used without the affine step. TensCalc has had no affine step by default since 2022
+  (``ipmPD_CStimesLambda.m``). In minimization, the update of :math:`\lambda` stays
   multiplicative, as in ``ipmPD_CStimesLambda.m``, where ``ipmPD_CS.m``'s is additive.
   *(pyTensCalc)* On the lasso and the soft-margin SVM of [TC]_ at N = 25, it takes 8.4 and 7.0
-  Newton steps per solve on average, against 15.6 and 18.1 without it and 9.4 and 8.1 in [TC]_'s
+  Newton steps per solve on average (with TensCalc's options), against 15.6 and 18.1 without it and 9.4 and 8.1 in [TC]_'s
   runs. On the square-root lasso of TensCalc's ``robustRegressL1.m`` it fails from every
   :math:`\mu_0` tried (:math:`10^{-3}` to 1), its cost growing to about :math:`10^8`: Mehrotra's
   correction, computed from a long affine direction whose step is short, turns the direction
@@ -193,10 +199,11 @@ The min-max solver
 [TC]_ treats a min-max problem as a Nash equilibrium. pyTensCalc follows TensCalc's
 ``ipmPDminmax_CS.m``, which implements [MM]_ (Algorithm 1) only in part.
 
-- **Inertia control is off by default** (``regularization="fixed"``, with the multiples
-  fixed at :math:`10^{-9}`), so the default solver takes plain Newton steps. On [MM]_'s Example 2,
-  an equilibrium that is not a local min-max, TensCalc's default solver reports success at (0, 0).
-  *(TensCalc)* With ``check_inertia=True`` (the default), pyTensCalc checks the inertia when
+- **Inertia control.** It is off by default in TensCalc, whose default solver takes plain Newton
+  steps, with the multiples fixed at :math:`10^{-9}` (here, ``regularization="fixed"``). On [MM]_'s
+  Example 2, an equilibrium that is not a local min-max, it reports success at (0, 0).
+  *(TensCalc)* Here it is on by default (``regularization="inertia_refinement"``, below). With
+  ``check_inertia=True`` (the default), pyTensCalc also checks the inertia when
   the exit tests pass, with or without the adjustment, and returns ``WRONG_INERTIA`` instead of
   ``SUCCESS`` at a stationary point that is not a local min-max; the optimization solver has the
   same option. *(pyTensCalc)*
@@ -217,7 +224,7 @@ The min-max solver
   direction is relative (``relative_direction_error``, on by default here): with the absolute
   error, the equalities' multiple grew until it broke the inertia. A pivot that is 0 or NaN counts
   as missing. *(pyTensCalc)*
-- **Separate multiples.** With ``regularization="inertia_refinement"``, the multiples of the two
+- **Separate multiples.** With ``regularization="inertia_refinement"``, the default, the multiples of the two
   Hessians start each iteration from :math:`10^{-10}`, or from a third of their last values, and
   grow until the inertia is right: the maximizer's from its own block, then the minimizer's from the
   Newton matrix. They do not grow with the error of the direction. *(pyTensCalc)*

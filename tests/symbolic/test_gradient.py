@@ -30,6 +30,8 @@ POSITIVE = random_values(VARIABLES, seed=4, positive=True)
         lambda: tc.where(s >= 100, x, s * x * x),
         lambda: x @ S @ x,
         lambda: tc.sum_squares(x, S),
+        lambda: tc.quad_over_lin(A @ x - y, 1 + tc.sum_squares(x)),
+        lambda: tc.sum(tc.quad_over_lin(A * x[0], 1 + y**2, axis=1)),
         lambda: (A @ x) * y,
         lambda: x[1:] * x[:2],
         lambda: x[[0, 0, 2]] * x[1],
@@ -190,3 +192,20 @@ def test_gradient_with_sparse_constant() -> None:
     P = tc.constant(scipy.sparse.csr_array([[1.0, 0.0, 2.0], [0.0, 0.0, 3.0], [4.0, 0.0, 0.0]]))
     check_gradient(tc.sum_squares(P @ (x * x) - y[:3]), x, VALUES)
     check_gradient(P * S, S, VALUES)
+
+
+@pytest.mark.parametrize("shapes", [((), ()), ((3,), ()), ((), (3,)), ((3,), (3,))])
+def test_division_by_a_large_value_does_not_overflow(shapes: tuple) -> None:
+    """The square of the denominator overflows, but its derivatives do not need it."""
+    a, b = tc.variable("a", *shapes[0]), tc.variable("b", *shapes[1])
+    values = {"a": np.full(shapes[0], 3e200), "b": np.full(shapes[1], 2e200)}
+    ratio = tc.sum(a / b)
+    count = max(np.size(values["a"]), np.size(values["b"])) / np.size(values["b"])
+    first = tc.gradient(ratio, b)  # -a / b**2
+    np.testing.assert_allclose(tc.evaluate(first, values), -count * 7.5e-201, rtol=1e-12)
+    second = tc.gradient(tc.gradient(tc.sum(2 / (tc.exp(2 * b) + 1)), b), b)
+    result = tc.evaluate(
+        second, {"b": np.full(shapes[1], 200.0)}
+    )  # exp(400), whose square overflows
+    assert np.isfinite(result).all()
+    np.testing.assert_allclose(result, 0, atol=1e-150)

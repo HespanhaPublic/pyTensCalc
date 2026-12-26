@@ -10,9 +10,9 @@ import functools
 from collections.abc import Callable
 from typing import Any
 
-import jax
-import jax.numpy as jnp
-import jax.scipy.linalg
+import jax  # pyright: ignore[reportMissingImports]
+import jax.numpy as jnp  # pyright: ignore[reportMissingImports]
+import jax.scipy.linalg  # pyright: ignore[reportMissingImports]
 import numpy as np
 
 from ....symbolic.componentwise import function

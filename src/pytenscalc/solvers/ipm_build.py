@@ -65,12 +65,16 @@ from ..symbolic.node import Expression
 from ..symbolic.shaping import concatenate, diag, repmat, reshape
 from ..symbolic.substitute import substitute
 from ..symbolic.tprod import tprod
-from .options import TINY, OptimizeOptions
+from .options import TINY, OptimizeOptions, checks_signs_at_exit
 
 # pivots within this times the largest entry of the matrix are neither positive nor negative
 # (wrong_inertia)
 INERTIA_TOLERANCE = 1e-9
 LARGEST_PIVOT = 1e30  # check_inertia takes larger pivots, or NaN, as a factorization that failed
+# of the term DAMPING mu sum(F) of the barrier function (line_search="filter"; Section 3.7 of the paper
+# of pytenscalc.solvers.filter_search): without it, the barrier function has no minimum when an
+# inequality can grow for ever at no cost, and the iterates drift
+DAMPING = 1e-5
 DUAL_SAFEGUARD = 1e10  # the duals stay within this factor of mu / F (line_search="filter")
 NO_STEP_LIMIT = 1e10  # largest step along the direction when no scalar inequality limits it
 
@@ -528,6 +532,11 @@ def declare_ipm(
         add_eye_eq = zeros(())
     if options.adds_multiples:
         code.declare_get([add_eye_u], "_get_hessian_multiples")
+    # added at the exit to the ratio F / lambda of each inequality (_right_inertia_at_exit)
+    inequality_multiple: Expression = zeros(())
+    if nF + nM > 0 and checks_signs_at_exit("optimize", options):
+        inequality_multiple = variable("addEye2HessianIneq__")
+        code.declare_set(inequality_multiple, "_set_add_eye_ineq")
     out["addEye2HessianU"] = add_eye_u
     out["addEye2HessianEq"] = add_eye_eq
 
@@ -543,7 +552,10 @@ def declare_ipm(
     if nF > 0:
         F_u = _packed_gradient(F, variables)  # shape: (nF, nU)
         gap = tensor_sum(lambda_ * F)
-        lagrangian = lagrangian - gap
+        if options.line_search == "filter":
+            lagrangian = lagrangian - tensor_sum((lambda_ - DAMPING * mu) * F)
+        else:
+            lagrangian = lagrangian - gap
     else:
         F_u = zeros(0, nU)
     if nG > 0:
@@ -649,12 +661,13 @@ def declare_ipm(
         rows.append([G_u, block_eq - diag(equality_diagonal) if restores else block_eq])
     if nF > 0:
         F_u_lambda = diag(lambda_) @ F_u  # shape: (nF, nU)
+        block_ineq = -diag((F + inequality_multiple * lambda_) * lambda_)  # shape: (nF, nF)
         rows[0].append(-F_u_lambda.T)
         if nG > 0:
             rows[1].append(zeros(nG, nF))
-            rows.append([-F_u_lambda, zeros(nF, nG), -diag(F * lambda_)])
+            rows.append([-F_u_lambda, zeros(nF, nG), block_ineq])
         else:
-            rows.append([-F_u_lambda, -diag(F * lambda_)])
+            rows.append([-F_u_lambda, block_ineq])
     newton_matrix = _block_matrix(rows)
     out["Hess"] = newton_matrix
     factor = newton_factor(newton_matrix, options)
@@ -698,6 +711,15 @@ def declare_ipm(
             affine_pieces.append(lambda_ * F)
         dx_affine = newton_solve(factor, _stack(affine_pieces), options)
         du_affine = dx_affine[:nU]
+        if options.inertia_refinement:
+            # the affine direction, whose right side does not depend on the correction, tests the
+            # accuracy of the factorization: no other solve does when it is accurate
+            affine_right = _stack(affine_pieces)
+            affine_residual = affine_right - newton_matrix @ dx_affine
+            code.declare_get(
+                norminf(affine_residual) / maximum(norminf(affine_right), TINY[options.precision]),
+                "_get_relative_affine_error",
+            )
         max_alphas_affine: list[Expression] = [constant(NO_STEP_LIMIT), constant(NO_STEP_LIMIT)]
         new_inequalities_affine: list[Expression] = []
         new_gap_affine: Expression = zeros(())
@@ -791,10 +813,12 @@ def declare_ipm(
         # the barrier function, the violation and the derivative of the first along the direction
         # (pytenscalc.solvers.filter_search)
         barrier, slope = f, tensor_sum(f_u * du)
+        logarithms = zeros(())
         error = norminf(lagrangian_u)
         if nF > 0:
-            barrier = f - mu * tensor_sum(log(F))
-            slope = slope - mu * tensor_sum((F_u @ du) / F)
+            logarithms = tensor_sum(log(F) - DAMPING * F)
+            barrier = f - mu * logarithms
+            slope = slope - mu * tensor_sum((F_u @ du) * (1 / F - DAMPING))
             error = maximum(error, norminf(F * lambda_ - mu_ones))
             bound = DUAL_SAFEGUARD * mu_ones / F
             smallest = mu_ones / (DUAL_SAFEGUARD * F)
@@ -816,8 +840,7 @@ def declare_ipm(
             code.declare_get(error, "_get_barrier_error")
         if nG > 0:
             # what the restoration phase reads and sets (pytenscalc.solvers.restoration), with the
-            # sum of the logarithms apart from its factor mu, which that phase changes
-            logarithms = tensor_sum(log(F)) if nF > 0 else zeros(())
+            # sum of the (damped) logarithms apart from its factor mu, which that phase changes
             smallest = smallest_inequality(F, []) if nF > 0 else ones(())
             code.declare_get([f, logarithms, violation, smallest], "_get_merit")
             code.declare_get(norminf(nu), "_get_norminf_dual_equalities")

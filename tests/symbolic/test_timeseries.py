@@ -224,3 +224,15 @@ def test_examples_dynamics_by_hand_match_the_helpers() -> None:
     np.testing.assert_allclose(
         tc.evaluate(with_step, values), tc.evaluate(trapezoidal_by_hand, values), atol=1e-14
     )
+
+
+def test_rotation_refuses_a_pure_quaternion():
+    pure = np.ones((3, 5))
+    for rotate in (ts.rotation, ts.rotation_t):
+        with pytest.raises(ValueError, match="4 rows"):
+            rotate(pure, np.ones((3, 5)))
+
+
+def test_derivative_refuses_times_of_another_length():
+    with pytest.raises(ValueError, match="vector of times"):
+        ts.derivative(np.ones((2, 5)), np.arange(4.0))

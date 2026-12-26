@@ -32,21 +32,24 @@ with the sizes.
 
 **Constants.** A constant is data, scanned for its zeros: its nonzeros, split into blocks, are its
 pattern when they form at most :data:`MAX_CONSTANT_BLOCKS` blocks (a mask with a zero diagonal up to
-size 9, a band, blocks on the diagonal), so that the factorizations see its zeros as structural;
-otherwise it is one dense block, so that the number of blocks does not grow with the constant's
-size. ``scan_constants=True`` always lists its nonzeros, as ``scalarize``, so
-that the test can compare the two node by node; ``scan_constants=False`` always takes one dense
-block.
+size 9, a band, blocks on the diagonal), or when they are few (at most :data:`MAX_SPARSE_DENSITY` of
+its entries, in at most :data:`MAX_SPARSE_BLOCKS` blocks: the coefficients of a sparse linear
+program), so that the factorizations see its zeros as structural; otherwise it is one dense block,
+so that the number of blocks does not grow with the constant's size. ``scan_constants=True`` always
+lists its nonzeros, as ``scalarize``, so that the test can compare the two node by node;
+``scan_constants=False`` always takes one dense block.
 """
 
 from __future__ import annotations
 
+import bisect
+import heapq
 import itertools
 import math
 import time
 import warnings
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -237,6 +240,30 @@ class _Join:
             coefficients[k] = coefficients.get(k, 0) - v
         self.equalities.append((f[0] - g[0], {k: v for k, v in coefficients.items() if v}))
 
+    def _conflict(self) -> bool:
+        """Whether the equalities on one coordinate, each of which gives its value, have no
+        solution: a cheap test, for the many joins of single entries with nothing in common."""
+        values: dict[int, int] = {}
+        for constant, coefficients in self.equalities:
+            if len(coefficients) == 1:
+                ((k, a),) = coefficients.items()
+                value, remainder = divmod(-constant, a)
+                if remainder or not 0 <= value < self.counts[k]:
+                    return True
+                if values.setdefault(k, value) != value:
+                    return True
+            elif not coefficients and constant:
+                return True
+        return False
+
+    def may_hold(self) -> bool:
+        """False when an equality certainly fails: 0 is out of the bounds of its form."""
+        for equality in self.equalities:
+            low, high = form_bounds(equality, self.counts)
+            if low > 0 or high < 0:
+                return False
+        return True
+
     def solve(self, outputs: list[Form]) -> list[AffineBlock]:
         """The entries that the output forms take over the solutions of the equalities.
 
@@ -279,7 +306,7 @@ class _Join:
             _Fallback: an equality or a bound on several coordinates that cannot be eliminated.
         """
         counts = dict(self.counts)
-        if any(count == 0 for count in counts.values()):
+        if any(count == 0 for count in counts.values()) or self._conflict():
             return None
         ranges: dict[int, tuple[int, int] | None] = {k: (0, counts[k]) for k in keep}
         forms = list(outputs)
@@ -578,7 +605,9 @@ def blocks_from_indices(indices: np.ndarray, shape: tuple[int, ...]) -> list[Aff
     return blocks
 
 
-MAX_CONSTANT_BLOCKS = 16  # a constant whose nonzeros form more blocks is one dense block
+MAX_CONSTANT_BLOCKS = 16  # a constant whose nonzeros form more blocks is one dense block, ...
+MAX_SPARSE_DENSITY = 0.3  # ... unless they are at most this fraction of its entries, ...
+MAX_SPARSE_BLOCKS = 5000  # ... in at most this many blocks (the time to build grows with them)
 
 
 def _constant_blocks(node: Expression, scan_constants: bool | None) -> list[AffineBlock]:
@@ -587,8 +616,9 @@ def _constant_blocks(node: Expression, scan_constants: bool | None) -> list[Affi
     Args:
         node (Expression): the constant.
         scan_constants (bool | None): None, its nonzeros when they form at most
-            :data:`MAX_CONSTANT_BLOCKS` blocks, else one dense block; True, always its nonzeros;
-            False, always one dense block.
+            :data:`MAX_CONSTANT_BLOCKS` blocks, or at most :data:`MAX_SPARSE_BLOCKS` and are at
+            most :data:`MAX_SPARSE_DENSITY` of its entries, else one dense block; True, always its
+            nonzeros; False, always one dense block.
 
     Returns:
         list[AffineBlock]: the blocks.
@@ -599,8 +629,10 @@ def _constant_blocks(node: Expression, scan_constants: bool | None) -> list[Affi
     values = constant_array(node).reshape(-1)  # shape: (size,)
     if scan_constants is None and values.all():
         return dense_block(shape)
-    blocks = blocks_from_indices(np.flatnonzero(values), shape)
-    if scan_constants is None and len(blocks) > MAX_CONSTANT_BLOCKS:
+    nonzeros = np.flatnonzero(values)
+    blocks = blocks_from_indices(nonzeros, shape)
+    sparse = len(nonzeros) <= MAX_SPARSE_DENSITY * values.size and len(blocks) <= MAX_SPARSE_BLOCKS
+    if scan_constants is None and len(blocks) > MAX_CONSTANT_BLOCKS and not sparse:
         return dense_block(shape)
     return blocks
 
@@ -613,6 +645,138 @@ def _bounding_disjoint(a: AffineBlock, b: AffineBlock) -> bool:
     low_a, high_a = a.bounds()
     low_b, high_b = b.bounds()
     return bool(np.any(high_a < low_b) or np.any(high_b < low_a))
+
+
+# the values start + k step, 0 <= k < count, or a few listed values
+Run = tuple[int, int, int] | frozenset[int]
+MAX_LISTED = 64  # most values listed
+
+
+def axis_runs(forms: Sequence[Form], counts: Mapping[int, int]) -> list[Run | None]:
+    """The values of each subscript: a run, or for a form of several coordinates its values when
+    they are at most ``MAX_LISTED``, else None."""
+    runs: list[Run | None] = []
+    for constant, coefficients in forms:
+        if not coefficients:
+            runs.append((constant, 0, 1))
+        elif len(coefficients) == 1:
+            ((k, step),) = coefficients.items()
+            count = counts[k]
+            runs.append((constant, step, count) if step else (constant, 0, 1))
+        elif math.prod(counts[k] for k in coefficients) <= MAX_LISTED:
+            values = {constant}
+            for k, step in coefficients.items():
+                values = {v + i * step for v in values for i in range(counts[k])}
+            runs.append(frozenset(values))
+        else:
+            runs.append(None)
+    return runs
+
+
+def block_runs(block: AffineBlock) -> list[Run | None]:
+    """:func:`axis_runs` of a block's subscripts."""
+    forms = [
+        (start, {k: step[axis] for k, step in enumerate(block.steps) if step[axis]})
+        for axis, start in enumerate(block.start)
+    ]
+    return axis_runs(forms, dict(enumerate(block.counts)))
+
+
+def _share_value(a: Run, b: Run) -> bool:
+    """Whether two runs have a value in common."""
+    if isinstance(a, frozenset):
+        if isinstance(b, frozenset):
+            return not a.isdisjoint(b)
+        start, step, count = b
+        if count <= len(a):
+            return any(start + k * step in a for k in range(count))
+        positions = (divmod(value - start, step) for value in a)
+        return any(rest == 0 and 0 <= k < count for k, rest in positions)
+    if isinstance(b, frozenset):
+        return _share_value(b, a)
+    (start, step, count), (other, stride, length) = a, b
+    if length == 1 or count > length > 1:
+        (start, step, count), (other, stride, length) = b, a
+    if count <= 2:  # try each value
+        for value in (start, start + step)[:count]:
+            k, remainder = divmod(value - other, stride) if stride else (0, value - other)
+            if remainder == 0 and 0 <= k < length:
+                return True
+        return False
+    divisor = math.gcd(step, stride)
+    if (other - start) % divisor:
+        return False
+    # start + i step = other (mod stride), so i = i0 (mod period)
+    period = abs(stride) // divisor
+    i0 = (other - start) // divisor * pow(step // divisor, -1, period) % period
+    k0 = (start + i0 * step - other) // stride  # its position in the other run
+    move = period * step // stride  # and how much it moves with each period
+    first, last = sorted(((0 - k0) / move, (length - 1 - k0) / move))
+    return max(0, math.ceil(first)) <= min((count - 1 - i0) // period, math.floor(last))
+
+
+def runs_miss(a: Sequence[Run | None], b: Sequence[Run | None]) -> bool:
+    """Whether some subscript takes no value in common in two blocks, which then share no entry:
+    a cheap test for the many pairs of blocks with interleaved subscripts."""
+    for x, y in zip(a, b):
+        if x is not None and y is not None and not _share_value(x, y):
+            return True
+    return False
+
+
+def _on_line(entry: tuple[int, ...], line: AffineBlock) -> bool:
+    """Whether an entry is in a block of at most one coordinate."""
+    difference = tuple(x - s for x, s in zip(entry, line.start))
+    if not line.counts:
+        return not any(difference)
+    (step,), (count,) = line.steps, line.counts
+    axis = next((i for i, s in enumerate(step) if s), None)
+    if axis is None:
+        return not any(difference)
+    k = difference[axis] // step[axis]
+    return 0 <= k < count and difference == tuple(k * s for s in step)
+
+
+def meeting(
+    operands: Sequence[Sequence[AffineBlock]], labels: Sequence[Sequence[int]]
+) -> Iterator[tuple[int, ...]]:
+    """The combinations of one block of each operand that may have entries in common: those whose
+    bounding boxes meet on the subscripts with the same label.
+
+    Args:
+        operands (Sequence[Sequence[AffineBlock]]): the blocks of each operand.
+        labels (Sequence[Sequence[int]]): the labels of each operand's subscripts.
+
+    Yields:
+        tuple[int, ...]: the positions of the blocks in their operands, in the order of
+        ``itertools.product``.
+    """
+    boxes = []  # the smallest and largest subscripts of each operand's blocks: (blocks, ndim)
+    for blocks, names in zip(operands, labels):
+        bounds = np.array([block.bounds() for block in blocks], dtype=np.int64)
+        boxes.append(bounds.reshape(len(blocks), 2, len(names)))
+
+    def extend(
+        chosen: tuple[int, ...], ranges: dict[int, tuple[int, int]]
+    ) -> Iterator[tuple[int, ...]]:
+        position = len(chosen)
+        if position == len(operands):
+            yield chosen
+            return
+        box = boxes[position]
+        meets = np.ones(len(box), dtype=bool)  # shape: (blocks,)
+        for axis, label in enumerate(labels[position]):
+            if label in ranges:
+                low, high = ranges[label]
+                meets &= (box[:, 0, axis] <= high) & (box[:, 1, axis] >= low)
+        for i in np.flatnonzero(meets).tolist():
+            inside = dict(ranges)
+            for axis, label in enumerate(labels[position]):
+                inside.setdefault(label, (int(box[i, 0, axis]), int(box[i, 1, axis])))
+            yield from extend((*chosen, i), inside)
+
+    if all(len(blocks) for blocks in operands):
+        yield from extend((), {})
 
 
 def _intersection(a: AffineBlock, b: AffineBlock) -> AffineBlock | None:
@@ -656,7 +820,11 @@ def _difference_exact(a: AffineBlock, b: AffineBlock) -> list[AffineBlock]:
     Raises:
         _Fallback: other partial overlaps.
     """
-    if a.size == 0 or b.size == 0 or _bounding_disjoint(a, b):
+    if a.size == 0 or b.size == 0:
+        return [a]
+    if a.size == 1 and len(b.counts) <= 1:
+        return [] if _on_line(a.start, b) else [a]
+    if _bounding_disjoint(a, b) or runs_miss(block_runs(a), block_runs(b)):
         return [a]
     join = _Join()
     ids_a, forms_a = join.block_coordinates(a)
@@ -796,17 +964,37 @@ def union(groups: list[list[AffineBlock]]) -> list[AffineBlock]:
                 seen.add(block)
                 unique.append((block, group))
     unique.sort(key=lambda item: -item[0].size)
-    result: list[tuple[AffineBlock, int]] = []
+    ndim = unique[0][0].ndim if unique else 0
+    # the blocks found, with their groups and bounds; shapes: (blocks,), (blocks, ndim)
+    result: list[AffineBlock] = []
+    runs: list[list[Run | None]] = []  # block_runs of each
+    capacity = max(16, 2 * len(unique))
+    owners = np.zeros(capacity, dtype=np.int64)
+    lows = np.zeros((capacity, ndim), dtype=np.int64)
+    highs = np.zeros((capacity, ndim), dtype=np.int64)
     for block, group in unique:
         pieces = [block]
-        for other, other_group in result:
-            if other_group == group:
+        low, high = block.bounds()
+        n = len(result)
+        meets = owners[:n] != group
+        meets &= np.all((lows[:n] <= high) & (highs[:n] >= low), axis=1)
+        block_values = block_runs(block)
+        for k in np.flatnonzero(meets).tolist():
+            if runs_miss(block_values, runs[k]):
                 continue
-            pieces = [p for piece in pieces for p in _difference(piece, other)]
+            pieces = [p for piece in pieces for p in _difference(piece, result[k])]
             if not pieces:
                 break
-        result.extend((piece, group) for piece in pieces)
-    return merge([block for block, _ in result])
+        for piece in pieces:
+            if len(result) == len(owners):
+                owners = np.concatenate([owners, np.zeros_like(owners)])
+                lows = np.concatenate([lows, np.zeros_like(lows)])
+                highs = np.concatenate([highs, np.zeros_like(highs)])
+            owners[len(result)] = group
+            lows[len(result)], highs[len(result)] = piece.bounds()
+            result.append(piece)
+            runs.append(block_runs(piece))
+    return merge(result)
 
 
 def merge(blocks: list[AffineBlock]) -> list[AffineBlock]:
@@ -818,20 +1006,64 @@ def merge(blocks: list[AffineBlock]) -> list[AffineBlock]:
     Returns:
         list[AffineBlock]: the same entries in fewer or as many blocks.
     """
-    # in the order of the starts, which scaling the sizes keeps, so that the same structure
-    # merges the same way at any size
-    blocks = sorted(blocks, key=lambda b: (b.start, b.steps))
-    changed = True
-    while changed:
-        changed = False
-        for i, j in itertools.permutations(range(len(blocks)), 2):
-            joined = _join_two(blocks[i], blocks[j])
+    # in the order of the starts (all different), which scaling the sizes keeps, so that the same
+    # structure merges the same way at any size
+    by_start = {block.start: block for block in blocks if all(block.counts)}
+    order = sorted(by_start)
+    same_box: dict[tuple, list[tuple[int, ...]]] = {}  # the starts of the blocks of each box
+    for start in order:
+        block = by_start[start]
+        same_box.setdefault((block.steps, block.counts), []).append(start)
+
+    def next_to(a: AffineBlock) -> set[tuple[int, ...]]:
+        """The starts one step of ``a`` before it or right after its end."""
+        starts = set()
+        for step, count in zip(a.steps, a.counts):
+            starts.add(tuple(x + count * s for x, s in zip(a.start, step)))
+            starts.add(tuple(x - s for x, s in zip(a.start, step)))
+        return starts
+
+    def partner(a: AffineBlock) -> tuple[AffineBlock, AffineBlock] | None:
+        """The first block that ``a`` joins, with the joined block. The starts where
+        :func:`_join_two` can succeed: those of blocks of the same box (which all do), and those
+        next to ``a``."""
+        starts = next_to(a) | set(same_box[a.steps, a.counts][:2])
+        starts.discard(a.start)
+        for start in sorted(starts):
+            b = by_start.get(start)
+            joined = _join_two(a, b) if b is not None else None
             if joined is not None:
-                blocks = [b for k, b in enumerate(blocks) if k not in (i, j)] + [joined]
-                blocks.sort(key=lambda b: (b.start, b.steps))
-                changed = True
-                break
-    return blocks
+                return b, joined
+        return None
+
+    def remove(block: AffineBlock) -> None:
+        del by_start[block.start]
+        starts = same_box[block.steps, block.counts]
+        del starts[bisect.bisect_left(starts, block.start)]
+
+    # the first block with a partner is merged each time. The blocks not in ``pending`` have none,
+    # and can only get one from a new block: one of the same box, or next to them
+    pending = order  # a heap: sorted
+    waiting: dict[tuple[int, ...], set[tuple[int, ...]]] = {}  # a start -> the starts next to it
+    while pending:
+        start = heapq.heappop(pending)
+        a = by_start.get(start)
+        if a is None:
+            continue
+        found = partner(a)
+        if found is None:
+            for other in next_to(a):
+                waiting.setdefault(other, set()).add(start)
+            continue
+        b, joined = found
+        remove(a)
+        remove(b)
+        by_start[joined.start] = joined
+        same = same_box.setdefault((joined.steps, joined.counts), [])
+        for other in (joined.start, *same, *waiting.pop(joined.start, ())):
+            heapq.heappush(pending, other)
+        bisect.insort(same, joined.start)
+    return [by_start[start] for start in sorted(by_start)]
 
 
 def _join_two(a: AffineBlock, b: AffineBlock) -> AffineBlock | None:
@@ -974,8 +1206,9 @@ def _vec2tensor(node: Expression, blocks: tuple[AffineBlock, ...]) -> list[Affin
 
 def _tprod(node: Expression, operands: list[tuple[AffineBlock, ...]]) -> list[AffineBlock]:
     result = []
-    for combination in itertools.product(*operands):
-        result += [[b] for b in _tprod_blocks(node, list(combination))]  # pieces may overlap
+    for chosen in meeting(operands, node.op_parameters):
+        combination = [blocks[i] for blocks, i in zip(operands, chosen)]
+        result += [[b] for b in _tprod_blocks(node, combination)]  # pieces may overlap
     if not any(label < 0 for labels in node.op_parameters for label in labels):
         # no sums: each output entry comes from one entry of each operand, so the blocks of
         # different combinations, and of one combination, are disjoint
@@ -1141,8 +1374,7 @@ def block_sparsities(
     Args:
         code (Computation | Graph): a computation, or its graph.
         scan_constants (bool | None): the pattern of a constant (see the module's docstring):
-            None, its nonzeros when they form at most :data:`MAX_CONSTANT_BLOCKS` blocks, else
-            one dense block; True, always its nonzeros, as ``scalarize``; False, always one
+            None, its nonzeros when they are few or form few blocks, else one dense block; True, always its nonzeros, as ``scalarize``; False, always one
             dense block.
         ldl_ordering (str): the ordering of the ``ldl`` nodes (``"minimum_degree"`` or
             ``"grouped"``, see :mod:`~pytenscalc.codegen.core.factorizations`), or
@@ -1185,7 +1417,7 @@ def block_sparsities(
 
 def _warn_hidden_zeros(graph: Graph, result: BlockResult, users: dict[int, list[int]]) -> None:
     """Warn (:class:`~pytenscalc.symbolic.constructors.ConstantZerosWarning`) for each constant
-    with zeros taken as one dense block (more than :data:`MAX_CONSTANT_BLOCKS` blocks of nonzeros)
+    with zeros taken as one dense block (its nonzeros form many blocks and are not few)
     whose values reach a factorization: its pivoting does not see those zeros.
 
     Args:

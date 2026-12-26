@@ -205,11 +205,14 @@ def test_no_broadcasting() -> None:
 
 
 def test_plus_flattens_and_cancels_zeros() -> None:
-    e = (A + 2 * A) - A + tc.zeros(4, 3)
+    e = (A + 2 * A) - 3 * A + tc.zeros(4, 3)
     assert e.kind == "plus"
     assert all(op.kind != "plus" for op in e.operands)
     assert (A + tc.zeros(4, 3)) is A
-    assert (A - A).kind == "plus"  # terms are not combined (as in TensCalc)
+    assert (A - A).kind == "zeros"  # (unlike TensCalc)
+    assert (A + 2 * A - A).key == (2 * A).key
+    assert (A + A - A) is A
+    assert (A + A).kind == "plus"  # equal terms of the same sign stay
 
 
 # ----------------------------------------------------------------------
@@ -471,6 +474,17 @@ def test_reductions_and_norms() -> None:
     np.testing.assert_allclose(value(tc.norm(x, 3)), np.linalg.norm(VX, 3))
     np.testing.assert_allclose(value(tc.norm1(A)), np.abs(VA).sum())
     np.testing.assert_allclose(value(tc.norminf(A)), np.abs(VA).max())
+
+
+def test_quad_over_lin() -> None:
+    np.testing.assert_allclose(value(tc.quad_over_lin(A, x[0])), np.sum(VA**2) / VX[0])
+    rows = np.sum(VA**2, axis=1)
+    np.testing.assert_allclose(value(tc.quad_over_lin(A, 2.0, axis=1)), rows / 2)
+    below = 1 + tc.sum(A, 1) ** 2
+    expected = rows / (1 + VA.sum(axis=1) ** 2)
+    np.testing.assert_allclose(value(tc.quad_over_lin(A, below, axis=1)), expected)
+    with pytest.raises(ValueError, match="scalar or have the shape"):
+        tc.quad_over_lin(A, below)
 
 
 def test_linear_algebra() -> None:

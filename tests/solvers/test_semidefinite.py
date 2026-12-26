@@ -204,7 +204,8 @@ def _robust_game(
         outputs={"x": x, "D": D, "Lambda_x": tc.variable("minimizerLambda1_", n, n),
                  "Lambda_D": tc.variable("maximizerLambda1_", n, n)},
         options=tc.MinmaxOptions(
-            verbose_level=0, affine_step=affine_step, same_step=coupled
+            verbose_level=0, affine_step=affine_step, same_step=coupled,
+            gap_tolerance=1e-7 if coupled else 1e-8
         ),
         backend=backend, classname=name, folder=tmp_path if backend.startswith("c") else None,
     )  # fmt: skip
@@ -222,7 +223,7 @@ def test_minmax_matrix_inequalities(backend, scalar, affine_step, tmp_path):
     solver = _robust_game(backend, tmp_path, scalar, affine_step)
     result = solver.solve(max_iter=50)
     assert result.success
-    assert result.iterations == ((8 if scalar else 7) if affine_step else 14)
+    assert result.iterations == (9 if affine_step else 11 if scalar else 10)
     outputs = solver.get_outputs()
     x_best, D_best = _robust_saddle()
     np.testing.assert_allclose(outputs["x"], x_best, atol=1e-5)

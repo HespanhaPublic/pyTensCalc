@@ -71,8 +71,8 @@ from __future__ import annotations
 import itertools
 import math
 import warnings
-from collections import Counter
-from collections.abc import Callable
+from collections import Counter, defaultdict
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -87,13 +87,18 @@ from .blocks import (
     MAX_SPLIT,
     BlockResult,
     Form,
+    Run,
     _Fallback,
     _Join,
     _pieces,
+    axis_runs,
+    block_runs,
     block_sparsities,
     block_values_along,
     form_bounds,
+    meeting,
     row_major_strides,
+    runs_miss,
 )
 from .computation import Computation, Graph
 from .scalarization import (
@@ -263,6 +268,8 @@ class _Contribution:
             is a run of linear indices stored in their order, ``(first, step, size, offset,
             stride)``: entry ``t`` of the run has linear index ``first + step t`` and position
             ``offset + stride t`` (the fast path of :func:`_place`).
+        runs (list[Run | None] | None): the values of each output subscript
+            (:func:`~pytenscalc.codegen.core.blocks.axis_runs`), once computed.
     """
 
     pieces: list[_Piece]
@@ -275,6 +282,7 @@ class _Contribution:
     parameters: Any = None
     piece_ids: list[list[int]] = field(default_factory=list)
     run: tuple[int, int, int, int, int] | None = None
+    runs: list[Run | None] | None = None
 
 
 @dataclass
@@ -343,16 +351,32 @@ def _linear(forms: list[Form], shape: tuple[int, ...]) -> Form:
     return constant, {k: v for k, v in coefficients.items() if v}
 
 
-def _may_meet(contribution: _Contribution, block: AffineBlock) -> bool:
-    """False when the contribution's outputs certainly miss the block (bounding boxes)."""
-    if contribution.linear or not contribution.outputs:
-        return True
-    low, high = block.bounds()
-    for form, lo, hi in zip(contribution.outputs, low, high):
-        f_low, f_high = form_bounds(form, contribution.join.counts)
-        if f_high < lo or f_low > hi:
-            return False
-    return True
+def _output_boxes(contributions: list[_Contribution], ndim: int) -> np.ndarray:
+    """The smallest and largest output subscripts of each contribution (bounding boxes; no limit
+    for one with a linear index or no outputs); shape: (contributions, 2, ndim)."""
+    limits = np.iinfo(np.int64)
+    boxes = np.empty((len(contributions), 2, ndim), dtype=np.int64)
+    boxes[:, 0], boxes[:, 1] = limits.min, limits.max
+    for i, c in enumerate(contributions):
+        if c.outputs and not c.linear:
+            boxes[i] = np.array([form_bounds(f, c.join.counts) for f in c.outputs]).T
+    return boxes
+
+
+def _joined(
+    make: Callable[[list[_Piece]], _Contribution],
+    operands: list[list[_Piece]],
+    labels: Sequence[Sequence[int]],
+) -> list[_Contribution]:
+    """The contributions of every combination of a block of each operand, without those that
+    certainly have no entry in common (most of them, for operands of many blocks); ``labels``
+    are those of the operands' subscripts, the same for those that are equal."""
+    blocks = [[piece.block for piece in pieces] for pieces in operands]
+    contributions = (
+        make([pieces[i] for pieces, i in zip(operands, chosen)])
+        for chosen in meeting(blocks, labels)
+    )
+    return [c for c in contributions if c.join.may_hold()]
 
 
 def _linear_run(piece: _Piece, shape: tuple[int, ...]) -> tuple[int, int, int, int, int] | None:
@@ -575,7 +599,8 @@ class _Builder:
                     _tprod_key(labels, operands, program.symmetric, program.graph)
                 )
                 if j is not None and j != k:
-                    plans = self.transposed(node, blocks, self.pieces(j))
+                    mirror = self.unary(self.pieces(j), lambda f: f[::-1])
+                    plans = self.transposed(node, blocks, mirror)
                     if plans is not None:
                         program.transposed_nodes += 1
                         program.views.append(
@@ -608,9 +633,11 @@ class _Builder:
         if any(lower):
             # a symmetric node: its strictly lower blocks are the others transposed
             sources = [_Piece(block, view) for block, view in zip(blocks, views) if view]
+            mirror = self.unary(sources, lambda f: f[::-1])
+            boxes = _output_boxes(mirror, len(node.shape))
             for b, block in enumerate(blocks):
                 if lower[b]:
-                    mirrored = self.transposed(node, (block,), sources)
+                    mirrored = self.transposed(node, (block,), mirror, boxes)
                     if mirrored is None:
                         plan = plans[b]  # the mirror is not all in the other blocks
                     else:
@@ -624,13 +651,17 @@ class _Builder:
         return plan if isinstance(plan, Access) else self.commit(k, b, block, plan)
 
     def transposed(
-        self, node: Expression, blocks: tuple[AffineBlock, ...], sources: list[_Piece]
+        self,
+        node: Expression,
+        blocks: tuple[AffineBlock, ...],
+        mirror: list[_Contribution],
+        boxes: np.ndarray | None = None,
     ) -> list[Access | list] | None:
-        """The plans of blocks read from the transposed source blocks (views, or copies), or None
-        if a block is not all in them."""
-        contributions = self.unary(sources, lambda f: f[::-1])
+        """The plans of blocks read from other blocks transposed, the contributions ``mirror``
+        (views, or copies), or None if a block is not all in them; ``boxes`` as in
+        :meth:`placements`."""
         try:
-            plans = self.assemble(node, blocks, contributions, "view")
+            plans = self.assemble(node, blocks, mirror, "view", boxes=boxes)
         except _Fallback:
             return None
         for block, plan in zip(blocks, plans):
@@ -878,14 +909,29 @@ class _Builder:
         raise _Fallback(f"no rule for {kind}")
 
     def placements(
-        self, contributions: list[_Contribution], block: AffineBlock, shape: tuple[int, ...]
+        self,
+        contributions: list[_Contribution],
+        block: AffineBlock,
+        shape: tuple[int, ...],
+        boxes: np.ndarray | None = None,
     ) -> list[tuple[_Contribution, _Placement]]:
-        """The placements of contributions in one output block of a node of ``shape``."""
+        """The placements of contributions in one output block of a node of ``shape``; ``boxes``
+        are those of :func:`_output_boxes`, when they were computed for several blocks."""
         target = _Piece(block, Access(-1, 0, box_strides(block.counts)))
+        if boxes is None:
+            boxes = _output_boxes(contributions, len(shape))
+        low, high = block.bounds()  # shapes: (ndim,), (ndim,)
+        meets = np.all((boxes[:, 0] <= high) & (boxes[:, 1] >= low), axis=1)
+        runs = block_runs(block)
         placed = []
-        for c in contributions:
-            if _may_meet(c, block):
-                placed += [(c, p) for p in _place_all(c, target, shape)]
+        for i in np.flatnonzero(meets).tolist():
+            c = contributions[i]
+            if c.outputs and not c.linear:
+                if c.runs is None:
+                    c.runs = axis_runs(c.outputs, c.join.counts)
+                if runs_miss(c.runs, runs):
+                    continue
+            placed += [(c, p) for p in _place_all(c, target, shape)]
         return placed
 
     def unary(
@@ -948,7 +994,9 @@ class _Builder:
                 pieces, make, join, outputs, False, positions, type_, None, piece_ids
             )
 
-        return [make(list(combination)) for combination in itertools.product(*operands)]
+        # the operands have one shape, or are scalars
+        labels = [range(pieces[0].block.ndim) if pieces else () for pieces in operands]
+        return _joined(make, operands, labels)
 
     def tprod(self, node: Expression, operands: list[list[_Piece]]) -> list[_Contribution]:
         def make(pieces: list[_Piece]) -> _Contribution:
@@ -970,7 +1018,7 @@ class _Builder:
                 pieces, make, join, outputs, False, positions, "product", 1, piece_ids
             )
 
-        return [make(list(combination)) for combination in itertools.product(*operands)]
+        return _joined(make, operands, node.op_parameters)
 
     def subsref(self, node: Expression, pieces: list[_Piece]) -> list[_Contribution]:
         pieces_by_axis = [_pieces(kept, 1) for kept in node.parameters]
@@ -1053,6 +1101,7 @@ class _Builder:
         contributions: list[_Contribution],
         mode: str,
         fill: float | None = None,
+        boxes: np.ndarray | None = None,
     ) -> list[Access | list]:
         """The plan of each output block from the contributions.
 
@@ -1067,14 +1116,17 @@ class _Builder:
                 ``combine`` (a fill with ``fill``, the copies, then the other contributions
                 accumulated).
             fill (float | None): the fill value.
+            boxes (np.ndarray | None): :func:`_output_boxes` of the contributions, if computed.
 
         Returns:
             list[Access | list]: a view, or the steps, of each block.
         """
         plans: list[Access | list] = []
+        if boxes is None:
+            boxes = _output_boxes(contributions, len(node.shape))
         for block in blocks:
             box = box_strides(block.counts)
-            placements = self.placements(contributions, block, node.shape)
+            placements = self.placements(contributions, block, node.shape, boxes)
             fill_step = BlockInstruction("load", fill, block.counts, Access(-1, 0, box))
 
             def step(c: _Contribution, p: _Placement, accumulate: bool) -> BlockInstruction:
@@ -1636,6 +1688,15 @@ def _compute_in_place(program: BlockProgram) -> None:
     }
     removed: set[int] = set()
     moved = 0
+    # the instructions (by index) and the views (by node) that access each storage
+    users: dict[int, set[int]] = defaultdict(set)
+    viewers: dict[int, set[int]] = defaultdict(set)
+    for j, i in enumerate(instructions):
+        for access in (*i.operands, *(() if i.target is None else (i.target,))):
+            users[access.storage].add(j)
+    for node, views in enumerate(program.views):
+        for access in views:
+            viewers[access.storage].add(node)
     for index in range(len(instructions)):
         copy = instructions[index]
         if not _is_whole_copy(copy, program.storages):
@@ -1648,21 +1709,14 @@ def _compute_in_place(program: BlockProgram) -> None:
         size = program.storages[source].size
         others = [
             i
-            for j, i in enumerate(instructions)
-            if j != index
-            and j not in removed
-            and i.target is not None
-            and i.target.storage == target
+            for i in (instructions[j] for j in users[target] if j != index)
+            if i.target is not None and i.target.storage == target
         ]
         if any(_overlaps(i.target, i.counts, shift, size) for i in others):
             continue
         copied_elsewhere = any(
-            j != index
-            and j not in removed
-            and i.type != "scalar"
-            and _is_copy(i)
-            and i.operands[0].storage == source
-            for j, i in enumerate(instructions)
+            i.type != "scalar" and _is_copy(i) and i.operands[0].storage == source
+            for i in (instructions[j] for j in users[source] if j != index)
         )
         if copied_elsewhere:
             continue
@@ -1675,14 +1729,17 @@ def _compute_in_place(program: BlockProgram) -> None:
             return Access(target, access.offset + shift, access.strides)
 
         removed.add(index)
-        for j, i in enumerate(instructions):
-            if j in removed:
-                continue
+        users[source].discard(index)
+        users[target].discard(index)
+        for j in users.pop(source):
+            i = instructions[j]
             new_target = None if i.target is None else rename(i.target)
             new_operands = tuple(rename(a) for a in i.operands)
-            if new_target != i.target or new_operands != i.operands:
-                instructions[j] = replace(i, target=new_target, operands=new_operands)
-        program.views = [[rename(a) for a in views] for views in program.views]
+            instructions[j] = replace(i, target=new_target, operands=new_operands)
+            users[target].add(j)
+        for node in viewers.pop(source, ()):
+            program.views[node] = [rename(a) for a in program.views[node]]
+            viewers[target].add(node)
         old = program.storages[source]
         program.storages[source] = Storage(old.node, old.block, 0)
         moved += 1

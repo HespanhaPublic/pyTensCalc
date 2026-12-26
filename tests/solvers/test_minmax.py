@@ -150,13 +150,14 @@ INERTIA_CASES = {
 def test_check_inertia(backend, case, tmp_path):
     """``check_inertia``: the stationary point (0, 0) of ``u^2 - d^2`` is a local min-max; that of
     ``-u^2 + d^2`` is not (the minimizer's Hessian is negative), nor is that of ``u^2 + d^2`` (the
-    maximizer's is positive). The default solver, without the inertia adjustment, reaches (0, 0)
-    in all of them; with the check it reports ``WRONG_INERTIA`` in the last two, without it a
+    maximizer's is positive). With the multiples fixed, the solver reaches (0, 0) in all of them; with the check it reports ``WRONG_INERTIA`` in the last two, without it a
     success (TensCalc)."""
     objective, check, reason = INERTIA_CASES[case]
     solver_class = tc.minmax(
         objective, [u], [d], outputs={"u": u, "d": d},
-        options=tc.MinmaxOptions(verbose_level=0, check_inertia=check),
+        options=tc.MinmaxOptions(
+            verbose_level=0, regularization="fixed", check_inertia=check
+        ),
         backend=backend, classname=f"minmax_inertia_{case.replace(', ', '_')}",
         folder=tmp_path if backend.startswith("c") else None,
     )  # fmt: skip
@@ -180,7 +181,8 @@ def test_check_inertia_large_pivot(backend, curvature, tmp_path):
     v = tc.variable("v", 3)
     solver_class = tc.minmax(
         u**2 - v[0] ** 2 + curvature * v[1] ** 2, [u], [v],
-        max_constraints=[v[0] + v[2] == 0], options=tc.MinmaxOptions(verbose_level=0),
+        max_constraints=[v[0] + v[2] == 0],
+        options=tc.MinmaxOptions(verbose_level=0, regularization="fixed"),
         backend=backend, classname="minmax_inertia_large_pivot",
         folder=tmp_path if backend.startswith("c") else None,
     )  # fmt: skip

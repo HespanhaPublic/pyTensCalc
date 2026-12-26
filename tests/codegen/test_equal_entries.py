@@ -14,6 +14,7 @@ import pytest
 from test_block_instructions import MORE_EXPRESSIONS, _more_code, _values
 from test_blocks import EXPRESSIONS, _benchmark, _code
 
+import pytenscalc as tc
 from pytenscalc.codegen.core.block_instructions import block_instructions, expand
 from pytenscalc.codegen.core.computation import Computation
 from pytenscalc.codegen.core.equal_entries import EqualEntries
@@ -94,3 +95,15 @@ def test_mpc_matrix_entries_as_few_as_scalarize() -> None:
         assert len(keys) <= 1.5 * distinct, (node.kind, len(keys), distinct)
         checked += 1
     assert checked
+
+
+def test_large_product() -> None:
+    """The analysis reads the strides of a loop, not its executions: ``A' A`` of a 100000 by 2000
+    matrix has 4e11 of them, more than the memory holds."""
+    A = tc.variable("A", (100_000, 2000))
+    x = tc.variable("x", 2000)
+    code = Computation()
+    code.declare_set(A, "set_A")
+    code.declare_set(x, "set_x")
+    code.declare_get(A.T @ A + tc.diag(x), "get")
+    EqualEntries(block_instructions(code.graph()))

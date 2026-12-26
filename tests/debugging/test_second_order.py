@@ -7,6 +7,7 @@ import scipy.linalg
 
 import pytenscalc as tc
 from pytenscalc.debugging import describe_second_order, second_order_directions
+from pytenscalc.debugging.second_order import _reduced
 
 BACKENDS = ["python", "c"]
 
@@ -125,7 +126,7 @@ def test_minmax(backend, wrong, tmp_path):
         min_constraints=[tc.tensor_sum(u) == 1, u[0] >= -10],
         max_constraints=[d[0] == d[1], d[2] <= 10],
         outputs={"Hess": newton},
-        options=tc.MinmaxOptions(verbose_level=0),
+        options=tc.MinmaxOptions(verbose_level=0, regularization="fixed"),
         backend=backend, classname=f"second_order_minmax_{wrong:d}",
         folder=_folder(backend, tmp_path),
     )  # fmt: skip
@@ -144,6 +145,19 @@ def test_minmax(backend, wrong, tmp_path):
     assert maximizer.variables == ["d[0]", "d[1]", "d[2]"]
     text = describe_second_order(solver)
     assert text.startswith("maximizer: 0 of 2 curvatures not negative")
+
+
+def test_nearly_active_inequalities():
+    """The curvature ``lambda / F`` of an inequality at its bound (here 1e13) must not hide the small
+    ones of the block that is eliminated: the maximizer's response to ``u`` has a curvature of 1e-3
+    along ``d[1]``, and the minimizer's reduced curvature is ``1 - 0.1**2 / -1e-3 = 11``."""
+    matrix = np.array(  # in u, d[0], d[1]
+        [[1.0, 0.0, 0.1], [0.0, -1e13, 0.0], [0.1, 0.0, -1e-3]]
+    )
+    keep, eliminated = np.array([0]), np.array([1, 2])
+    none = np.array([], dtype=int)
+    complement, _ = _reduced(matrix, (keep, keep), (eliminated, eliminated), none)
+    assert complement[0, 0] == pytest.approx(11.0)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

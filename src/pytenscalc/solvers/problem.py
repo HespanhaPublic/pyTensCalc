@@ -7,10 +7,14 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from ..symbolic.arithmetic import maximum
 from ..symbolic.constructors import as_expression, variable, zeros
 from ..symbolic.node import Expression, ExpressionKey
 from ..symbolic.shaping import concatenate, reshape
 from ..symbolic.substitute import substitute
+
+# smallest starting value of a slack (as Ipopt's bound_push)
+SLACK_START = 1e-2
 
 
 @dataclass
@@ -75,6 +79,25 @@ def parse_constraints(constraints: Sequence[Expression], prefix: str = "") -> Pa
         else:
             raise NotImplementedError(f"constraint of type {constraint.kind} is not implemented")
     return parsed
+
+
+def add_slacks(parsed: ParsedConstraints) -> tuple[list[Expression], list[Expression]]:
+    """Move the inequalities onto new variables, in place: ``F >= 0`` becomes ``s >= 0`` and, after
+    the other equalities, ``F - s == 0`` (option ``slack_inequalities``). The placeholders of the
+    duals stay as they are: ``lambda1_`` is still the dual of the first inequality.
+
+    Args:
+        parsed (ParsedConstraints): the constraints.
+
+    Returns:
+        tuple[list[Expression], list[Expression]]: the slacks ``slack1_``, ``slack2_``, ... (one
+        for each inequality, with its shape) and their starting values, ``max(F, SLACK_START)``.
+    """
+    inequalities = parsed.inequalities
+    slacks = [variable(f"slack{k}_", F.shape) for k, F in enumerate(inequalities, start=1)]
+    parsed.equalities = parsed.equalities + [F - s for F, s in zip(inequalities, slacks)]
+    parsed.inequalities = list(slacks)
+    return slacks, [maximum(F, SLACK_START) for F in inequalities]
 
 
 def pack_expressions(expressions: Sequence[Expression]) -> Expression:

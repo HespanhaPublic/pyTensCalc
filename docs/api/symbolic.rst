@@ -49,6 +49,12 @@ Tensor products
 
 .. automodule:: pytenscalc.symbolic.tprod
 
+Simplification rules
+--------------------
+
+.. automodule:: pytenscalc.symbolic.simplify
+   :exclude-members: kind, shape, parameters, operands, op_parameters
+
 Linear algebra
 --------------
 

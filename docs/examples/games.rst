@@ -219,7 +219,6 @@ differ in the objective and the constraints, from no constraint and a diagonal :
        max_constraints=[d > -1, d < 1, x == u + d],
        outputs=outputs,
        options=tc.MinmaxOptions(
-           regularization="inertia_refinement",
            scale_inequalities=False,
            verbose_level=3,
        ),
@@ -234,9 +233,8 @@ Besides :math:`u`, :math:`d` and the cost, the outputs include the solver's inte
 :term:`Newton matrix` (``Hess_``), its maximizer's block (``HessD_``) and the
 :term:`multiples of the identity` added to the Hessians.
 
-**Options.** Both options that differ from the defaults are those of the original example. With
-``regularization="inertia_refinement"``, the solver adjusts the multiples of the identity at each
-step, where the default (``"fixed"``) keeps their initial values. The three values of
+**Options.** The options that differ from the defaults are those of the original example. The
+solver adjusts the multiples of the identity at each step (``regularization``). The three values of
 ``initial_regularization`` are the initial multiples for the minimizer's Hessian, the maximizer's
 Hessian and the equalities. With
 ``scale_inequalities=False``, the inequalities are not rescaled. The :term:`backend` is the dense
@@ -282,31 +280,31 @@ uses the backend ``"python"``; here it is built with the others.
      - ``"python-sparse"``
    * - :ref:`example-cournot`: 3 markets
      - 12
-     - 0.0079
-     - 0.00066
-     - 0.0070
-     - 14.0
+     - 0.0078
+     - 0.00065
+     - 0.0066
+     - 14.1
    * - :ref:`example-zero-sum`: matrix game, 50 by 20
      - 20
-     - 0.59
+     - 0.60
      - 0.030
-     - 0.41
+     - 0.42
      - 49.8
    * - :ref:`example-zero-sum`: quadratic game, 200 variables per player
      - 10
-     - 0.28
-     - 0.028
-     - 0.20
-     - 27.4
+     - 0.23
+     - 0.023
+     - 0.26
+     - 23.9
    * - :ref:`example-zero-sum`: the same, with a latent variable
      - 10
-     - 0.33
-     - 0.033
+     - 0.32
+     - 0.032
      - 0.29
-     - 34.5
+     - 31.4
    * - :ref:`example-small-minmax`: case 5.5
-     - 9
-     - 0.0062
-     - 0.00069
-     - 0.0075
-     - 14.6
+     - 8
+     - 0.0070
+     - 0.00087
+     - 0.0054
+     - 13.3

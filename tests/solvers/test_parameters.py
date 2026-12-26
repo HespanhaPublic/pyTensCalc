@@ -129,3 +129,18 @@ def test_parameters_record_the_problem():
     assert len(expressions[0]["constraints"]) == 1
     differing = {k for k in records[0] if records[0][k] != records[1][k]}
     assert differing == {"expressions"}
+
+
+def test_the_parameters_hold_the_options_used():
+    # the options that the solver chooses are recorded with their values, not as automatic
+    x = tc.variable("x", 2)
+    for cost, used in ((tc.sum_squares(x - 1), True), (tc.sum(x**4 - x**2), False)):
+        solver = tc.optimize(
+            cost,
+            [x],
+            [x >= 0],
+            options=tc.OptimizeOptions(verbose_level=0),
+        )()
+        options = solver.get_parameters()["options"]
+        assert options["affine_step"] is used
+        assert options["check_inertia"] is not used

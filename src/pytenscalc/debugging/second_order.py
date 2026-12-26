@@ -172,10 +172,17 @@ def _reduced(
     rows, columns = keep
     eliminated_rows, eliminated_columns = eliminate
     complement = matrix[np.ix_(rows, columns)]
+    tiny = np.finfo(float).tiny
     if len(eliminated_rows):
         block = matrix[np.ix_(eliminated_rows, eliminated_columns)]
         coupling = matrix[np.ix_(eliminated_rows, columns)]
-        solved = np.linalg.lstsq(block, coupling, rcond=None)[0]
+        # lstsq, for a singular block, takes as 0 the singular values that are small next to the
+        # largest one, which nearly active inequalities make huge: scale the rows and columns first
+        row_scale = 1 / np.sqrt(np.maximum(np.abs(block).max(axis=1), tiny))  # shape: (p,)
+        column_scale = 1 / np.sqrt(np.maximum(np.abs(block).max(axis=0), tiny))  # shape: (p,)
+        scaled = row_scale[:, None] * block * column_scale  # shape: (p, p)
+        solved = np.linalg.lstsq(scaled, row_scale[:, None] * coupling, rcond=None)[0]
+        solved = column_scale[:, None] * solved  # shape: (p, n)
         complement = complement - matrix[np.ix_(rows, eliminated_columns)] @ solved
     if len(equalities):
         basis = scipy.linalg.null_space(matrix[np.ix_(equalities, columns)])
@@ -232,7 +239,7 @@ def second_order_directions(
                 (index["u"], index["u"]),
                 (index["F"], index["F"]),
                 index["G"],
-                _entries(problem["variables"]),
+                _entries({**problem["variables"], **getattr(solver, "slacks", {})}),
             )
         )
     else:

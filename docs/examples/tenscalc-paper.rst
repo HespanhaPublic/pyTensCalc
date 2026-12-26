@@ -23,18 +23,19 @@ number of instances (default 1000), ``--seconds``, the time limit of the solves 
 ``--seed``, the seed of the random instances (default 0).
 
 The options of the solvers are those of the paper's scripts, so that the Newton steps can be
-compared. Three of them differ from pyTensCalc's defaults in most examples (see
-:ref:`optimization-options`):
+compared, but for one option of the :ref:`SVM <example-svm>`. Three of them matter in most examples (see :ref:`optimization-options`):
 
 - With ``affine_step=True``, the solver takes the :term:`affine step`, which usually saves Newton
-  steps (:ref:`its effect <optimization-affine-step>`).
+  steps (:ref:`its effect <optimization-affine-step>`). It is the default only where the problem is known
+  to be convex.
 - With ``weight_correction=False``, the correction that follows that step is not made smaller after a
   short one, since TensCalc does not do it.
 - With ``regularization="none"``, the solver adds no
   :term:`multiples of the identity` to the :term:`Newton matrix`.
 
 They are here only to compare with the paper. In your own problem, start without ``options``: the defaults
-are chosen to fail less often. Once the solver works, try ``affine_step=True`` if speed matters.
+are chosen to fail less often. Once the solver works, try ``affine_step=True`` if speed matters and
+the problem is not convex, where it is not the default.
 
 The results below are on the :term:`backend` ``c``, up to 10,000 solves or 60 seconds per size, as in
 the paper.
@@ -115,14 +116,15 @@ with :math:`\lambda = 1`. The vector :math:`\beta` and the number :math:`b` defi
        ...
    )
 
-**Options.** As in the paper's script: ``affine_step=True``, ``weight_correction=False`` and
-``regularization="none"``.
+**Options.** As in the paper's script, ``affine_step=True`` and ``regularization="none"``, but with the
+default ``weight_correction=True``: with TensCalc's ``False``, 14 of 300 solves failed at
+:math:`N = 398`, and none with the default, whose solves take 16% longer there.
 
 **Run it.** ``uv run python examples/tenscalc_paper/svm.py 100``, where the size is the number of
 points.
 
-**Results.** The solver takes 6.5 :term:`Newton steps <Newton step>` on average at :math:`N = 10` and
-15.3 at 1000 (see `Timings`_).
+**Results.** The solver takes 6.4 :term:`Newton steps <Newton step>` on average at :math:`N = 10` and
+17.8 at 1000 (see `Timings`_).
 
 **Notes.** Port of ``smsvm_ex.m``.
 
@@ -447,11 +449,11 @@ pyTensCalc compiles with ``-O1``.
      - 8.4 to 5.7
      - 0.077
    * - :ref:`example-svm`
-     - 0.032 (0.021)
-     - 0.813 (0.786)
-     - 8.6 (24.6)
-     - 6.5 to 15.3
-     - 0.56
+     - 0.034 (0.021)
+     - 1.01 (0.786)
+     - 10.7 (24.6)
+     - 6.4 to 17.8
+     - 0.60
    * - :ref:`example-hougen-watson`
      - 0.036 (0.034)
      - 0.525 (0.636)

@@ -33,6 +33,7 @@ much anyway).
 
 from __future__ import annotations
 
+import functools
 import itertools
 import math
 from dataclasses import dataclass, replace
@@ -70,6 +71,11 @@ class _Region:
     constant: float | None = None
     exact: bool = True
 
+    @functools.cached_property
+    def last(self) -> int:
+        """The largest position of the region's box, when its strides are positive."""
+        return self.offset + sum(s * (n - 1) for s, n in zip(self.strides, self.counts))
+
     def digits(self, position: int) -> list[int] | None:
         """The coordinates of a position of the region's box, or None if it is not in it."""
         rest = position - self.offset
@@ -82,6 +88,7 @@ class _Region:
                 return None
         return result if rest == 0 else None
 
+    @functools.cached_property
     def radix(self) -> bool:
         """Whether the box's positions are a mixed radix system (each coordinate's stride at
         least the span of the smaller ones), so that :meth:`digits` is exact."""
@@ -122,7 +129,7 @@ def _stride_digits(stride: int, region: _Region) -> tuple[int, ...] | None:
 def _map(access: Access, counts: tuple[int, ...], region: _Region, index: int) -> _Map | None:
     """Map an access over a box onto one region: every position it reads is in the region, and
     each of its coordinates moves the region's coordinates by fixed amounts."""
-    if not region.exact or not region.radix():
+    if not region.exact or not region.offset <= access.offset <= region.last or not region.radix:
         return None
     start = region.digits(access.offset)
     if start is None:
@@ -439,9 +446,10 @@ class EqualEntries:
         self, storage: int, target: Access, counts: tuple[int, ...], limit: int | None = None
     ) -> None:
         """Forget what is known of the regions a step may touch (among the first ``limit``)."""
-        grid = _grid(counts)
-        positions = _positions(target, grid)
-        low, high = int(positions.min()), int(positions.max())
+        # from the strides: a loop can run billions of times (the product of large matrices)
+        ends = [stride * (count - 1) for stride, count in zip(target.strides, counts)]
+        low = target.offset + sum(min(end, 0) for end in ends)
+        high = target.offset + sum(max(end, 0) for end in ends)
         regions = self.regions[storage]
         for index, region in enumerate(regions[:limit]):
             ends = [region.offset] + [

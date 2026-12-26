@@ -51,7 +51,7 @@ expected return for each level of risk: the script calls it for 25 values.
 
    uv run python examples/portfolio.py [--plot [FOLDER]] [--show]
 
-**Results.** Each solve takes 12 to 14 :term:`Newton steps <Newton step>`. The cost of the solution in
+**Results.** Each solve takes 11 to 13 :term:`Newton steps <Newton step>`. The cost of the solution in
 the middle of the frontier matches SciPy's ``minimize`` (SLSQP) within :math:`10^{-4}`.
 
 .. figure:: figures/portfolio_frontier.png

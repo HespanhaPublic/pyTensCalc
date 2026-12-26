@@ -25,7 +25,7 @@ from ....symbolic.arithmetic import _plus, rdivide
 from ....symbolic.constructors import constant, ones
 from ....symbolic.node import Expression, ExpressionKey
 from ....symbolic.shaping import reshape, subsref
-from ....symbolic.tprod import _flatten, tprod
+from ....symbolic.tprod import expand_factor, tprod
 from ...core.computation import Computation
 
 # most expansion steps for one product (the MPC problems need at most 15)
@@ -160,7 +160,7 @@ def _expand_once(term: _Term) -> list[_Term] | None:
         if operand.kind == "zeros":
             return []
         if operand.kind == "tprod":
-            operands, labels_, sums = _flatten(term.operands, term.labels, term.sums, i)
+            operands, labels_, sums = expand_factor(term.operands, term.labels, term.sums, i)
             return [_Term(term.sign, operands, [list(b) for b in labels_], sums, term.merged)]
         if operand.kind == "plus":
             terms = []

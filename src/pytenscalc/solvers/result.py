@@ -11,10 +11,10 @@ import ctypes
 import dataclasses
 import enum
 import math
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from .convexity import Convexity
 from .options import OptimizeOptions
 
 
@@ -31,8 +31,8 @@ class ExitReason(enum.IntEnum):
       do not hold.
     - ``WRONG_INERTIA`` (with ``check_inertia``): the exit tests hold at a stationary point that is not
       a local solution.
-    - ``ZERO_COST`` (with ``scale_cost``): the cost is 0 at the start, so no constant scales it to the
-      value of the option.
+    - ``CANNOT_SCALE_COST`` (with ``scale_cost``): the option could not scale the cost, which is 0 at the start.
+      Such a cost is no error: without the option, the solver solves the problem.
     - ``LOCALLY_INFEASIBLE`` (with ``line_search="filter"``): the restoration phase found a point that
       violates the equalities, and none near it that violates them less.
     """
@@ -43,7 +43,7 @@ class ExitReason(enum.IntEnum):
     NAN = 3
     MAX_ITERATIONS = 4
     WRONG_INERTIA = 5
-    ZERO_COST = 6
+    CANNOT_SCALE_COST = 6
     LOCALLY_INFEASIBLE = 7
 
 
@@ -54,11 +54,13 @@ MESSAGES: dict[ExitReason, str] = {
     ExitReason.NAN: "a NaN in the gradient or in the Newton direction",
     ExitReason.MAX_ITERATIONS: "maximum number of iterations reached",
     ExitReason.WRONG_INERTIA: "stationary point with the wrong inertia (not a local solution)",
-    ExitReason.ZERO_COST: "the cost is 0 at the start, where scale_cost cannot scale it: start elsewhere, "
-    "add a constant to the cost or do not use scale_cost",
+    ExitReason.CANNOT_SCALE_COST: "scale_cost cannot scale the cost, which is 0 at the start: do not use this option, "
+    "start elsewhere or add a constant to the cost",
     ExitReason.LOCALLY_INFEASIBLE: "no point near the last one violates the equalities less: the problem "
     "may have no feasible point; otherwise, start elsewhere",
 }
+
+REASONS = {int(reason): reason for reason in ExitReason}  # faster than ExitReason(...)
 
 # the values at the last iterate that every loop returns, in the order of the C struct
 VALUES: dict[str, str] = {
@@ -152,14 +154,60 @@ class SolveResult:
         }
 
 
+@dataclass(frozen=True)
+class ExitTests:
+    """Which values of :data:`VALUES` a solver has, and what the exit tests compare them with: the same
+    in every solve of a solver, so computed once (:func:`exit_tests`).
+
+    Attributes:
+        present (tuple[str, ...]): the names of the values that the problem has.
+        limits (tuple[tuple[str, float | str], ...]): for each value tested, its name and its largest
+            value, or the name of the value that holds it.
+    """
+
+    present: tuple[str, ...]
+    limits: tuple[tuple[str, float | str], ...]
+
+
+def exit_tests(options: OptimizeOptions, sizes: tuple[int, int, int], variant: str) -> ExitTests:
+    """The exit tests of a solver.
+
+    Args:
+        options (OptimizeOptions): the solver's options, for the tolerances.
+        sizes (tuple[int, int, int]): numbers of variables, equalities and inequalities.
+        variant (str): ``"optimize"``, ``"equilibrium"`` or ``"minmax"``.
+
+    Returns:
+        ExitTests: the tests.
+    """
+    _, equalities, inequalities = sizes
+    present = ["gradient", "gradient_tolerance"]
+    limits: list[tuple[str, float | str]] = [("gradient", "gradient_tolerance")]
+    if equalities > 0:
+        present.append("equalities")
+        limits.append(("equalities", options.equalities_tolerance))
+    if inequalities > 0:
+        present += ["gap", "gap_tolerance", "mu", "step"]
+        limits.append(("gap", "gap_tolerance"))
+    if options.adds_multiples:
+        present.append("regularization")
+        if options.adjusts_multiples:
+            limits.append(("regularization", options.regularization_tolerance))
+        if variant == "minmax":
+            present.append("regularization_max")
+            if options.adjusts_multiples:
+                largest = getattr(options, "regularization_tolerance_max", math.inf)
+                limits.append(("regularization_max", largest))
+    return ExitTests(tuple(present), tuple(limits))
+
+
 def make_result(
     reason: int,
     iterations: int,
     time: float,
-    values: Mapping[str, float],
-    options: OptimizeOptions,
-    sizes: tuple[int, int, int],
-    variant: str,
+    values: Any,
+    tests: ExitTests,
+    convexity: Convexity | None,
 ) -> SolveResult:
     """The result of a solve from what a loop returns.
 
@@ -167,40 +215,30 @@ def make_result(
         reason (int): the :class:`ExitReason`.
         iterations (int): the number of Newton steps.
         time (float): the seconds.
-        values (Mapping[str, float]): the values of :data:`VALUES`, by name.
-        options (OptimizeOptions): the solver's options, for the tolerances.
-        sizes (tuple[int, int, int]): numbers of variables, equalities and inequalities.
-        variant (str): ``"optimize"``, ``"equilibrium"`` or ``"minmax"``.
+        values (Any): the values of :data:`VALUES`, as a dictionary or as the C struct.
+        tests (ExitTests): the solver's exit tests.
+        convexity (Convexity | None): the solver's, or ``None`` when it was not tested.
 
     Returns:
         SolveResult: the result.
     """
-    _, equalities, inequalities = sizes
-    multiples = options.adds_multiples
-    present = {
-        "gradient": True,
-        "gradient_tolerance": True,
-        "equalities": equalities > 0,
-        "gap": inequalities > 0,
-        "gap_tolerance": inequalities > 0,
-        "mu": inequalities > 0,
-        "step": inequalities > 0,
-        "regularization": multiples,
-        "regularization_max": multiples and variant == "minmax",
-    }
-    kept = {name: float(values[name]) for name, there in present.items() if there}
-    tolerances = {
-        "gradient": kept["gradient_tolerance"],
-        "equalities": options.equalities_tolerance,
-        "gap": kept.get("gap_tolerance", math.inf),
-    }
-    if options.adjusts_multiples:
-        tolerances["regularization"] = options.regularization_tolerance
-        tolerances["regularization_max"] = getattr(
-            options, "regularization_tolerance_max", math.inf
-        )
-    unmet = tuple(n for n, most in tolerances.items() if n in kept and not kept[n] <= most)
-    return SolveResult(ExitReason(int(reason)), int(iterations), time, **kept, unmet=unmet)
+    if isinstance(values, CResult):
+        kept = {name: getattr(values, name) for name in tests.present}
+    else:
+        kept = {name: float(values[name]) for name in tests.present}
+    unmet = tuple(
+        name
+        for name, most in tests.limits
+        if not kept[name] <= (kept[most] if isinstance(most, str) else most)
+    )
+    return SolveResult(
+        REASONS[int(reason)],
+        int(iterations),
+        time,
+        **kept,
+        unmet=unmet,
+        convex=None if convexity is None else convexity.convex,
+    )
 
 
 def c_reason(prefix: str, reason: ExitReason) -> str:

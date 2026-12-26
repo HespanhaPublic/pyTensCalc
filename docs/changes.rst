@@ -14,9 +14,9 @@ blocks of the computation. Times of one change are measured with and without it,
 problem, unless the comparison says otherwise.
 
 Overall, on TensCalc's examples (``sls_box_400_32``, ``l2_200``, ``l1l2_200``, ``l1l2_1000``),
-pyTensCalc's ``c`` solvers solve up to 3.2 times faster than TensCalc's C solvers
-(``cmex2optimizeCS``), about as fast on the dense ``sls_box_400_32``, and build 4.2 to 41 times
-faster (202 s against 4.9 s on ``sls_box_400_32``). Both were compiled with ``-O1`` for that
+pyTensCalc's ``c`` solvers solve 1.4 to 3.5 times faster than TensCalc's C solvers
+(``cmex2optimizeCS``), the least on the dense ``sls_box_400_32``, and build 3.8 to 39 times
+faster (202 s against 5.1 s on ``sls_box_400_32``). Both were compiled with ``-O1`` for that
 comparison; TensCalc's default is ``-O0``.
 
 Solve speed
@@ -63,18 +63,25 @@ Solve speed
    source. On both C backends, always.
 6. ``c-blocks`` **on the largest problems.** Loop nests over the blocks of the computation, instead
    of one instruction per nonzero, make the machine code 1.1 to 4.9 times smaller than ``c``'s.
-   Where ``c``'s code overflows the caches, each Newton step is faster: 0.37 times ``c``'s time per
+   Where ``c``'s code overflows the caches, each Newton step is faster: 0.38 times ``c``'s time per
    step on ``mpc_quadcopter_500``, 0.15 on ``mpcmhe_unicycle_160_60`` and 0.20 on
    ``mpcmhe_unicycle_80_30`` (estimated cause, not measured; with the stage LDL, item 2).
-   Elsewhere, solves take 0.96 to 1.3 times ``c``'s. A separate backend (``backend="c-blocks"``),
+   Elsewhere, solves take 0.84 to 1.3 times ``c``'s. A separate backend (``backend="c-blocks"``),
    compiled with ``-O1 -funroll-loops``.
 7. ``python-sparse``. Nonzero vectors with a pattern fixed when the code is generated, and QDLDL
-   for the LDL: 2.2 times faster than TensCalc's MATLAB code (``class2optimizeCS``) on
-   ``l1l2_1000`` (194 against 421 ms) and 1.5 times on ``l1l2_200``. Slower on the small problems
+   for the LDL: 2.7 times faster than TensCalc's MATLAB code (``class2optimizeCS``) on
+   ``l1l2_1000`` (158 against 421 ms) and 1.5 times on ``l1l2_200``. Slower on the small problems
    (see Losses).
 8. **Convex problems recognized.** When rules prove that a minimization is convex, the solver leaves
    out the inertia of the Newton matrix (option ``convexity``), which makes each Newton step 1.1 to 1.3
    times faster on the benchmarks tried.
+9. **The affine step by default on convex problems** (option ``affine_step``). The barrier parameter
+   follows the gap that an affine step would reach (Mehrotra's predictor-corrector method). TensCalc has
+   had it off by default since 2022. On problems with scalar inequalities it usually takes 1.5 to 3 times
+   fewer Newton steps, each 1.1 to 2.1 times as long (:ref:`the measurements <measurements-affine>`). Two
+   changes make it robust: the correction is multiplied by the length of the affine step
+   (``weight_correction``), and :math:`\mu` grows after a short one. It solves the 62 small convex
+   quadratic programs of a standard collection, against 58 without it.
 
 Size of the generated code
 --------------------------
@@ -118,16 +125,24 @@ Build time
    blocks of the Newton matrix, in a time that does not depend on the horizon: ``l1l2_1000`` builds
    in 1.7 s instead of 6.4 s, ``mpcmhe_unicycle_80_30`` in 14.2 s instead of 48.1 s, and
    ``mpc_quadcopter_500`` in 6.9 s instead of 12.8 s. On the smallest problems it costs up to 0.9 s
-   more.
-6. ``c-blocks`` (Solve speed, item 6). Builds 1.4 to 3.6 times faster than ``c`` on TensCalc's
+   more. Stages that are all coupled with each other, as in a quadratic program with a dense cost,
+   are left to the scalar LDL.
+6. ``c-blocks`` (Solve speed, item 6). Builds 1.5 to 3.6 times faster than ``c`` on TensCalc's
    examples, and on the MPC problems from 1.4 times slower (``mpc_dcmotor_30``) to 2.7 times faster
-   (``mpcmhe_unicycle_80_30``) at the sizes of the examples, 1.5 to 5.0 times faster at the larger
+   (``mpcmhe_unicycle_80_30``) at the sizes of the examples, 1.6 to 4.9 times faster at the larger
    sizes.
 7. **Patterns only in** ``python-sparse``. Nodes whose values are not needed entry by entry are
    traced for their patterns only: ``examples/slseq.py`` builds in 4.5 to 7.7 s, where scalarizing
    every node would take about 10 hours.
 8. ``python-scipy``. SciPy's sparse matrices, with no scalarization: builds in 0.08 to 1.7 s on the
    benchmarks, against 2 to 14 s for TensCalc's MATLAB code.
+9. **Sparse constants on** ``c-blocks``. The zeros of a constant are part of its pattern when its
+   nonzeros are at most 30% of its entries, in at most 5000 blocks, so that the factorizations skip
+   them. On the quadratic programs of Maros and Meszaros, compared with limits of 10% and 700
+   blocks, 89 of the 138 are solved instead of 69. ``GOULDQP3`` (699 variables) is solved in 1.0
+   instead of 1165 ms and built in 22 instead of 170 s, and ``QFORPLAN`` in 13.5 instead of 737 ms
+   and 61 instead of 121 s. The build no longer compares every pair of blocks, only those that can
+   share entries; the code of the MPC examples is the same.
 
 Robustness
 ----------
@@ -183,10 +198,11 @@ Robustness
     alone, the equalities' from the barrier parameter, with iterative refinement of the direction.
     TensCalc's default is ``"curvature"``, up to 1.4 times faster per Newton step, but it ended at a
     local minimum on 57 of 200 small nonconvex programs, against all 200.
-12. **A barrier parameter that decreases sooner.** ``tc.optimize`` decreases :math:`\mu` fast once the
-    gradient and the equalities are below :math:`10\mu`, instead of fixed thresholds, and the
+12. **A barrier parameter that decreases sooner.** ``tc.optimize`` (and ``tc.minmax``, with its default
+    ``regularization``) decreases :math:`\mu` fast once the gradient and the equalities are below :math:`10\mu`, instead of fixed thresholds, and the
     equalities' multiple is :math:`10^{-9}\mu`, instead of :math:`10^{-6}\mu`. On the 355 small
-    nonconvex programs of MINLPLib, it solves 294 instead of 261, in 18 % fewer steps on those that
+    nonconvex programs of MINLPLib, it solved 294 instead of 261 when it was introduced (296 now, on ``c-blocks``, with
+    the later changes), in 18 % fewer steps on those that
     both rules solve.
 13. **The second-order condition checked at the exit** (option ``check_inertia``, on by default
     for the optimization and min-max solvers, at the cost of counting the signs of the last
@@ -199,6 +215,21 @@ Robustness
     backend.
 15. **Solves with matrices that are not factored.** ``solve`` and ``mrdivide`` of a matrix that
     is not factored factor it with LU; TensCalc raises an error.
+16. **A line search that also looks at the cost and the equalities** (option
+    ``line_search="filter"``, the default on the problems that are not recognized as convex). It is
+    Ipopt's, with its restoration phase
+    (:ref:`how it works <optimization-filter>`). On the same 355 programs, it solves 333 on ``c-blocks`` instead of the 296 of
+    TensCalc's rule (``line_search="distance"``), in about half the steps, each up to 1.3 times as long.
+17. **Starts outside the inequalities** (option ``slack_inequalities``, off by default). Each
+    inequality gets a slack variable, so a solve can start where the inequalities do not hold
+    (:ref:`optimization-slack-start`); TensCalc needs a start strictly inside.
+18. **A duality gap that rounding keeps above its tolerance** no longer stops a solve at the iteration
+    limit: with a cost above ``1e7``, a gap of ``1e-12`` times the cost is accepted. Two quadratic
+    programs of Maros and Meszaros with costs of ``5e10`` and ``1.6e12`` now end at their solutions,
+    from an initial barrier parameter that suits them.
+19. **Derivatives of a division by a large value.** The derivative of ``a / b`` divides twice by ``b``
+    instead of by its square, which overflows: the second derivative of ``2 / (exp(2 * x) + 1)`` was
+    NaN from about ``x = 177``. The time of a Newton step does not change.
 
 The stage LDL also converges on ``mpcmhe_unicycle_160_60`` (177 Newton steps, to the cost of
 ``c``), where ``c-blocks`` with minimum degree fails (500 steps). This problem's Newton path changes
@@ -210,11 +241,10 @@ Losses
 
 Where pyTensCalc is slower or larger than TensCalc:
 
-- **Python backends on small problems.** Dense ``python`` solves 69 times slower than TensCalc's
+- **Python backends on small problems.** Dense ``python`` solves 92 times slower than TensCalc's
   MATLAB code on ``l1l2_200``, since TensCalc's MATLAB code uses sparse matrices. ``python-scipy``
-  is 2.7 and 2.6 times slower than TensCalc's MATLAB code on ``sls_box_400_32`` and ``l2_200``, and
-  ``python-sparse`` 1.3 and 1.7 times slower. On ``examples/slseq.py``, ``python-sparse`` takes
+  is 2.4 and 2.7 times slower than TensCalc's MATLAB code on ``sls_box_400_32`` and ``l2_200``, and
+  ``python-sparse`` 1.5 and 1.8 times slower. On ``examples/slseq.py``, ``python-sparse`` takes
   121 to 127 ms per Newton step and ``python-scipy`` 150 to 185 ms, against about 100 ms for
   TensCalc's MATLAB code.
-- ``c-blocks``. Its state is 1.3 to 2.1 times larger than ``c``'s, and it solves ``sls_box_400_32``
-  slightly slower than TensCalc's C code (0.64 against 0.62 ms).
+- ``c-blocks``. Its state is 1.3 to 2.1 times larger than ``c``'s.

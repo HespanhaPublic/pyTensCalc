@@ -68,7 +68,7 @@ do, and the script takes the sum of the absolute values of the entries of :math:
 **Run it.** ``uv run python examples/semidefinite/largest_eigenvalue.py 20``, where the size is
 :math:`n`.
 
-**Results.** The solver takes 14 :term:`Newton steps <Newton step>`. The eigenvalue is checked
+**Results.** The solver takes 9 :term:`Newton steps <Newton step>`. The eigenvalue is checked
 against ``numpy.linalg.eigh``, and the dual matrix against :math:`vv^\top`: both errors are
 :math:`2.5 \times 10^{-7}`.
 
@@ -114,7 +114,7 @@ answer is known here, which gives the check: it is the solution of the Lyapunov 
 
 **Run it.** ``uv run python examples/semidefinite/lyapunov.py 10``, where the size is :math:`n`.
 
-**Results.** The solver takes 8 :term:`Newton steps <Newton step>`, and the error of :math:`P`
+**Results.** The solver takes 5 :term:`Newton steps <Newton step>`, and the error of :math:`P`
 against ``scipy.linalg.solve_continuous_lyapunov`` is :math:`5.6 \times 10^{-7}`.
 
 **Reference.** S. Boyd, L. El Ghaoui, E. Feron and V. Balakrishnan, *Linear Matrix Inequalities in
@@ -165,7 +165,7 @@ the problem: :math:`P` from a Lyapunov equation, and then :math:`g` above :math:
 **Run it.** ``uv run python examples/semidefinite/hinf_norm.py 8``, where the size is the number of
 states.
 
-**Results.** The solver takes 33 :term:`Newton steps <Newton step>`. The norm is checked against the
+**Results.** The solver takes 13 :term:`Newton steps <Newton step>`. The norm is checked against the
 peak over frequency of the largest singular value of :math:`C(j\omega I - A)^{-1}B` (a sweep refined
 with SciPy): the relative error is :math:`1.6 \times 10^{-8}`.
 
@@ -219,7 +219,7 @@ function :math:`x^\top Q^{-1} x`. The script starts strictly inside the constrai
 **Run it.** ``uv run python examples/semidefinite/state_feedback.py 6``, where the size is the number
 of states.
 
-**Results.** The solver takes 22 :term:`Newton steps <Newton step>` and finds :math:`t = -5.7`. The
+**Results.** The solver takes 21 :term:`Newton steps <Newton step>` and finds :math:`t = -5.7`. The
 check is on the eigenvalues: their largest real part is 1.58 for :math:`A` (unstable) and -0.53 for
 :math:`A + BK` (stable). The bound on :math:`Q` matters, since it limits the condition number of
 :math:`Q`: with :math:`Q \preceq 10\, I`, the optimal :math:`t` is positive and the gain does not
@@ -269,7 +269,7 @@ constant unit diagonal and the entries below it, which are the only unknowns, an
 **Run it.** ``uv run python examples/semidefinite/max_cut.py 12``, where the size is the number of
 nodes; the check by brute force tries :math:`2^{n-1}` cuts, so keep it small.
 
-**Results.** The solver takes 12 :term:`Newton steps <Newton step>`. Two checks:
+**Results.** The solver takes 9 :term:`Newton steps <Newton step>`. Two checks:
 
 - The dual matrix :math:`\Lambda` proves the bound: when :math:`\Lambda \succeq 0`, the sum of the entries
   of :math:`y = \mathrm{diag}(\Lambda + L/4)` is at least the weight of any cut, and it matches the bound within a relative :math:`3.7 \times 10^{-7}`.
@@ -320,8 +320,8 @@ below the diagonal, and :math:`\mathrm{diag}(X) = 1` needs no constraint. The sc
 **Run it.** ``uv run python examples/semidefinite/nearest_correlation.py 10``, where the size is
 :math:`n`.
 
-**Results.** The solver takes 9 :term:`Newton steps <Newton step>`, and the error of :math:`X` against
-Higham's alternating projections is :math:`7 \times 10^{-5}`. The solution is singular (several zero
+**Results.** The solver takes 8 :term:`Newton steps <Newton step>`, and the error of :math:`X` against
+Higham's alternating projections is :math:`2 \times 10^{-5}`. The solution is singular (several zero
 eigenvalues), so the stopping tolerance of the :term:`duality gap`, ``1e-5``, leaves an error of that
 order; a smaller ``gap_tolerance`` gives more digits. Each Newton step is 2.1 times faster than with
 the diagonal as unknowns and the constraint (1.9 times on ``c-blocks``), with the same steps and
@@ -369,16 +369,17 @@ radius 1.1 times the distance to the farthest one.
 
 **Options.** The script changes one default (see :ref:`optimization-options`). With
 ``affine_step=True``, the solver takes the :term:`affine step`, which lowers the
-:term:`barrier parameter` much faster on this problem: without it, 100
-:term:`Newton steps <Newton step>` were not enough (:ref:`the measurements <measurements-affine>`).
+:term:`barrier parameter` faster on this problem: without it, the solver takes 25
+:term:`Newton steps <Newton step>` instead of 17, and on other data 100 were not enough
+(:ref:`the measurements <measurements-affine>`).
 
 **Run it.** ``uv run python examples/semidefinite/min_volume_ellipsoid.py 50``, where the size is the
 number of points. With ``--plot [FOLDER]``, the script saves the figure below; with ``--show``, it
 displays it.
 
-**Results.** The solver takes 20 Newton steps. Against Khachiyan's algorithm, a specialized method
-for this problem, the errors are :math:`4.5 \times 10^{-5}` (shape) and
-:math:`8.8 \times 10^{-5}` (center).
+**Results.** The solver takes 17 Newton steps. Against Khachiyan's algorithm, a specialized method
+for this problem, the errors are :math:`2.9 \times 10^{-5}` (shape) and
+:math:`5.4 \times 10^{-5}` (center).
 
 .. figure:: figures/min_volume_ellipsoid_ellipsoid.png
    :width: 80%
@@ -473,13 +474,13 @@ is the horizon :math:`T`; without ``--bound``, the covariances are free. The dat
 with cvxpy, and compares the costs. With ``--plot [FOLDER]``, it saves the figures below; with
 ``--show``, it displays them.
 
-**Results.** Without the bound, the solver takes 31 :term:`Newton steps <Newton step>`. The LQR is the
+**Results.** Without the bound, the solver takes 10 :term:`Newton steps <Newton step>`. The LQR is the
 optimal linear feedback, which gives the check: the cost is within a relative
-:math:`7 \times 10^{-7}` of the LQR's, and the gains :math:`K(k) = U(k)S(k)^{-1}` within
-:math:`4 \times 10^{-3}` (the small eigenvalues of :math:`S(k)`, about 0.01, amplify the errors of
+:math:`4 \times 10^{-7}` of the LQR's, and the gains :math:`K(k) = U(k)S(k)^{-1}` within
+:math:`9 \times 10^{-4}` (the small eigenvalues of :math:`S(k)`, about 0.01, amplify the errors of
 :math:`U(k)`).
 
-With the bound (60 matrix inequalities), the solver takes 37 Newton steps. The check is against the
+With the bound (60 matrix inequalities), the solver takes 31 Newton steps. The check is against the
 closed-loop covariances of the gains found and cvxpy's solution of the same program: the cost is
 within a relative :math:`3 \times 10^{-7}` of cvxpy's.
 
@@ -575,9 +576,9 @@ horizons from 20 to 120; at 10 and 15 it reaches a :term:`saddle point`, which t
 rejects, and does not converge. With ``--plot [FOLDER]``, the script saves the figures below; with
 ``--show``, it displays them.
 
-**Results.** The solver takes 40 :term:`Newton steps <Newton step>`. The check recomputes the
+**Results.** The solver takes 27 :term:`Newton steps <Newton step>`. The check recomputes the
 trajectory and the information matrices from the turn rates found, and the thresholds: the trajectory
-is within :math:`3 \times 10^{-5}` m, and the information within a relative :math:`10^{-8}`. Two of
+is within :math:`4 \times 10^{-4}` m, and the information within a relative :math:`2 \times 10^{-7}`. Two of
 the bounds :math:`F(k) \succeq \gamma(k) I` hold with equality at the solution.
 
 .. figure:: figures/information_trajectory_trajectory.png
@@ -618,45 +619,45 @@ timed apart: each script prints the time of its one solve.
      - ``"c"``
      - ``"c"``, per Newton step
    * - :ref:`example-largest-eigenvalue`, :math:`n = 20`
-     - 14
-     - 0.52
-     - 0.037
-   * - :ref:`example-lyapunov`, :math:`n = 10`
-     - 8
-     - 1.5
-     - 0.19
-   * - :ref:`example-hinf`, :math:`n = 8`
-     - 33
-     - 2.7
-     - 0.082
-   * - :ref:`example-state-feedback`, :math:`n = 6`
-     - 22
-     - 0.58
-     - 0.026
-   * - :ref:`example-max-cut`, :math:`n = 12`
-     - 12
-     - 0.7
-     - 0.058
-   * - :ref:`example-nearest-correlation`, :math:`n = 10`
      - 9
-     - 0.2
-     - 0.022
+     - 0.51
+     - 0.056
+   * - :ref:`example-lyapunov`, :math:`n = 10`
+     - 5
+     - 0.73
+     - 0.15
+   * - :ref:`example-hinf`, :math:`n = 8`
+     - 13
+     - 0.97
+     - 0.074
+   * - :ref:`example-state-feedback`, :math:`n = 6`
+     - 21
+     - 0.85
+     - 0.040
+   * - :ref:`example-max-cut`, :math:`n = 12`
+     - 9
+     - 0.67
+     - 0.074
+   * - :ref:`example-nearest-correlation`, :math:`n = 10`
+     - 8
+     - 0.33
+     - 0.041
    * - :ref:`example-ellipsoid`, :math:`m = 50`
-     - 20
-     - 0.44
-     - 0.022
+     - 17
+     - 0.25
+     - 0.014
    * - :ref:`example-covariance-steering`, :math:`T = 20`
-     - 31
-     - 1.3
-     - 0.042
+     - 10
+     - 0.53
+     - 0.053
    * - :ref:`example-covariance-steering`, :math:`T = 20`, with the bound
-     - 37
-     - 1.3
-     - 0.034
+     - 31
+     - 2.0
+     - 0.065
    * - :ref:`example-information-trajectory`, :math:`T = 60`
-     - 40
+     - 27
      - 2.4
-     - 0.059
+     - 0.087
 
 Compared with full matrix variables (with the penalty
 :math:`\|X - X^\top\|^2` in the cost where nothing else sets their antisymmetric part, see

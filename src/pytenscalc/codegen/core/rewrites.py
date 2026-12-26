@@ -2,6 +2,9 @@
 (:mod:`~pytenscalc.codegen.core.egraph`), and the rewrite that applies them before code
 generation.
 
+These are the rules of the e-graph. Those that simplify every expression as it is created are in
+:mod:`pytenscalc.symbolic.simplify`, which compares the two.
+
 :meth:`~pytenscalc.codegen.core.computation.Computation.graph` calls :func:`rewrite` on the expressions of
 a computation, after the derivatives, so the rules do not change them. Each rule adds nodes, records
 their equalities in the e-graph and returns the *changes* it proposes (sets of new nodes to choose
@@ -50,7 +53,8 @@ from ...symbolic.arithmetic import _plus
 from ...symbolic.constructors import eye
 from ...symbolic.node import Expression
 from ...symbolic.shaping import diag, reshape, subsref
-from ...symbolic.tprod import _flatten, _new_tprod
+from ...symbolic.simplify import sorted_product
+from ...symbolic.tprod import expand_factor
 from .egraph import EGraph, ENode
 
 VIEWS = frozenset({"subsref", "reshape"})
@@ -83,8 +87,8 @@ def operation_count(node: ENode) -> float:
 
 
 def entry_count(node: ENode) -> float:
-    """The cost of a node for the extraction with the objective ``"memory"``: the entries of
-    its value, counted as if it were dense; a slice or a reshape, which the backends often store
+    """The cost of a node for the extraction with the objective ``"estimated_memory"``: the
+    entries of its value, counted as if it were dense; a slice or a reshape, which the backends often store
     as a view of its operand, costs :data:`VIEW_COST`.
 
     Args:
@@ -100,8 +104,8 @@ def entry_count(node: ENode) -> float:
 
 
 def node_count(node: ENode) -> float:
-    """The cost of a node for the extraction with the objective ``"code"``: one per node (each
-    is a loop nest or a run of scalar instructions in the code), :data:`VIEW_COST` for a slice or
+    """The cost of a node for the extraction with the objective ``"estimated_code_size"``: one per
+    node (each is a loop nest or a run of scalar instructions in the code), :data:`VIEW_COST` for a slice or
     a reshape.
 
     Args:
@@ -114,9 +118,9 @@ def node_count(node: ENode) -> float:
 
 
 OBJECTIVES: dict[str, Callable[[ENode], float]] = {
-    "operations": operation_count,
-    "memory": entry_count,
-    "code": node_count,
+    "estimated_operations": operation_count,
+    "estimated_memory": entry_count,
+    "estimated_code_size": node_count,
 }
 """The costs the extraction can minimize, by name: arithmetic operations, entries stored, or
 nodes. All three are estimates made before any code exists; the solvers' option
@@ -393,13 +397,13 @@ def as_products(graph: EGraph) -> list[list[ENode]]:
         ):
             continue
         n = vector.shape[0]
-        value = _new_tprod([eye((n, n)), vector], [[1, 2], [1]], [n, n], [])
+        value = sorted_product([eye((n, n)), vector], [[1, 2], [1]], [n, n], [])
         changes.append(_add_alternative(graph, c, value))
     for c, node in _nodes(graph, "ctranspose"):
         if not _new_match(graph, "as_products", node):
             continue
         matrix = graph.representative(node.operands[0])
-        value = _new_tprod([matrix], [[2, 1]], list(node.prototype.shape), [])
+        value = sorted_product([matrix], [[2, 1]], list(node.prototype.shape), [])
         changes.append(_add_alternative(graph, c, value))
     return changes
 
@@ -433,12 +437,12 @@ def merge_products(graph: EGraph) -> list[list[ENode]]:
             if not _new_match(graph, "merge_products", node, inner, extra=k):
                 break
             operands = _operands(graph, node)
-            operands[k] = inner.prototype  # its operands and labels, in _flatten
-            merged, labels, sums = _flatten(
+            operands[k] = inner.prototype  # its operands and labels, in expand_factor
+            merged, labels, sums = expand_factor(
                 operands, _labels(node), list(node.prototype.parameters), k
             )
             merged = merged[: len(operands) - 1] + _operands(graph, inner)
-            value = _new_tprod(merged, labels, list(node.prototype.shape), sums)
+            value = sorted_product(merged, labels, list(node.prototype.shape), sums)
             changes.append(_add_alternative(graph, c, value))
             break
     return changes
@@ -483,7 +487,7 @@ def split_products(graph: EGraph) -> list[list[ENode]]:
                 summed = sorted({label for label in pair if label < 0 and label not in outside})
                 inner_label = {label: p + 1 for p, label in enumerate(kept)}
                 inner_label.update({label: -(p + 1) for p, label in enumerate(summed)})
-                inner = _new_tprod(
+                inner = sorted_product(
                     [operands[i], operands[j]],
                     [[inner_label[label] for label in labels[i]],
                      [inner_label[label] for label in labels[j]]],
@@ -496,7 +500,7 @@ def split_products(graph: EGraph) -> list[list[ENode]]:
                 outer_labels = [
                     [renumber.get(label, label) for label in lab] for lab in outer_labels
                 ]
-                value = _new_tprod(
+                value = sorted_product(
                     [operands[k] for k in range(count) if k not in (i, j)] + [inner],
                     outer_labels,
                     list(node.prototype.shape),
@@ -531,7 +535,7 @@ def distribute_products(graph: EGraph) -> list[list[ENode]]:
             for term, sign in zip(total.operands, total.prototype.op_parameters):
                 factors = list(operands)
                 factors[k] = graph.representative(term)
-                terms.append((_new_tprod(factors, labels, shape, sums), sign))
+                terms.append((sorted_product(factors, labels, shape, sums), sign))
             changes.append(_add_alternative(graph, c, _plus(terms, node.prototype.shape)))
             break
     return changes
@@ -582,7 +586,7 @@ def factor_sums(graph: EGraph) -> list[list[ENode]]:
             factor = _plus(factor_terms, graph.representative(product.operands[k]).shape)
             operands = _operands(graph, product)
             operands[k] = factor
-            factored = _new_tprod(
+            factored = sorted_product(
                 operands,
                 _labels(product),
                 list(product.prototype.shape),
@@ -618,11 +622,11 @@ RULES: dict[str, Rule] = {
 # as_products makes some computations larger; the others were at worst 4% slower on 24 problems, and up
 # to 2.1 times faster (benchmarks/results/study_rounds.json)
 DEFAULT_RULES: tuple[str, ...] = tuple(rule for rule in RULES if rule != "as_products")
+"""The rules applied by default."""
 # the expressions with more nodes are left as they are: problems written with tensors have a few
 # hundred nodes, while on formulas written term by term, with thousands, the extraction takes minutes
 MAX_EXPRESSION_NODES = 1000
 DEFAULT_ROUNDS = 2  # more rounds take longer to build and gained nothing
-"""The rules applied by default."""
 
 
 def check_objective(objective: str) -> None:
@@ -654,7 +658,7 @@ def rewrite(
     rounds: int = DEFAULT_ROUNDS,
     max_nodes: int | None = None,
     report: dict[str, Any] | None = None,
-    objective: str = "operations",
+    objective: str = "estimated_operations",
 ) -> tuple[list[Expression], int]:
     """Apply the rules to the expressions of a computation and extract, by the cost of the
     objective (:data:`OBJECTIVES`), the expressions to generate code from.
@@ -687,9 +691,9 @@ def rewrite(
             ``changes`` it proposed, the ``nodes`` it added and the nodes of the extracted
             expressions it created (``chosen``).
 
-        objective (str): what the extraction minimizes (:data:`OBJECTIVES`): ``"operations"``,
-            ``"memory"`` or ``"code"``; ``original_cost`` and ``cost`` in the report are in its
-            unit.
+        objective (str): what the extraction minimizes (:data:`OBJECTIVES`):
+            ``"estimated_operations"``, ``"estimated_memory"`` or ``"estimated_code_size"``;
+            ``original_cost`` and ``cost`` in the report are in its unit.
 
     Returns:
         tuple[list[Expression], int]: the expressions, in the same order, and the number of nodes

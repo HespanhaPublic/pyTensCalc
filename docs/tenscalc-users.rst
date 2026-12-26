@@ -345,8 +345,8 @@ are compared:
   ``iter``. The backends factor the Newton matrix in different orders (the C backend with a
   fill-reducing ordering, the dense Python backend with none), so rounding differs and iteration
   counts can differ by one or two between backends.
-- **Regularization.** The default rule, ``regularization="inertia_refinement"``, is not TensCalc's;
-  ``regularization="curvature"`` is. The iterates, the number of Newton steps and, on nonconvex problems,
+- **Regularization.** The default rule, ``regularization="inertia_refinement"``, is not TensCalc's:
+  that is ``regularization="curvature"`` in ``tc.optimize`` and ``"fixed"`` in ``tc.minmax``. The iterates, the number of Newton steps and, on nonconvex problems,
   the solution can differ (:ref:`optimization-options`).
 - **Orderings of the factorizations.** The LDL and LU factorizations of the generated code use
   other orderings than MATLAB's ``symamd`` and ``lu``: on the C backends, a minimum degree ordering

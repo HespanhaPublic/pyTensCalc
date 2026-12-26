@@ -304,7 +304,8 @@ built into the same folder gets a library of its own) and a JSON file that names
 describes its functions. The C code
 uses only C99 and ``libm``, with no MATLAB headers. It keeps no global state: every function takes
 a pointer to a struct that holds the values of one instance, so instances are independent, as in
-Python. The header describes the functions, for using the library from C directly.
+Python. The header describes the functions, for using the library from C directly
+(:ref:`optimization-from-c` shows a whole program, for a solver).
 
 Other functions split this work:
 

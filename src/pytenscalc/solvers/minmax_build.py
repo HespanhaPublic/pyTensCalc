@@ -69,7 +69,7 @@ from .ipm_build import (
     smallest_inequality,
     wrong_inertia,
 )
-from .options import MinmaxOptions
+from .options import MinmaxOptions, checks_signs_at_exit
 
 
 def declare_minmax(
@@ -261,6 +261,11 @@ def declare_minmax(
         add_eye_u = add_eye_d = add_eye_eq = zeros(())
     if options.adds_multiples:
         code.declare_get([add_eye_u, add_eye_d], "_get_hessian_multiples")
+    # added at the exit to the ratio F / lambda of each inequality (_right_inertia_at_exit)
+    inequality_multiple: Expression = zeros(())
+    if nF + nM > 0 and checks_signs_at_exit("minmax", options):
+        inequality_multiple = variable("addEye2HessianIneq__")
+        code.declare_set(inequality_multiple, "_set_add_eye_ineq")
     out["addEye2HessianU"] = add_eye_u
     out["addEye2HessianD"] = add_eye_d
     out["addEye2HessianEq"] = add_eye_eq
@@ -337,7 +342,12 @@ def declare_minmax(
         row = [_jacobian(_stack([-Fu, Fd]), [u, d])]
         if nG > 0:
             row.append(zeros(nF, nG))
-        row.append(diag(_stack([-Fu / lambdaU, Fd / lambdaD])))
+        ratio_u, ratio_d = Fu / lambdaU, Fd / lambdaD
+        if nFu > 0:
+            ratio_u = ratio_u + inequality_multiple
+        if nFd > 0:
+            ratio_d = ratio_d + inequality_multiple
+        row.append(diag(_stack([-ratio_u, ratio_d])))
         rows.append(row)
     newton_matrix = _stack([_stack(row, axis=1) for row in rows])
     out["Hess"] = newton_matrix
@@ -438,7 +448,7 @@ def declare_minmax(
         row = [gradient(Fd, d)]
         if nGd > 0:
             row.append(zeros(nFd, nGd))
-        row.append(diag(Fd / lambdaD))
+        row.append(diag(ratio_d))
         rows_d.append(row)
     hessian_d = _stack([_stack(row, axis=1) for row in rows_d])
     out["HessD"] = hessian_d
@@ -524,10 +534,8 @@ def declare_minmax(
         code.declare_get(smallest_inequality(zeros(0), new_duals), "_get_min_dual_matrices")
     code.declare_copy(destinations, sources, "_update_primal_dual")
 
-    inertia_desired = (nU + nGd + nFd, nD)
-    if (
-        inertia_refinement
-    ):  # also the negative pivots of the Newton matrix and the positive of the block
-        inertia_desired += (nD + nGu + nFu, nGd + nFd)
+    # the positive pivots of the Newton matrix and the negative of the maximizer's block, then the
+    # negative of the matrix and the positive of the block
+    inertia_desired = (nU + nGd + nFd, nD, nD + nGu + nFu, nGd + nFd)
     out.update(nZ=nZ, nG=nG, nF=nF, nM=nM, inertia_desired=inertia_desired)
     return out

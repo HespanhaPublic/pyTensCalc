@@ -14,11 +14,12 @@ page in the menu leads here from anywhere.
       at the solution.
 
    affine step
-      An optional first step in each iteration (option ``affine_step=True``): the Newton step that
+      A first step in each iteration, computed but not taken (option ``affine_step``, by default on
+      where the problem is known to be convex): the Newton step that
       aims straight at the exact solution, with the :term:`barrier parameter` set to 0. How far it
       gets sets how much the barrier parameter decreases, and it corrects the step actually taken
       (Mehrotra's predictor-corrector method). It usually saves iterations but fails on some
-      problems.
+      nonconvex problems.
 
    backend
       The kind of code pyTensCalc generates for a solver: numpy (``"python"``, ``"python-sparse"``,
@@ -136,8 +137,8 @@ page in the menu leads here from anywhere.
 
    multiples of the identity
       Small numbers added to the diagonal of the :term:`Newton matrix` (option
-      ``regularization``), which ``tc.optimize`` adjusts as it goes
-      (``tc.minmax`` only on request). They make the matrix safe to
+      ``regularization``), which ``tc.optimize`` and ``tc.minmax`` adjust
+      as they go. They make the matrix safe to
       factor, and steer the steps downhill on :term:`nonconvex <convex>` problems.
 
    Nash equilibrium

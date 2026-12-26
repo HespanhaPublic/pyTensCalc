@@ -28,7 +28,8 @@ BACKENDS = [
         marks=pytest.mark.skipif(shutil.which("cc") is None, reason="needs a C compiler"),
     ),
 ]
-QUIET = tc.OptimizeOptions(verbose_level=0)
+# without the affine step: these tests compare solutions more closely than the solver's tolerances
+QUIET = tc.OptimizeOptions(verbose_level=0, affine_step=False)
 
 x = tc.variable("x", 3)
 c = tc.variable("c", 3)
@@ -89,10 +90,16 @@ def test_second_build_is_a_hit(backend, tmp_path, monkeypatch):
     assert parameters["options"]["fields"]["verbose_level"] == 0
     assert [e.folder for e in solver_cache.cache_entries(tmp_path)] == [entry]
     # the default options, given explicitly: the same entry
-    explicit = _projection(backend, tmp_path, options=tc.OptimizeOptions(verbose_level=0))
+    explicit = _projection(
+        backend, tmp_path, options=tc.OptimizeOptions(verbose_level=0, affine_step=False)
+    )
     assert explicit.cache_entry == entry and len(calls) == 1
     # another option, or another backend, is another entry
-    _projection(backend, tmp_path, options=tc.OptimizeOptions(verbose_level=0, affine_exponent=2))
+    _projection(
+        backend,
+        tmp_path,
+        options=tc.OptimizeOptions(verbose_level=0, affine_step=False, affine_exponent=2),
+    )
     assert len(calls) == 2 and len(solver_cache.cache_entries(tmp_path)) == 2
 
 
@@ -291,7 +298,7 @@ def test_code_statistics(backend: str, tmp_path) -> None:
         ],
     ],
 )
-@pytest.mark.parametrize("measure", ["smallest_memory", "shortest_code"])
+@pytest.mark.parametrize("measure", ["measured_memory", "measured_code_size"])
 def test_measured_rewrite_objective(backend: str, measure: str, tmp_path) -> None:
     """With a measured ``rewrite_objective``, the code is generated with each estimate, the
     statistics say which one won and with what numbers, the extraction used it, and the solver
@@ -307,7 +314,7 @@ def test_measured_rewrite_objective(backend: str, measure: str, tmp_path) -> Non
     candidates = choice["candidates"]
     assert choice["measure"] == measure
     assert set(candidates) == set(tc.codegen.core.rewrites.OBJECTIVES)
-    key = "memory" if measure == "smallest_memory" else "source_bytes"
+    key = "memory" if measure == "measured_memory" else "source_bytes"
     assert candidates[choice["chosen"]][key] == min(c[key] for c in candidates.values())
     assert solver.code_statistics["graph"]["rewrites"]["objective"] == choice["chosen"]
     np.testing.assert_allclose(_solve(solver, C0), [0.5, -0.2, -0.5], atol=1e-4)

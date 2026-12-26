@@ -15,6 +15,11 @@ from .options import OptimizeOptions
 # the build in progress, from the generator to the loading of the class
 _CURRENT: ContextVar[BuildProgress | None] = ContextVar("pytenscalc_build", default=None)
 
+# the message of a solver whose iterations compute the affine step
+AFFINE_STEP = "each iteration computes the affine step (option affine_step)"
+# the message of a solver whose steps are chosen by the filter
+FILTER = "the filter chooses the length of the steps (option line_search)"
+
 
 class BuildProgress:
     """The progress of the build of one solver.
@@ -83,3 +88,7 @@ def end_build(
     progress.info(f"loaded from the cache ({folder})")
     if convexity is not None:
         progress.info(convexity.describe())
+    if options.affine_step:
+        progress.info(AFFINE_STEP)
+    if options.line_search == "filter":
+        progress.info(FILTER)

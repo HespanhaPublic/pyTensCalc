@@ -7,8 +7,9 @@ from collections.abc import Iterable
 from typing import Any
 
 from .arithmetic import rdivide
-from .constructors import as_expression, zeros
+from .constructors import as_expression
 from .node import Expression
+from .simplify import simplified
 
 
 def mrdivide(x: Any, y: Any) -> Expression:
@@ -19,9 +20,7 @@ def mrdivide(x: Any, y: Any) -> Expression:
         return rdivide(x, y)
     if y.ndim != 2 or y.shape[1] != x.shape[0]:
         raise ValueError(f"mrdivide: incompatible shapes {x.shape} and {y.shape}")
-    if x.kind == "zeros":
-        return zeros(x.shape)
-    return Expression("mrdivide", x.shape, None, (x, y))
+    return simplified("mrdivide", x.shape, None, (x, y))
 
 
 def solve(a: Any, b: Any) -> Expression:
@@ -42,9 +41,7 @@ def solve(a: Any, b: Any) -> Expression:
         raise ValueError(f"solve: first argument must be a square matrix (not {a.shape})")
     if a.shape[1] != b.shape[0]:
         raise ValueError(f"solve: incompatible shapes {a.shape} and {b.shape}")
-    if b.kind == "zeros":
-        return zeros(b.shape)
-    return Expression("solve", b.shape, None, (a, b))
+    return simplified("solve", b.shape, None, (a, b))
 
 
 def trace(x: Any) -> Expression:
