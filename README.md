@@ -133,41 +133,45 @@ Codex, GitHub Copilot, Cursor, Gemini CLI and other agents that read skills, fol
 
 ## Comparison with other tools
 
-**pyTensCalc pays off when the same problem is solved many times with new data**, as in control and
-estimation. It first generates and compiles a solver for the problem, which takes from seconds to
-minutes and is done once. Each solve is then usually faster than with the other tools:
+pyTensCalc combines the generality of a nonlinear solver with the speed of code generated for one
+problem. On about 2000 problems, most of them from public collections:
 
-| Compared with                            | Which solves                 | A solve with pyTensCalc is                                                                                                        |
-| ---------------------------------------- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| Ipopt                                    | minimizations, convex or not | 71 times faster in the median, and 17 times on control problems                                                                   |
-| Clarabel                                 | convex minimizations         | 2.3 times faster in the median, and 5.3 times on control problems; about as fast on the smallest problems                         |
-| CVXPYgen, with its generated solver QOCO | convex minimizations         | as fast in the median (1.1 times): 1.7 times faster on control problems, slower on many of the smallest and of the irregular ones |
+- **As robust as Ipopt, and 71 times faster.** On the collections that Ipopt can take, pyTensCalc
+  solves 1842 of 2062 problems and Ipopt 1850. pyTensCalc is faster on 1574 of the 1578 compared for
+  speed, and it also takes matrix inequalities (semidefinite programs), which Ipopt does not.
+- **Faster than Clarabel, and not restricted to convex problems.** On the convex problems, all that
+  Clarabel solves, pyTensCalc is 2.3 times faster, and 5.3 times on control problems.
+- **As fast as CVXPYgen, for a much wider class of problems.** CVXPYgen also generates a solver in C
+  for each problem, but only for convex ones. On those, pyTensCalc is 1.1 times faster, and 1.7
+  times on control problems.
 
-Ipopt and Clarabel solve a problem directly. CVXPYgen, as pyTensCalc, first generates a solver in C.
-None of the three solves min-max problems or Nash equilibria, which pyTensCalc also solves.
-
-Figure 1 shows the comparison, problem by problem. Each point is a problem that both solvers solve
-to the same cost, with similar tolerances; below the thick dashed line, pyTensCalc is faster. The
-times are those of the compiled solvers: they leave out the generation of the code, the call from
-Python and the setup of Clarabel's solver, but Ipopt's include its setup. Called from Python,
-pyTensCalc is 37 times faster than Ipopt in the median, 2.2 times faster than Clarabel and 2.3 times
-faster than CVXPYgen.
+| Solves                            | pyTensCalc | Ipopt | Clarabel | CVXPYgen (QOCO) |
+| --------------------------------- | :--------: | :---: | :------: | :-------------: |
+| convex minimizations              |     ✓      |   ✓   |    ✓     |        ✓        |
+| nonconvex minimizations           |     ✓      |   ✓   |          |                 |
+| matrix inequalities               |     ✓      |       |    ✓     |                 |
+| min-max problems, Nash equilibria |     ✓      |       |          |                 |
+| generates C code for the problem  |     ✓      |       |          |        ✓        |
 
 ![Solve times of pyTensCalc against those of Ipopt, Clarabel and CVXPYgen](docs/guide/figures/solver_times.png)
 
-_Figure 1: time of a solve, against Ipopt (left), Clarabel (center) and CVXPYgen (right)._
-
-**Another solver is a better choice** for a problem solved only a few times, and for a large sparse
-problem with no repeated structure, whose code may take too long to generate: Clarabel if the
-problem is convex, Ipopt otherwise. Figure 2 shows how often this happens: the light bars are the
-problems that were not built within the limits of time and memory, most of them in the
-Maros-Meszaros collection, where CVXPYgen builds even fewer. On the other collections, pyTensCalc
-solves about as many problems as Ipopt.
+_Figure 1: time of a solve, against Ipopt (left), Clarabel (center) and CVXPYgen (right). Each point
+is a problem that both solvers solve to the same cost, with similar tolerances; below the thick
+dashed line, pyTensCalc is faster._
 
 ![Share of the problems that each solver solves](docs/guide/figures/solver_robustness.png)
 
 _Figure 2: share of the problems of each collection that each solver solves, with its default
 options._
+
+The ratios are medians, for the compiled solvers alone; called from Python, pyTensCalc is 37 times
+faster than Ipopt, 2.2 times faster than Clarabel and 2.3 times faster than CVXPYgen.
+
+**pyTensCalc pays off when the same problem is solved many times with new data**, as in control and
+estimation: it first generates and compiles the solver, once, which takes from seconds to minutes
+and is not in these times. For a problem solved only a few times, or a large sparse one with no
+repeated structure (the light bars of Figure 2 are the solvers not built within the limits of time
+and memory), Ipopt or Clarabel may be the better choice.
 
 The documentation
 [describes the problems and the conditions](https://pytenscalc.readthedocs.io/en/latest/guide/intro.html#how-does-it-compare-with-other-solvers),

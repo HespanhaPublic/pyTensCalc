@@ -263,15 +263,30 @@ all the backends and CVXPYgen, are in the repository's
 How does it compare with other solvers?
 ---------------------------------------
 
-The two figures compare pyTensCalc's backend ``"c-blocks"`` with three solvers, on about 2000
-problems: public collections of test problems (the MINLPLib problems without integer variables, CUTEst,
-BARON, COPS, Maros-Meszaros, SDPLIB and a set of :term:`MPC` problems) and pyTensCalc's own examples.
-All are minimizations: none of the three solves the :term:`min-max problems <min-max problem>` and Nash
-equilibria that pyTensCalc also solves.
+pyTensCalc combines the generality of a nonlinear solver with the speed of code generated for one
+problem:
+
+- **As robust as Ipopt, and 71 times faster** in the median. On the collections that Ipopt can take,
+  pyTensCalc solves 1842 of 2062 problems and Ipopt 1850. pyTensCalc also takes
+  :ref:`matrix inequalities <optimization-semidefinite>`, which Ipopt does not.
+- **Faster than Clarabel, and not restricted to** :term:`convex` **problems.** On the convex problems,
+  all that Clarabel solves, pyTensCalc is 2.3 times faster in the median, and 5.3 times on control
+  problems.
+- **As fast as CVXPYgen, for a much wider class of problems.** CVXPYgen also generates a solver in C
+  for each problem, but only for convex ones. On those, pyTensCalc is 1.1 times faster in the median,
+  and 1.7 times on control problems.
+
+None of the three solves the :term:`min-max problems <min-max problem>` and Nash equilibria that
+pyTensCalc also solves.
+
+The two figures give the evidence. They compare pyTensCalc's backend ``"c-blocks"`` with the three
+solvers on about 2000 minimizations: public collections of test problems (the MINLPLib problems
+without integer variables, CUTEst, BARON, COPS, Maros-Meszaros, SDPLIB and a set of :term:`MPC`
+problems) and pyTensCalc's own examples.
 
 - **Ipopt** takes general nonlinear minimizations, as pyTensCalc does, but no matrix inequalities
   (SDPLIB).
-- **Clarabel** takes only :term:`convex` problems: here, the convex examples of pyTensCalc, the last
+- **Clarabel** takes only convex problems: here, the convex examples of pyTensCalc, the last
   three collections, and the 230 problems of CUTEst and BARON with a convex quadratic cost and linear or
   convex quadratic constraints.
 - **CVXPYgen**, with its solver QOCO, takes the same convex problems but no matrix inequalities. As
@@ -292,15 +307,15 @@ Against Ipopt, pyTensCalc is faster on all but 4 of 1578 problems, most of which
 faster in the median, 17 times on the control problems, and 11 times on the quadratic programs of
 Maros-Meszaros.
 
-Against Clarabel, it depends on the problem:
+Against Clarabel, pyTensCalc is faster on 327 of 408 problems:
 
 - on the control problems, pyTensCalc is faster on all of them, 5.3 times in the median;
 - on the smallest problems, those that Clarabel solves in less than 0.02 ms, the two are about as fast;
 - on the others, pyTensCalc is faster on 196 of 238, 2.4 times in the median. Clarabel does better on
   badly scaled problems, where it takes fewer iterations, and on some irregular sparse ones.
 
-Against CVXPYgen, with both codes compiled with the same options, the two are about as fast in the
-median:
+Against CVXPYgen, with both codes compiled with the same options, pyTensCalc is faster on 175 of 316
+problems:
 
 - on the control problems, pyTensCalc is faster on 71 of 72, 1.7 times in the median;
 - on the smallest problems, those that CVXPYgen solves in less than 0.02 ms, CVXPYgen is 1.2 times
@@ -326,12 +341,15 @@ What these times include matters:
    were not built within the limits: 8 GB of memory and 5 to 15 minutes, depending on the
    collection.
 
-pyTensCalc solves about as many of the nonlinear problems as Ipopt. Its weak point is large sparse
-problems with no repeated structure, as many of Maros-Meszaros: generating the C code takes too much
-time or memory, and Clarabel is the better choice for those that are convex. CVXPYgen has the same
-weak point: it solves 39 of the 138 problems of Maros-Meszaros and pyTensCalc 89, or 69 when its code
-is compiled with CVXPYgen's options, which take the compiler longer. The backend ``"python-scipy"``
-can build some of the others, but its solves are slower than Clarabel's.
+pyTensCalc is essentially as robust as Ipopt: outside Maros-Meszaros, it solves 77 problems that Ipopt
+does not, and Ipopt 49 that pyTensCalc does not. On SDPLIB, it solves 24 of the 32 semidefinite
+programs, and Clarabel 21.
+
+The exception is large sparse problems with no repeated structure, as many of Maros-Meszaros, whose C
+code takes too much time or memory to generate. pyTensCalc solves 89 of those 138, more than twice as
+many as CVXPYgen (39), but Ipopt solves 125 and Clarabel 126, and either is then the better choice.
+With CVXPYgen's compiler options, which take the compiler longer, pyTensCalc solves 69. The backend
+``"python-scipy"`` can build some of the others, but its solves are slower than Clarabel's.
 
 The times are medians of repeated solves on a desktop computer (Intel Core i9-10900X, Linux), with
 eight problems running at a time, in December 2026.
